@@ -96,9 +96,11 @@ fn pcm_gain_odd_seeks_and_every_kind_of_splice() {
         let mut edit = source(&f.repo, base);
         edit.transform = Transform::Gain(32768);
         let mut expected = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|p| {
-                let sample = i16::from_le_bytes([p[0], p[1]]);
+                let sample = i16::from_le_bytes(*p);
                 (((i32::from(sample) + 1) >> 1) as i16).to_le_bytes()
             })
             .collect::<Vec<_>>();

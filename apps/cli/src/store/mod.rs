@@ -13,6 +13,7 @@ mod clean;
 mod delta;
 mod git_engine;
 mod ingest;
+mod inplace;
 pub mod locks;
 mod materialize;
 mod mp4_layout;

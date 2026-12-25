@@ -64,9 +64,14 @@ pub fn choose(base: &[u8], target: &[u8], logical_size: u64) -> Option<Transform
     // observations and test the adjacent Q16 values to absorb rounding.
     if logical_size.is_multiple_of(2) && base.len().is_multiple_of(2) {
         let (mut xy, mut xx) = (0i128, 0i128);
-        for (a, b) in base.chunks_exact(2).zip(target.chunks_exact(2)) {
-            let x = i128::from(i16::from_le_bytes([a[0], a[1]]));
-            let y = i128::from(i16::from_le_bytes([b[0], b[1]]));
+        for (a, b) in base
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(target.as_chunks::<2>().0)
+        {
+            let x = i128::from(i16::from_le_bytes(*a));
+            let y = i128::from(i16::from_le_bytes(*b));
             if (-32767..32767).contains(&y) {
                 xy += x * y;
                 xx += x * x;

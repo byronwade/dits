@@ -402,3 +402,65 @@ fn checking_out_the_same_commit_twice_reads_nothing_back() {
     assert_eq!((result.files_restored, result.files_removed), (0, 0));
     assert!(fixture.is_on_branch("feature"));
 }
+
+#[cfg(unix)]
+#[test]
+fn checkout_writes_only_the_different_bytes_even_across_a_window() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new();
+    let old = media(80, (4 << 20) + 120);
+    let mut new = old.clone();
+    for at in [0, (4 << 20) - 2, (4 << 20) - 1, 4 << 20, (4 << 20) + 1, new.len() - 1] {
+        new[at] ^= 127;
+    }
+    let base = f.commit_file("take.raw", &old);
+    f.branch("base");
+    f.commit_file("take.raw", &new);
+    let inode = || fs::metadata(f.path("take.raw")).unwrap().ino();
+    let prior = inode();
+    let result = f.repo.checkout_branch("base").unwrap();
+    assert_eq!((result.files_patched, result.bytes_patched), (1, 6));
+    assert_eq!(result.files_restored, 1);
+    assert_eq!(result.bytes_restored, old.len() as u64);
+    assert_eq!(inode(), prior);
+    assert!(f.read("take.raw") == old);
+    f.assert_clean();
+    f.switch("main");
+    assert!(f.read("take.raw") == new);
+    assert_eq!(inode(), prior);
+    assert_eq!(f.repo.restore_in_place("take.raw", Some(base)).unwrap(), 6);
+    assert_eq!(inode(), prior);
+    assert!(f.read("take.raw") == old);
+    assert_eq!(f.status().modified, vec!["take.raw"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn never_patch_hard_links_and_never_replace_a_file_on_strict_restore() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new();
+    let old = media(1, 5000);
+    let mut new = old.clone();
+    new[80] ^= 1;
+    let base = f.commit_file("take.raw", &old);
+    f.branch("base");
+    f.commit_file("take.raw", &new);
+    fs::hard_link(f.path("take.raw"), f.path("linked.bin")).unwrap();
+    let inode = || fs::metadata(f.path("take.raw")).unwrap().ino();
+    let prior = inode();
+    assert!(f.repo.restore_in_place("take.raw", Some(base)).is_err());
+    assert_eq!(inode(), prior);
+    let result = f.repo.checkout_branch("base").unwrap();
+    assert_eq!(result.files_patched, 0);
+    assert!(f.read("linked.bin") == new);
+    assert_ne!(inode(), prior);
+    let dense = media(3, 5000);
+    f.write("take.raw", &dense);
+    let prior = inode();
+    assert!(f.repo.restore_in_place("take.raw", Some(base)).is_err());
+    assert!(f.read("take.raw") == dense);
+    assert_eq!(inode(), prior);
+    f.write("take.raw", "wrong length");
+    assert!(f.repo.restore_in_place("take.raw", Some(base)).is_err());
+    assert_eq!(f.text("take.raw"), "wrong length");
+}

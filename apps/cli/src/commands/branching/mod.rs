@@ -21,7 +21,7 @@ pub use outcome::{print_instructions, warn_if_detached};
 pub use rebase::rebase;
 pub use reflog::reflog;
 pub use reset::{reset, ResetArgs};
-pub use restore::{restore, RestoreArgs};
+pub use restore::{recover, restore, RestoreArgs};
 pub use stash::stash;
 pub use tag::{tag, TagSort};
 

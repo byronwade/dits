@@ -116,8 +116,8 @@ pub enum RepoError {
     WouldOverwrite(Vec<OverwriteConflict>),
 
     #[error(
-        "{0}\nThe working tree is partly updated, and every file is complete. Fix the problem and \
-         run the same command again to continue."
+        "{0}\nThe working tree is partly updated. Resolve any pending recovery first and run the \
+         same command again to continue."
     )]
     TransitionInterrupted(Box<RepoError>),
 
@@ -471,6 +471,12 @@ impl Repository {
     /// guard for the whole sequence. Nested calls on the same `Repository`
     /// share it.
     pub fn lock(&self) -> Result<Arc<RepoLock>, RepoError> {
+        let guard = self.recovery_lock()?;
+        self.check_updates()?;
+        Ok(guard)
+    }
+
+    pub(super) fn recovery_lock(&self) -> Result<Arc<RepoLock>, RepoError> {
         self.lock_slot.acquire(&self.dits_dir)
     }
 
@@ -1378,6 +1384,10 @@ pub struct CheckoutResult {
     pub files_restored: usize,
     /// Total size of the files written.
     pub bytes_restored: u64,
+    /// Files changed without replacing their inode.
+    pub files_patched:  usize,
+    /// Application bytes written to files updated in place, excluding journals.
+    pub bytes_patched:  u64,
     /// Tracked files deleted because the target does not contain them.
     pub files_removed:  usize,
 }

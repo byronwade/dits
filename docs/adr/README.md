@@ -25,3 +25,4 @@ Current records:
 - [`0003-pre-1.0-repository-compatibility.md`](0003-pre-1.0-repository-compatibility.md)
 - [`0004-versioned-commit-identity.md`](0004-versioned-commit-identity.md)
 - [`0005-verified-byte-recipes.md`](0005-verified-byte-recipes.md)
+- [`0006-in-place-recovery.md`](0006-in-place-recovery.md)

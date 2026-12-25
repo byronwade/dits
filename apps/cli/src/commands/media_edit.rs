@@ -159,12 +159,7 @@ pub fn edit(args: EditArgs) -> Result<()> {
             !curves.is_empty() && curves.len() % 256 == 0,
             "expected 1 to 4 tables of 256 bytes"
         );
-        Transform::Tables(
-            curves
-                .chunks_exact(256)
-                .map(|t| t.try_into().unwrap())
-                .collect(),
-        )
+        Transform::Tables(curves.as_chunks::<256>().0.to_vec())
     } else {
         Transform::Identity
     };

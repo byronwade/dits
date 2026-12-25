@@ -16,8 +16,8 @@
 //!    deletion was staged.
 //!
 //! A transition that fails part-way (a full disk, a damaged object) leaves
-//! every file either in its old or its new recorded version. Running the same
-//! command again recognizes the files that already arrived and continues.
+//! complete files in their old or new versions. An interrupted in-place
+//! write keeps an undo journal and blocks new writers until recovery.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -213,6 +213,8 @@ enum Occupant {
 pub(crate) struct Plan<'a> {
     removals:          Vec<&'a str>,
     pub(crate) writes: Vec<(&'a str, &'a ManifestEntry)>,
+    // Only a clean tracked file is eligible for in-place checkout.
+    patch_bases:       BTreeMap<&'a str, Hash>,
     pub(crate) chmods: Vec<(&'a str, &'a ManifestEntry)>,
     /// Paths whose working-tree file and index entry stay exactly as they are.
     kept:              BTreeSet<&'a str>,
@@ -497,6 +499,9 @@ impl Repository {
                         Some(old) => self.path_state(path, &old.into(), cache)? == PathState::Clean,
                         None => false,
                     };
+                    if let Some(base) = old.filter(|base| recorded && base.size == new.size) {
+                        plan.patch_bases.insert(path, base.content_hash);
+                    }
                     if recorded || !preserve {
                         plan.writes.push((path, new));
                     } else if old.is_some() {
@@ -639,9 +644,19 @@ impl Repository {
         }
         self.remove_leftovers(plan.writes.iter().map(|(path, _)| *path));
 
-        plan.writes
+        let (files_patched, bytes_patched) = plan
+            .writes
             .par_iter()
-            .try_for_each(|(path, entry)| self.write_tracked_file(path, entry))
+            .map(|(path, entry)| -> Result<(usize, u64), RepoError> {
+                if let Some(base) = plan.patch_bases.get(path) {
+                    if let Some(bytes) = self.patch_file(path, entry, Some(*base))? {
+                        return Ok((1, bytes));
+                    }
+                }
+                self.write_tracked_file(path, entry)?;
+                Ok((0, 0))
+            })
+            .try_reduce(|| (0, 0), |(a, b), (c, d)| Ok((a + c, b + d)))
             .map_err(interrupted)?;
 
         for (path, entry) in &plan.chmods {
@@ -677,8 +692,10 @@ impl Repository {
 
         Ok(CheckoutResult {
             files_restored: plan.writes.len(),
+            files_patched,
+            bytes_patched,
             bytes_restored: plan.writes.iter().map(|(_, entry)| entry.size).sum(),
-            files_removed:  plan.removals.len(),
+            files_removed: plan.removals.len(),
         })
     }
 

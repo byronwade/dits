@@ -16,6 +16,10 @@ pub struct RestoreArgs {
     /// Files or folders to restore
     #[arg(required = true)]
     paths:    Vec<String>,
+    /// Update one file without replacing it. Refuse large or length-changing
+    /// writes
+    #[arg(long,conflicts_with_all=["ours","theirs","staged"])]
+    in_place: bool,
     /// Restore the index (unstage)
     #[arg(long)]
     staged:   bool,
@@ -56,6 +60,16 @@ pub fn restore(args: &RestoreArgs) -> Result<()> {
         .as_deref()
         .map(|source| repo.find_revision(source))
         .transpose()?;
+    if args.in_place {
+        anyhow::ensure!(args.paths.len() == 1, "--in-place accepts exactly one file");
+        let path = workspace.path(&args.paths[0])?;
+        let bytes = repo.restore_in_place(&path, source)?;
+        println!(
+            "Restored '{}' in place, {bytes} bytes written to media",
+            workspace.display(&path)
+        );
+        return Ok(());
+    }
     if args.staged && !args.worktree {
         return unstage(&workspace, &args.paths, source);
     }
@@ -95,6 +109,19 @@ pub fn unstage(workspace: &Workspace, paths: &[String], source: Option<Hash>) ->
     }
     if result.unstaged.is_empty() {
         println!("Nothing to unstage.");
+    }
+    Ok(())
+}
+
+/// Roll back incomplete in-place updates left by a stopped command.
+pub fn recover() -> Result<()> {
+    let workspace = Workspace::open_read_only()?;
+    let paths = workspace.repo.recover_updates()?;
+    for path in &paths {
+        println!("Recovered '{}'", workspace.display(path));
+    }
+    if paths.is_empty() {
+        println!("No interrupted in-place updates.");
     }
     Ok(())
 }

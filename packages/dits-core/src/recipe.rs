@@ -116,8 +116,8 @@ impl Transform {
                 if offset & 1 != 0 || bytes.len() & 1 != 0 {
                     return Err("unaligned PCM range");
                 }
-                for pair in bytes.chunks_exact_mut(2) {
-                    let sample = i16::from_le_bytes([pair[0], pair[1]]);
+                for pair in bytes.as_chunks_mut::<2>().0 {
+                    let sample = i16::from_le_bytes(*pair);
                     let value = (i64::from(sample) * i64::from(*q) + 32768) >> 16;
                     pair.copy_from_slice(&(value.clamp(-32768, 32767) as i16).to_le_bytes());
                 }

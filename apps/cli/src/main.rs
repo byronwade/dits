@@ -206,6 +206,9 @@ enum Commands {
     /// Restore working tree files or unstage
     Restore(commands::RestoreArgs),
 
+    /// Roll back interrupted in-place updates in this working tree
+    Recover,
+
     /// Get and set repository or global options
     Config {
         /// Config key (e.g., user.name)
@@ -1131,6 +1134,7 @@ async fn main() {
         Commands::Tag { .. } => "tag",
         Commands::Reset(..) => "reset",
         Commands::Restore { .. } => "restore",
+        Commands::Recover => "recover",
         Commands::Stash { .. } => "stash",
         Commands::Clone { .. } => "clone",
         Commands::Push { .. } => "push",
@@ -1252,6 +1256,7 @@ async fn main() {
         },
         Commands::Reset(args) => commands::reset(&args),
         Commands::Restore(args) => commands::restore(&args),
+        Commands::Recover => commands::recover(),
         Commands::Config { key, value, global, list, unset } => {
             commands::config(key.as_deref(), value.as_deref(), global, list, unset)
         },

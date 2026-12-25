@@ -57,6 +57,12 @@ pub fn summarize(result: &CheckoutResult) {
             format_bytes(result.bytes_restored)
         );
     }
+    if result.files_patched > 0 {
+        println!(
+            "  Updated {} file(s) in place, {} bytes written to media",
+            result.files_patched, result.bytes_patched
+        );
+    }
     if result.files_removed > 0 {
         println!("  Removed {} file(s)", result.files_removed);
     }

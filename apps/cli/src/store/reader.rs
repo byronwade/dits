@@ -7,7 +7,7 @@
 
 use std::{
     io::{self, Read, Seek, SeekFrom},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use dits_core::recipe::Block;
@@ -27,9 +27,18 @@ use crate::core::{Hash, Hasher, ManifestEntry};
 /// for as long as a file is open.
 #[derive(Clone, Debug, Default)]
 pub struct ContentMap {
-    parts: Vec<Part>,
-    layer: Option<Arc<Layer>>,
-    size:  u64,
+    parts:    Vec<Part>,
+    repeated: Option<Arc<Repeated>>,
+    layer:    Option<Arc<Layer>>,
+    size:     u64,
+}
+
+// At most one repeated unit per map. A run of holes or identical
+// frames can be streamed without reopening the same object for each unit.
+#[derive(Debug)]
+struct Repeated {
+    hash: Hash,
+    data: OnceLock<Arc<[u8]>>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,7 +56,12 @@ enum Source {
 
 impl ContentMap {
     pub(super) fn blocks(blocks: Vec<Block>) -> Self {
-        let mut map = Self::default();
+        let repeated = blocks
+            .iter()
+            .filter(|b| b.count > 1)
+            .max_by_key(|b| u64::from(b.size) * u64::from(b.count))
+            .map(|b| Arc::new(Repeated { hash: b.hash, data: OnceLock::new() }));
+        let mut map = Self { repeated, ..Self::default() };
         for b in blocks {
             map.push(
                 u64::from(b.size) * u64::from(b.count),
@@ -58,7 +72,7 @@ impl ContentMap {
     }
 
     pub(super) fn edited(size: u64, layer: Layer) -> Self {
-        Self { parts: Vec::new(), size, layer: Some(Arc::new(layer)) }
+        Self { size, layer: Some(Arc::new(layer)), ..Self::default() }
     }
 
     pub(super) fn period(&self) -> Option<u64> {
@@ -186,7 +200,20 @@ impl ContentMap {
         };
         let (data, unit): (Arc<[u8]>, u64) = match &part.source {
             Source::Literal(data) => (data.clone(), part.size),
-            Source::Chunk(hash, unit) => (objects.load_chunk(hash)?.data.into(), *unit),
+            Source::Chunk(hash, unit) => {
+                let cache = self.repeated.as_ref().filter(|c| c.hash == *hash);
+                let data = match cache.and_then(|c| c.data.get()) {
+                    Some(bytes) => bytes.clone(),
+                    None => {
+                        let bytes: Arc<[u8]> = objects.load_chunk(hash)?.data.into();
+                        if let Some(cache) = cache {
+                            let _ = cache.data.set(bytes.clone());
+                        }
+                        bytes
+                    },
+                };
+                (data, *unit)
+            },
         };
         if data.len() as u64 != unit || unit == 0 {
             return Err(ObjectError::Io(io::Error::new(
