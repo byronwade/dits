@@ -134,7 +134,7 @@ fn bisect_mark(
 
     // Resolve commit
     let commit_hash = if let Some(ref_str) = commit {
-        repo.resolve_ref_or_prefix(ref_str)?
+        repo.resolve_revision(ref_str)?
             .with_context(|| format!("Could not resolve '{}' to a commit", ref_str))?
     } else {
         // Use current HEAD

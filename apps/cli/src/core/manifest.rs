@@ -192,6 +192,17 @@ impl Manifest {
         self.entries.contains_key(path)
     }
 
+    /// A path that is recorded as a file although another entry lies below it.
+    ///
+    /// No filesystem can hold both, so such a tree could never be checked out.
+    pub fn file_used_as_directory(&self) -> Option<&str> {
+        self.entries.keys().find_map(|path| {
+            path.match_indices('/')
+                .map(|(slash, _)| &path[..slash])
+                .find(|ancestor| self.entries.contains_key(*ancestor))
+        })
+    }
+
     /// Get the number of files in the manifest.
     pub fn len(&self) -> usize {
         self.entries.len()

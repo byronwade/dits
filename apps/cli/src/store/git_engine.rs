@@ -3,15 +3,16 @@
 //! This module provides Git-quality text file handling:
 //! - SHA-1 content-addressed blob storage
 //! - Line-based diff (via `similar` crate)
-//! - 3-way merge (via `similar` crate)
+//! - 3-way merge (via libgit2)
 //! - Blame/annotate support (planned)
 
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, Once, PoisonError},
 };
 
-use git2::{ObjectType, Oid, Repository as GitRepo};
+use git2::{MergeFileInput, MergeFileOptions, ObjectType, Odb, Oid, Repository as GitRepo};
 use similar::{ChangeTag, TextDiff};
 use thiserror::Error;
 
@@ -45,45 +46,116 @@ pub type GitResult<T> = Result<T, GitEngineError>;
 /// Provides Git-quality operations for text files:
 /// - Store/retrieve blobs (via libgit2)
 /// - Compute line-based diffs (via similar crate)
-/// - Perform 3-way merge (via similar crate)
+/// - Perform 3-way merge (via libgit2)
 /// - Generate blame information (planned)
 pub struct GitTextEngine {
     /// Path to .dits/objects/git
     git_dir: PathBuf,
-    /// libgit2 repository handle
-    repo:    GitRepo,
+    /// libgit2 repository handle.
+    ///
+    /// libgit2 handles may move between threads but not be used by two at once.
+    /// The mutex lets media files be restored in parallel through the same
+    /// `Repository` while text blobs, which are small, take turns.
+    repo:    Mutex<GitRepo>,
+}
+
+/// Directories that Git requires even when they are empty.
+const REQUIRED_DIRECTORIES: [&str; 4] = ["objects/info", "objects/pack", "refs/heads", "refs/tags"];
+
+/// Make libgit2 behave the same on every machine.
+///
+/// The embedded store belongs to Dits and is only used for blobs. A broken
+/// global Git configuration must not affect it. Neither must the account that
+/// owns the folder: shared storage is normal for media teams, and none of the
+/// features that the ownership check protects against are used here.
+fn isolate_libgit2() {
+    static ISOLATED: Once = Once::new();
+    ISOLATED.call_once(|| {
+        use git2::{opts, ConfigLevel};
+        let levels =
+            [ConfigLevel::ProgramData, ConfigLevel::System, ConfigLevel::XDG, ConfigLevel::Global];
+        // SAFETY: libgit2 only requires that no other thread is using it while
+        // global options change. Dits reaches libgit2 only through this module,
+        // and everything that does not need an open repository waits for this
+        // call first.
+        unsafe {
+            for level in levels {
+                let _ = opts::set_search_path(level, "");
+            }
+            let _ = opts::set_verify_owner_validation(false);
+        }
+    });
 }
 
 impl GitTextEngine {
+    fn directory(dits_dir: &Path) -> PathBuf {
+        dits_dir.join("objects").join("git")
+    }
+
     /// Initialize a new Git object store within the Dits repository.
     ///
     /// Creates `.dits/objects/git/` as a bare Git repository.
     pub fn init(dits_dir: &Path) -> GitResult<Self> {
-        let git_dir = dits_dir.join("objects").join("git");
+        isolate_libgit2();
+        let git_dir = Self::directory(dits_dir);
         fs::create_dir_all(&git_dir)?;
-
-        // Initialize as bare repository (no working directory)
         let repo = GitRepo::init_bare(&git_dir)?;
-
-        Ok(Self { git_dir, repo })
+        Self::prepare_for_writing(git_dir, repo)
     }
 
     /// Open an existing Git object store.
     pub fn open(dits_dir: &Path) -> GitResult<Self> {
-        let git_dir = dits_dir.join("objects").join("git");
-
+        isolate_libgit2();
+        let git_dir = Self::directory(dits_dir);
         if !git_dir.exists() {
             return Err(GitEngineError::NotInitialized);
         }
+        let repo = GitRepo::open_bare(&git_dir).or_else(|error| {
+            // Tools that copy files only leave out empty directories, and Git
+            // does not recognize a store without them.
+            if git_dir.join("HEAD").is_file() {
+                for directory in REQUIRED_DIRECTORIES {
+                    let _ = fs::create_dir_all(git_dir.join(directory));
+                }
+            }
+            GitRepo::open_bare(&git_dir).map_err(|_| error)
+        })?;
+        Self::prepare_for_writing(git_dir, repo)
+    }
 
-        let repo = GitRepo::open_bare(&git_dir)?;
+    /// Open an existing Git object store without changing anything on disk.
+    pub fn open_read_only(dits_dir: &Path) -> GitResult<Self> {
+        isolate_libgit2();
+        let git_dir = Self::directory(dits_dir);
+        let objects = git_dir.join("objects");
+        if !objects.is_dir() {
+            return Err(GitEngineError::NotInitialized);
+        }
+        let repo = GitRepo::open_bare(&git_dir).or_else(|_| {
+            // Reading blobs needs nothing but the object directory.
+            let database = Odb::new()?;
+            database.add_disk_alternate(&objects.to_string_lossy())?;
+            GitRepo::from_odb(database)
+        })?;
+        Ok(Self { git_dir, repo: Mutex::new(repo) })
+    }
 
-        Ok(Self { git_dir, repo })
+    fn prepare_for_writing(git_dir: PathBuf, repo: GitRepo) -> GitResult<Self> {
+        // On Linux `ObjectStore::flush` covers this directory as well.
+        // Elsewhere Git itself has to make sure that a blob survives a power
+        // loss.
+        if cfg!(not(any(target_os = "linux", target_os = "android"))) {
+            let mut config = repo.config()?;
+            if !config.get_bool("core.fsyncobjectfiles").unwrap_or(false) {
+                config.set_bool("core.fsyncobjectfiles", true)?;
+            }
+        }
+        Ok(Self { git_dir, repo: Mutex::new(repo) })
     }
 
     /// Check if the Git object store exists.
     pub fn exists(dits_dir: &Path) -> bool {
-        dits_dir.join("objects").join("git").exists()
+        Self::directory(dits_dir).exists()
     }
 
     /// Get the path to the Git object store.
@@ -91,17 +163,21 @@ impl GitTextEngine {
         &self.git_dir
     }
 
+    fn repo(&self) -> MutexGuard<'_, GitRepo> {
+        self.repo.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     // ===== Blob Operations =====
 
     /// Store content as a Git blob and return its OID.
     pub fn store_blob(&self, content: &[u8]) -> GitResult<Oid> {
-        let oid = self.repo.blob(content)?;
-        Ok(oid)
+        Ok(self.repo().blob(content)?)
     }
 
     /// Read a blob by its OID.
     pub fn read_blob(&self, oid: Oid) -> GitResult<Vec<u8>> {
-        let blob = self.repo.find_blob(oid)?;
+        let repo = self.repo();
+        let blob = repo.find_blob(oid)?;
         Ok(blob.content().to_vec())
     }
 
@@ -113,7 +189,7 @@ impl GitTextEngine {
 
     /// Check if a blob exists.
     pub fn has_blob(&self, oid: Oid) -> bool {
-        self.repo.find_blob(oid).is_ok()
+        self.repo().find_blob(oid).is_ok()
     }
 
     /// Parse an OID from a hex string.
@@ -201,67 +277,62 @@ impl GitTextEngine {
         Ok(Self::diff_text(&old_content, &new_content, context_lines))
     }
 
-    // ===== Merge Operations (using `similar` crate) =====
+    // ===== Merge Operations (using libgit2) =====
 
     /// Perform a 3-way merge with conflict markers.
     ///
-    /// Returns the merged content. If there are conflicts, the content
-    /// will contain conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`).
+    /// This is Git's own merge algorithm: both versions are aligned with the
+    /// common ancestor by diffing, so inserted or deleted lines do not disturb
+    /// unrelated edits further down. Line endings and a missing final newline
+    /// are preserved. As in Git, edits to touching lines are reported as a
+    /// conflict rather than combined.
+    ///
+    /// If there are conflicts, the content contains conflict markers
+    /// (`<<<<<<<`, `=======`, `>>>>>>>`).
     pub fn merge_text(
-        base: &str,
-        ours: &str,
-        theirs: &str,
+        base: impl AsRef<[u8]>,
+        ours: impl AsRef<[u8]>,
+        theirs: impl AsRef<[u8]>,
         ours_label: &str,
         theirs_label: &str,
-    ) -> MergeResult {
-        // Use simple line-by-line merge
-        let base_lines: Vec<&str> = base.lines().collect();
-        let ours_lines: Vec<&str> = ours.lines().collect();
-        let theirs_lines: Vec<&str> = theirs.lines().collect();
-
-        let mut result = String::new();
-        let mut conflicts = 0;
-
-        // Simple merge: if both sides change differently from base, it's a
-        // conflict
-        let max_len = base_lines
-            .len()
-            .max(ours_lines.len())
-            .max(theirs_lines.len());
-
-        for i in 0..max_len {
-            let base_line = base_lines.get(i).copied().unwrap_or("");
-            let ours_line = ours_lines.get(i).copied().unwrap_or("");
-            let theirs_line = theirs_lines.get(i).copied().unwrap_or("");
-
-            if ours_line == theirs_line {
-                // Both agree - use either
-                result.push_str(ours_line);
-                result.push('\n');
-            } else if ours_line == base_line {
-                // Only theirs changed
-                result.push_str(theirs_line);
-                result.push('\n');
-            } else if theirs_line == base_line {
-                // Only ours changed
-                result.push_str(ours_line);
-                result.push('\n');
-            } else {
-                // Both changed differently - conflict!
-                conflicts += 1;
-                result.push_str(&format!("<<<<<<< {}\n", ours_label));
-                result.push_str(ours_line);
-                result.push_str("\n=======\n");
-                result.push_str(theirs_line);
-                result.push_str(&format!("\n>>>>>>> {}\n", theirs_label));
-            }
+    ) -> GitResult<MergeResult> {
+        // This works without a repository, but `git2::merge_file` does not
+        // initialize the library itself.
+        isolate_libgit2();
+        let (base, ours, theirs) = (base.as_ref(), ours.as_ref(), theirs.as_ref());
+        // If at most one side changed there is nothing to combine. Answering
+        // here also covers an empty result, which the libgit2 binding cannot
+        // represent safely.
+        if ours == theirs || theirs == base {
+            return Ok(MergeResult::Clean { content: ours.to_vec() });
+        }
+        if ours == base {
+            return Ok(MergeResult::Clean { content: theirs.to_vec() });
         }
 
-        if conflicts > 0 {
-            MergeResult::Conflict { content: result.into_bytes(), marker_count: conflicts }
-        } else {
-            MergeResult::Clean { content: result.into_bytes() }
+        // Labels become C strings, which cannot contain NUL.
+        let label = |label: &str| label.replace('\0', "");
+        let mut options = MergeFileOptions::new();
+        options
+            .our_label(label(ours_label))
+            .their_label(label(theirs_label));
+
+        let (mut base_input, mut ours_input, mut theirs_input) =
+            (MergeFileInput::new(), MergeFileInput::new(), MergeFileInput::new());
+        base_input.content(base);
+        ours_input.content(ours);
+        theirs_input.content(theirs);
+        let merged = git2::merge_file(&base_input, &ours_input, &theirs_input, Some(&mut options))?;
+
+        let content = merged.content().to_vec();
+        if merged.is_automergeable() {
+            return Ok(MergeResult::Clean { content });
         }
+        let marker_count = content
+            .split(|byte| *byte == b'\n')
+            .filter(|line| line.starts_with(b"<<<<<<< "))
+            .count();
+        Ok(MergeResult::Conflict { content, marker_count })
     }
 
     /// Merge two blobs with a common ancestor.
@@ -274,13 +345,13 @@ impl GitTextEngine {
         theirs_label: &str,
     ) -> GitResult<MergeResult> {
         let base = ancestor_oid
-            .map(|oid| self.read_blob_str(oid))
+            .map(|oid| self.read_blob(oid))
             .transpose()?
             .unwrap_or_default();
-        let ours = self.read_blob_str(ours_oid)?;
-        let theirs = self.read_blob_str(theirs_oid)?;
+        let ours = self.read_blob(ours_oid)?;
+        let theirs = self.read_blob(theirs_oid)?;
 
-        Ok(Self::merge_text(&base, &ours, &theirs, ours_label, theirs_label))
+        Self::merge_text(base, ours, theirs, ours_label, theirs_label)
     }
 
     // ===== Blame Operations =====
@@ -308,7 +379,8 @@ impl GitTextEngine {
 
     /// Get statistics about the Git object store.
     pub fn stats(&self) -> GitResult<GitStoreStats> {
-        let odb = self.repo.odb()?;
+        let repo = self.repo();
+        let odb = repo.odb()?;
         let mut blob_count = 0;
         let mut total_size = 0u64;
 
@@ -530,33 +602,86 @@ mod tests {
         assert!(!diff.hunks.is_empty());
     }
 
+    fn merge(base: &str, ours: &str, theirs: &str) -> MergeResult {
+        GitTextEngine::merge_text(base, ours, theirs, "HEAD", "feature").unwrap()
+    }
+
     #[test]
     fn test_merge_clean() {
-        let base = "line1\nline2\nline3\n";
-        let ours = "line1\nline2 modified\nline3\n";
-        let theirs = "line1\nline2\nline3 modified\n";
-
-        let result = GitTextEngine::merge_text(base, ours, theirs, "HEAD", "feature");
+        let result = merge(
+            "line1\nline2\nline3\nline4\n",
+            "line1\nline2 modified\nline3\nline4\n",
+            "line1\nline2\nline3\nline4 modified\n",
+        );
 
         assert!(result.is_clean());
-        let content = result.content_str().unwrap();
-        assert!(content.contains("line2 modified"));
-        assert!(content.contains("line3 modified"));
+        assert_eq!(result.content_str().unwrap(), "line1\nline2 modified\nline3\nline4 modified\n");
+    }
+
+    #[test]
+    fn test_merge_aligns_lines_after_insertions_and_deletions() {
+        // Comparing lines by position used to produce "a\nc\n\nd\n" here.
+        let result = merge("a\nb\nc\n", "a\nb\nc\nd\n", "a\nc\n");
+        assert!(result.is_clean());
+        assert_eq!(result.content_str().unwrap(), "a\nc\nd\n");
+
+        let result = merge("1\n2\n3\n4\n5\n", "0\n1\n2\n3\n4\n5\n", "1\n2\n3\n4\nfive\n");
+        assert!(result.is_clean());
+        assert_eq!(result.content_str().unwrap(), "0\n1\n2\n3\n4\nfive\n");
+    }
+
+    #[test]
+    fn test_merge_preserves_line_endings_and_missing_final_newline() {
+        let result = merge("a\r\nb\r\nc\r\nd", "A\r\nb\r\nc\r\nd", "a\r\nb\r\nc\r\nD");
+        assert!(result.is_clean());
+        assert_eq!(result.content_str().unwrap(), "A\r\nb\r\nc\r\nD");
+    }
+
+    #[test]
+    fn test_merge_accepts_text_that_is_not_utf8() {
+        let result = GitTextEngine::merge_text(
+            b"caf\xe9\nb\nc\n",
+            b"caf\xe9\nb\nC\n",
+            b"Caf\xe9\nb\nc\n",
+            "HEAD",
+            "feature",
+        )
+        .unwrap();
+        assert!(result.is_clean());
+        assert_eq!(result.content(), b"Caf\xe9\nb\nC\n");
+    }
+
+    #[test]
+    fn test_merge_can_produce_an_empty_file() {
+        let result = merge("a\n", "", "a\n");
+        assert!(result.is_clean());
+        assert!(result.content().is_empty());
     }
 
     #[test]
     fn test_merge_conflict() {
-        let base = "line1\nline2\nline3\n";
-        let ours = "line1\nours version\nline3\n";
-        let theirs = "line1\ntheirs version\nline3\n";
-
-        let result = GitTextEngine::merge_text(base, ours, theirs, "HEAD", "feature");
+        let result = merge(
+            "line1\nline2\nline3\n",
+            "line1\nours version\nline3\n",
+            "line1\ntheirs version\nline3\n",
+        );
 
         assert!(result.is_conflict());
         let content = result.content_str().unwrap();
-        assert!(content.contains("<<<<<<<"));
+        assert!(content.contains("<<<<<<< HEAD"));
         assert!(content.contains("======="));
-        assert!(content.contains(">>>>>>>"));
+        assert!(content.contains(">>>>>>> feature"));
+        assert!(matches!(result, MergeResult::Conflict { marker_count: 1, .. }));
+    }
+
+    #[test]
+    fn test_merge_reports_edits_to_touching_lines_as_a_conflict() {
+        let result = merge(
+            "line1\nline2\nline3\n",
+            "line1\nline2 modified\nline3\n",
+            "line1\nline2\nline3 modified\n",
+        );
+        assert!(result.is_conflict());
     }
 
     #[test]

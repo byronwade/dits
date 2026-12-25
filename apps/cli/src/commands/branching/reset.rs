@@ -1,167 +1,109 @@
 //! Reset command implementation.
 
-use std::{fs, path::Path};
-
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use clap::Args;
 use console::style;
 
-use crate::{
-    core::{FileStatus, Index, IndexEntry},
-    store::Repository,
+use super::{
+    checkout::{lone_commit, warn_about_lone_commit},
+    outcome::summarize,
+    restore::unstage,
 };
+use crate::{commands::workspace::Workspace, core::Hash, store::ResetMode};
 
-/// Reset mode determines what gets reset.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ResetMode {
-    /// Only move HEAD (default).
-    Soft,
-    /// Move HEAD and reset index (unstage all).
-    Mixed,
-    /// Move HEAD, reset index, and reset working tree.
-    Hard,
+/// Arguments of `dits reset`.
+#[derive(Args, Debug)]
+pub struct ResetArgs {
+    /// Commit to reset to (default: HEAD), or files to unstage
+    #[arg(value_name = "COMMIT|PATH")]
+    targets: Vec<String>,
+    /// Only move the branch
+    #[arg(long, conflicts_with_all = ["mixed", "hard", "paths"])]
+    soft:    bool,
+    /// Move the branch and reset the index (default)
+    #[arg(long, conflicts_with_all = ["hard", "paths"])]
+    mixed:   bool,
+    /// Move the branch, reset the index, and overwrite changed files
+    #[arg(long, conflicts_with = "paths")]
+    hard:    bool,
+    /// Files to unstage
+    #[arg(last = true)]
+    paths:   Vec<String>,
 }
 
-/// Reset the repository to a specific state.
-pub fn reset(target: Option<&str>, mode: ResetMode, paths: &[String]) -> Result<()> {
-    let repo = Repository::open(Path::new("."))
-        .context("Not a Dits repository (or any parent directory)")?;
-
+/// Move the current branch to another commit, or unstage individual files.
+pub fn reset(args: &ResetArgs) -> Result<()> {
+    let workspace = Workspace::open()?;
+    let repo = &workspace.repo;
+    let head = repo.head()?;
+    let (named, paths) = split_targets(&workspace, args)?;
     if !paths.is_empty() {
-        // Path-based reset (unstage specific files)
-        reset_paths(&repo, paths)?;
-    } else {
-        // Commit-based reset
-        reset_to_commit(&repo, target, mode)?;
-    }
-
-    Ok(())
-}
-
-/// Reset specific paths (unstage them).
-fn reset_paths(repo: &Repository, paths: &[String]) -> Result<()> {
-    let index_path = repo.dits_dir().join("index");
-    let json = fs::read_to_string(&index_path)?;
-    let mut index = Index::from_json(&json)?;
-
-    let mut unstaged = 0;
-
-    for path in paths {
-        if let Some(entry) = index.entries.get_mut(path) {
-            if entry.status != FileStatus::Unchanged {
-                entry.status = FileStatus::Unchanged;
-                unstaged += 1;
-                println!("{} Unstaged '{}'", style("U").yellow().bold(), style(path).cyan());
-            }
-        } else {
-            println!("{} Path '{}' not in index", style("!").yellow().bold(), path);
+        if args.soft || args.mixed || args.hard {
+            bail!("--soft, --mixed, and --hard reset a whole commit, not single files");
         }
+        return unstage(&workspace, &paths, named.or(head));
     }
 
-    // Save updated index
-    fs::write(&index_path, index.to_json())?;
-
-    if unstaged > 0 {
-        println!(
-            "\n{} Unstaged {} file{}",
-            style("->").green().bold(),
-            unstaged,
-            if unstaged == 1 { "" } else { "s" }
-        );
-    }
-
-    Ok(())
+    let mode = if args.soft {
+        ResetMode::Soft
+    } else if args.hard {
+        ResetMode::Hard
+    } else {
+        ResetMode::Mixed
+    };
+    let commit = named.or(head).context("there are no commits yet")?;
+    let left = lone_commit(repo)?;
+    let target = args.targets.first().map_or("HEAD", String::as_str);
+    let result = repo.reset(&commit, mode, &format!("reset: moving to {target}"))?;
+    let kept = match mode {
+        ResetMode::Soft => " (index and files unchanged)",
+        ResetMode::Mixed => " (index reset, files unchanged)",
+        ResetMode::Hard => " (hard reset)",
+    };
+    println!(
+        "{} HEAD is now at {}{kept}",
+        style("✓").green().bold(),
+        style(commit.short()).yellow()
+    );
+    println!(
+        "  {}",
+        style(
+            repo.load_commit(&commit)?
+                .message
+                .lines()
+                .next()
+                .unwrap_or("")
+        )
+        .dim()
+    );
+    summarize(&result);
+    warn_about_lone_commit(repo, left)
 }
 
-/// Reset to a specific commit.
-fn reset_to_commit(repo: &Repository, target: Option<&str>, mode: ResetMode) -> Result<()> {
-    // Resolve target (default to HEAD)
-    let target_hash = if let Some(ref_str) = target {
-        repo.resolve_ref_or_prefix(ref_str)?
-            .with_context(|| format!("Could not resolve '{}' to a commit", ref_str))?
-    } else {
-        repo.head()?.context("No commits yet")?
+/// Separate the commit from the files. Without `--`, the first argument may be
+/// either.
+fn split_targets(workspace: &Workspace, args: &ResetArgs) -> Result<(Option<Hash>, Vec<String>)> {
+    let Some((first, rest)) = args.targets.split_first() else {
+        return Ok((None, args.paths.clone()));
     };
-
-    let target_commit = repo.objects().load_commit(&target_hash)?;
-
-    match mode {
-        ResetMode::Soft => {
-            // Only move HEAD
-            if let Some(branch) = repo.current_branch()? {
-                repo.refs().set_branch(&branch, &target_hash)?;
-            } else {
-                repo.refs().set_head_detached(&target_hash)?;
-            }
-
-            println!(
-                "{} HEAD is now at {}",
-                style("->").green().bold(),
-                &target_hash.to_hex()[..8]
-            );
-        },
-
-        ResetMode::Mixed => {
-            // Move HEAD and reset index
-            if let Some(branch) = repo.current_branch()? {
-                repo.refs().set_branch(&branch, &target_hash)?;
-            } else {
-                repo.refs().set_head_detached(&target_hash)?;
-            }
-
-            // Reset index to match target commit
-            let manifest = repo.objects().load_manifest(&target_commit.manifest)?;
-            let mut new_index = Index::from_commit(target_hash);
-
-            for (path, entry) in manifest.iter() {
-                let idx_entry = IndexEntry::new(
-                    path.clone(),
-                    entry.content_hash,
-                    entry.size,
-                    0,
-                    0o644, // Default mode
-                    entry.file_type,
-                    entry.symlink_target.clone(),
-                    entry.chunks.clone(),
-                );
-                new_index.stage(idx_entry);
-            }
-
-            let index_path = repo.dits_dir().join("index");
-            fs::write(&index_path, new_index.to_json())?;
-
-            println!(
-                "{} HEAD is now at {} (index reset)",
-                style("->").green().bold(),
-                &target_hash.to_hex()[..8]
-            );
-        },
-
-        ResetMode::Hard => {
-            // Move HEAD, reset index, and reset working tree
-            if let Some(branch) = repo.current_branch()? {
-                repo.refs().set_branch(&branch, &target_hash)?;
-            } else {
-                repo.refs().set_head_detached(&target_hash)?;
-            }
-
-            // Checkout the target commit (this resets both index and working
-            // tree)
-            let result = repo.checkout(&target_hash)?;
-
-            println!(
-                "{} HEAD is now at {} (hard reset)",
-                style("->").green().bold(),
-                &target_hash.to_hex()[..8]
-            );
-            println!(
-                "   {} file{} restored",
-                result.files_restored,
-                if result.files_restored == 1 { "" } else { "s" }
-            );
-        },
+    let commit = workspace.repo.resolve_revision(first)?;
+    if !args.paths.is_empty() {
+        if let Some(extra) = rest.first() {
+            bail!("'{extra}' does not belong between the commit and the files");
+        }
+        let commit = commit.with_context(|| format!("'{first}' is not a commit"))?;
+        return Ok((Some(commit), args.paths.clone()));
     }
-
-    println!("   {}", style(&target_commit.message).dim());
-
-    Ok(())
+    let is_file = workspace
+        .path(first)
+        .is_ok_and(|path| workspace.repo.is_tracked(&path).unwrap_or(false));
+    match commit {
+        Some(_) if is_file => bail!(
+            "'{first}' is both a commit and a file. Write \"dits reset refs/heads/{first}\" or \
+             \"dits reset -- {first}\"."
+        ),
+        Some(commit) => Ok((Some(commit), rest.to_vec())),
+        None if is_file => Ok((None, args.targets.clone())),
+        None => bail!("'{first}' is neither a commit nor a tracked file"),
+    }
 }

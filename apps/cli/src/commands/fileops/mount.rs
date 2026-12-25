@@ -16,7 +16,7 @@ pub fn mount(mount_point: &str, commit: Option<&str>, cache_mb: u64) -> Result<(
     // Resolve commit
     let commit_hash = match commit {
         Some(ref_str) => repo
-            .resolve_ref(ref_str)?
+            .resolve_revision(ref_str)?
             .ok_or_else(|| anyhow::anyhow!("Cannot resolve: {}", ref_str))?,
         None => repo
             .head()?

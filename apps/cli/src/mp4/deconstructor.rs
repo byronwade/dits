@@ -64,6 +64,18 @@ impl Deconstructor {
     pub fn deconstruct<P: AsRef<Path>>(path: P) -> Result<DeconstructedMp4, DeconstructError> {
         let path = path.as_ref();
         let structure = Mp4Parser::parse(path)?;
+        Self::deconstruct_parsed(path, structure)
+    }
+
+    /// Deconstruct a file whose structure has already been parsed.
+    ///
+    /// Everything except the media payload is read into memory. Callers that
+    /// handle untrusted or very large files check the atom sizes in `structure`
+    /// first.
+    pub fn deconstruct_parsed<P: AsRef<Path>>(
+        path: P,
+        structure: Mp4Structure,
+    ) -> Result<DeconstructedMp4, DeconstructError> {
         let mut file = File::open(path)?;
 
         // Read ftyp

@@ -1,8 +1,13 @@
 //! Content-addressable store (CAS) for chunks, manifests, commits, and blobs.
 //!
 //! Objects are immutable and named by a content hash. Writers stage bytes in a
-//! temporary file in the destination directory and link the completed inode
-//! into place without replacement, so readers never observe a partial object.
+//! temporary file in the destination directory and rename the completed file
+//! into place, so readers never observe a partial object.
+//!
+//! Chunks and blobs are written in bulk and made durable together. Storing a
+//! manifest or commit, and saving the index, first flushes everything written
+//! before it. Nothing that survives a power loss can therefore refer to an
+//! object that did not.
 //!
 //! Layout:
 //! ```text
@@ -20,14 +25,16 @@
 //! ```
 
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
+use flate2::read::GzDecoder;
 use thiserror::Error;
-use uuid::Uuid;
 
+use super::atomic::{flush_written_files, sync_directory, temporary_path_in, write_out};
 use crate::{
     core::{Chunk, Commit, Hash, Hasher, Manifest},
     security::{decrypt_chunk, encrypt_chunk, EncryptedChunk, UserSecret},
@@ -64,6 +71,11 @@ pub enum ObjectError {
 const MAX_CHUNK_DATA_SIZE: u64 = 64 * 1024 * 1024;
 const MAX_STORED_CHUNK_SIZE: u64 = MAX_CHUNK_DATA_SIZE + 1024;
 
+/// Directories beside `objects/` that hold frozen chunks as they are.
+const PLAIN_TIERS: [&str; 2] = ["warm", "cold"];
+/// Directory beside `objects/` that holds frozen chunks compressed with gzip.
+const COMPRESSED_TIER: &str = "archive";
+
 /// Type of object in the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectType {
@@ -89,14 +101,24 @@ impl ObjectType {
     }
 }
 
+/// How soon an object has to survive a power loss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Durability {
+    /// Before anything can refer to it, at the next [`ObjectStore::flush`].
+    Deferred,
+    /// When the call returns, because a ref may name it next.
+    Immediate,
+}
+
 /// Write an immutable object without exposing a partial destination file.
 ///
-/// The temporary file lives beside the destination, which keeps the final
-/// publication on the same filesystem. A hard link is used instead of rename:
-/// unlike a normal Unix rename, it never replaces a destination created by a
-/// competing writer. The temporary name is removed after publication.
-fn write_atomic_if_missing(path: &Path, data: &[u8]) -> io::Result<bool> {
-    if path.exists() {
+/// Returns whether the object was written. An object that is already there is
+/// kept, unless its size shows that a crash or a copy cut it short. Trusting
+/// such a file would silently record a version that can never be restored.
+fn write_object(path: &Path, data: &[u8], durability: Durability) -> io::Result<bool> {
+    let is_intact =
+        |metadata: fs::Metadata| metadata.is_file() && metadata.len() == data.len() as u64;
+    if fs::symlink_metadata(path).is_ok_and(is_intact) {
         return Ok(false);
     }
 
@@ -105,42 +127,67 @@ fn write_atomic_if_missing(path: &Path, data: &[u8]) -> io::Result<bool> {
     })?;
     fs::create_dir_all(parent)?;
 
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("object");
-    let temp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4().simple()));
-
-    let write_result = (|| -> io::Result<()> {
+    let temporary = temporary_path_in(parent);
+    let result = (|| {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp_path)?;
+            .open(&temporary)?;
         file.write_all(data)?;
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
+        match durability {
+            Durability::Deferred => write_out(&file)?,
+            Durability::Immediate => file.sync_all()?,
+        }
+        drop(file);
+        // Objects are named by their content, so replacing one that a competing
+        // writer published in the meantime changes nothing. Unlike a hard link,
+        // a rename also works on exFAT and on network drives.
+        fs::rename(&temporary, path)
     })();
 
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(error);
-    }
-
-    match fs::hard_link(&temp_path, path) {
+    match result {
         Ok(()) => {
-            let _ = fs::remove_file(&temp_path);
+            if durability == Durability::Immediate {
+                sync_directory(parent);
+            }
             Ok(true)
         },
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists || path.exists() => {
-            let _ = fs::remove_file(&temp_path);
-            Ok(false)
-        },
         Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            Err(error)
+            let _ = fs::remove_file(&temporary);
+            // Windows refuses to replace a file that another process is
+            // reading.
+            if fs::symlink_metadata(path).is_ok_and(is_intact) {
+                Ok(false)
+            } else {
+                Err(error)
+            }
         },
     }
+}
+
+/// Read a stored chunk, or `None` if there is no such file.
+fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, ObjectError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let size = file.metadata()?.len();
+    let too_large = |size| ObjectError::ObjectTooLarge {
+        kind: "stored chunk",
+        size,
+        max: MAX_STORED_CHUNK_SIZE,
+    };
+    if size > MAX_STORED_CHUNK_SIZE {
+        return Err(too_large(size));
+    }
+    let mut data = Vec::with_capacity(size as usize);
+    file.take(MAX_STORED_CHUNK_SIZE + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_STORED_CHUNK_SIZE {
+        return Err(too_large(data.len() as u64));
+    }
+    Ok(Some(data))
 }
 
 fn validate_manifest_paths(manifest: &Manifest) -> Result<(), ObjectError> {
@@ -164,6 +211,8 @@ pub struct ObjectStore {
     root:       PathBuf,
     /// Encryption configuration (if enabled).
     encryption: Option<EncryptionConfig>,
+    /// Whether objects were written that might not survive a power loss yet.
+    unflushed:  AtomicBool,
 }
 
 /// Encryption configuration for the object store.
@@ -176,7 +225,11 @@ pub struct EncryptionConfig {
 impl ObjectStore {
     /// Create a new object store.
     pub fn new(dits_dir: &Path) -> Self {
-        Self { root: dits_dir.join("objects"), encryption: None }
+        Self {
+            root:       dits_dir.join("objects"),
+            encryption: None,
+            unflushed:  AtomicBool::new(false),
+        }
     }
 
     /// Create a new object store with encryption enabled.
@@ -184,6 +237,7 @@ impl ObjectStore {
         Self {
             root:       dits_dir.join("objects"),
             encryption: Some(EncryptionConfig { user_secret }),
+            unflushed:  AtomicBool::new(false),
         }
     }
 
@@ -206,6 +260,11 @@ impl ObjectStore {
         Ok(())
     }
 
+    /// Whether an object is stored, without checking its content.
+    pub fn has(&self, obj_type: ObjectType, hash: &Hash) -> bool {
+        self.object_path(obj_type, hash).is_file()
+    }
+
     /// Get the path for an object.
     fn object_path(&self, obj_type: ObjectType, hash: &Hash) -> PathBuf {
         let hex = hash.to_hex();
@@ -213,6 +272,66 @@ impl ObjectStore {
             .join(obj_type.dir_name())
             .join(&hex[..2])
             .join(&hex[2..])
+    }
+
+    fn write_deferred(&self, path: &Path, data: &[u8]) -> io::Result<bool> {
+        let written = write_object(path, data, Durability::Deferred)?;
+        if written {
+            self.unflushed.store(true, Ordering::Release);
+        }
+        Ok(written)
+    }
+
+    fn write_immediate(&self, path: &Path, data: &[u8]) -> io::Result<bool> {
+        self.flush()?;
+        write_object(path, data, Durability::Immediate)
+    }
+
+    /// Make every object written so far survive a power loss.
+    pub fn flush(&self) -> io::Result<()> {
+        if self.unflushed.swap(false, Ordering::AcqRel) {
+            if let Err(error) = flush_written_files(&self.root) {
+                self.unflushed.store(true, Ordering::Release);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Hashes and stored sizes of all objects of one type, in no particular
+    /// order. Files that are not objects, such as leftovers of an interrupted
+    /// write, are skipped.
+    pub fn list(&self, obj_type: ObjectType) -> io::Result<Vec<(Hash, u64)>> {
+        let mut objects = Vec::new();
+        let fanouts = match fs::read_dir(self.root.join(obj_type.dir_name())) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(objects),
+            Err(error) => return Err(error),
+        };
+        for fanout in fanouts {
+            let fanout = fanout?;
+            if !fanout.file_type()?.is_dir() {
+                continue;
+            }
+            let prefix = fanout.file_name();
+            for object in fs::read_dir(fanout.path())? {
+                let object = object?;
+                if !object.file_type()?.is_file() {
+                    continue;
+                }
+                let name = object.file_name();
+                let hash = match (prefix.to_str(), name.to_str()) {
+                    (Some(prefix), Some(name)) if prefix.len() == 2 => {
+                        Hash::from_hex(&format!("{prefix}{name}")).ok()
+                    },
+                    _ => None,
+                };
+                if let Some(hash) = hash {
+                    objects.push((hash, object.metadata()?.len()));
+                }
+            }
+        }
+        Ok(objects)
     }
 
     // ========== Chunk Operations ==========
@@ -237,41 +356,29 @@ impl ObjectStore {
             let serialized = bincode::serialize(&encrypted).map_err(|error| {
                 ObjectError::SerializationError(format!("Serialization failed: {error}"))
             })?;
-            write_atomic_if_missing(&path, &serialized).map_err(ObjectError::Io)
+            self.write_deferred(&path, &serialized)
+                .map_err(ObjectError::Io)
         } else {
             // Borrow plaintext directly instead of cloning every chunk before
             // writing it.
-            write_atomic_if_missing(&path, &chunk.data).map_err(ObjectError::Io)
+            self.write_deferred(&path, &chunk.data)
+                .map_err(ObjectError::Io)
         }
     }
 
     /// Load a chunk by hash.
     ///
-    /// If encryption is enabled, the stored payload is decrypted before its
-    /// plaintext checksum is verified.
+    /// Chunks that `dits freeze` moved to another tier are found there, so
+    /// freezing never makes a version unreadable. If encryption is enabled, the
+    /// stored payload is decrypted before its plaintext checksum is verified.
     pub fn load_chunk(&self, hash: &Hash) -> Result<Chunk, ObjectError> {
         let path = self.object_path(ObjectType::Chunk, hash);
-
-        if !path.exists() {
-            return Err(ObjectError::NotFound(hash.to_hex()));
-        }
-
-        let stored_size = path.metadata()?.len();
-        if stored_size > MAX_STORED_CHUNK_SIZE {
-            return Err(ObjectError::ObjectTooLarge {
-                kind: "stored chunk",
-                size: stored_size,
-                max:  MAX_STORED_CHUNK_SIZE,
-            });
-        }
-        let stored_data = fs::read(&path)?;
-        if stored_data.len() as u64 > MAX_STORED_CHUNK_SIZE {
-            return Err(ObjectError::ObjectTooLarge {
-                kind: "stored chunk",
-                size: stored_data.len() as u64,
-                max:  MAX_STORED_CHUNK_SIZE,
-            });
-        }
+        let stored_data = match read_bounded(&path)? {
+            Some(data) => data,
+            None => self
+                .read_frozen_chunk(hash)?
+                .ok_or_else(|| ObjectError::NotFound(hash.to_hex()))?,
+        };
 
         let plaintext_data = if let Some(config) = &self.encryption {
             // Fail closed: when encryption is enabled, refuse opaque plaintext
@@ -312,9 +419,38 @@ impl ObjectStore {
         Ok(Chunk::with_hash(*hash, plaintext_data))
     }
 
+    /// Where `dits freeze` puts a chunk of the given tier.
+    fn frozen_path(&self, tier: &str, hash: &Hash) -> PathBuf {
+        let hex = hash.to_hex();
+        self.root
+            .with_file_name(tier)
+            .join(&hex[..2])
+            .join(&hex[2..])
+    }
+
+    fn read_frozen_chunk(&self, hash: &Hash) -> Result<Option<Vec<u8>>, ObjectError> {
+        for tier in PLAIN_TIERS {
+            if let Some(data) = read_bounded(&self.frozen_path(tier, hash))? {
+                return Ok(Some(data));
+            }
+        }
+        let Some(compressed) = read_bounded(&self.frozen_path(COMPRESSED_TIER, hash))? else {
+            return Ok(None);
+        };
+        let mut data = Vec::new();
+        GzDecoder::new(compressed.as_slice())
+            .take(MAX_STORED_CHUNK_SIZE)
+            .read_to_end(&mut data)?;
+        Ok(Some(data))
+    }
+
     /// Check if a chunk exists.
     pub fn has_chunk(&self, hash: &Hash) -> bool {
         self.object_path(ObjectType::Chunk, hash).exists()
+            || PLAIN_TIERS
+                .iter()
+                .chain([&COMPRESSED_TIER])
+                .any(|tier| self.frozen_path(tier, hash).exists())
     }
 
     /// Get the size of a stored chunk.
@@ -330,7 +466,7 @@ impl ObjectStore {
     pub fn store_blob(&self, data: &[u8]) -> Result<(Hash, bool), ObjectError> {
         let hash = Hasher::hash(data);
         let path = self.object_path(ObjectType::Blob, &hash);
-        let was_new = write_atomic_if_missing(&path, data)?;
+        let was_new = self.write_deferred(&path, data)?;
         Ok((hash, was_new))
     }
 
@@ -385,10 +521,15 @@ impl ObjectStore {
     /// Store a manifest as JSON and return its content hash.
     pub fn store_manifest(&self, manifest: &Manifest) -> Result<Hash, ObjectError> {
         validate_manifest_paths(manifest)?;
+        if let Some(path) = manifest.file_used_as_directory() {
+            return Err(ObjectError::InvalidManifest(format!(
+                "'{path}' is recorded both as a file and as a folder"
+            )));
+        }
         let data = manifest.to_json();
         let hash = Hasher::hash(data.as_bytes());
         let path = self.object_path(ObjectType::Manifest, &hash);
-        let _ = write_atomic_if_missing(&path, data.as_bytes())?;
+        self.write_immediate(&path, data.as_bytes())?;
         Ok(hash)
     }
 
@@ -432,7 +573,7 @@ impl ObjectStore {
         }
         let path = self.object_path(ObjectType::Commit, &commit.hash);
         let json = commit.to_json();
-        let _ = write_atomic_if_missing(&path, json.as_bytes())?;
+        self.write_immediate(&path, json.as_bytes())?;
         Ok(())
     }
 
@@ -467,26 +608,10 @@ impl ObjectStore {
 
     /// Count chunks, manifests, and commits.
     pub fn count_objects(&self) -> io::Result<(usize, usize, usize)> {
-        let count_dir = |obj_type: ObjectType| -> io::Result<usize> {
-            let dir = self.root.join(obj_type.dir_name());
-            if !dir.exists() {
-                return Ok(0);
-            }
-
-            let mut count = 0;
-            for entry in walkdir::WalkDir::new(&dir) {
-                let entry = entry?;
-                if entry.file_type().is_file() {
-                    count += 1;
-                }
-            }
-            Ok(count)
-        };
-
         Ok((
-            count_dir(ObjectType::Chunk)?,
-            count_dir(ObjectType::Manifest)?,
-            count_dir(ObjectType::Commit)?,
+            self.list(ObjectType::Chunk)?.len(),
+            self.list(ObjectType::Manifest)?.len(),
+            self.list(ObjectType::Commit)?.len(),
         ))
     }
 
@@ -510,13 +635,99 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_atomic_writer_does_not_replace_an_existing_object() {
+    fn an_intact_object_is_not_written_again() {
         let temp = tempdir().unwrap();
-        let path = temp.path().join("object");
+        let path = temp.path().join("aa").join("object");
 
-        assert!(write_atomic_if_missing(&path, b"first").unwrap());
-        assert!(!write_atomic_if_missing(&path, b"second").unwrap());
-        assert_eq!(fs::read(path).unwrap(), b"first");
+        for durability in [Durability::Deferred, Durability::Immediate] {
+            let _ = fs::remove_file(&path);
+            assert!(write_object(&path, b"first", durability).unwrap());
+            assert!(!write_object(&path, b"first", durability).unwrap());
+            assert_eq!(fs::read(&path).unwrap(), b"first");
+        }
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_object_cut_short_by_a_crash_is_written_again() {
+        let temp = tempdir().unwrap();
+        let store = ObjectStore::new(temp.path());
+        store.init().unwrap();
+        let chunk = Chunk::new(b"complete content".to_vec());
+        store.store_chunk(&chunk).unwrap();
+
+        let path = store.object_path(ObjectType::Chunk, &chunk.hash);
+        for remaining in [b"".as_slice(), b"complete"] {
+            fs::write(&path, remaining).unwrap();
+            assert!(store.store_chunk(&chunk).unwrap());
+            assert_eq!(store.load_chunk(&chunk.hash).unwrap().data, chunk.data);
+        }
+    }
+
+    #[test]
+    fn frozen_chunks_stay_readable() {
+        use flate2::{write::GzEncoder, Compression};
+
+        let temp = tempdir().unwrap();
+        let store = ObjectStore::new(temp.path());
+        store.init().unwrap();
+        let chunk = Chunk::new(b"rarely needed footage".to_vec());
+        store.store_chunk(&chunk).unwrap();
+        fs::remove_file(store.object_path(ObjectType::Chunk, &chunk.hash)).unwrap();
+        assert!(!store.has_chunk(&chunk.hash));
+        assert!(matches!(store.load_chunk(&chunk.hash), Err(ObjectError::NotFound(_))));
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&chunk.data).unwrap();
+        let compressed = encoder.finish().unwrap();
+        for (tier, bytes) in
+            [("warm", &chunk.data), ("cold", &chunk.data), ("archive", &compressed)]
+        {
+            let path = store.frozen_path(tier, &chunk.hash);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            assert!(store.has_chunk(&chunk.hash), "{tier}");
+            assert_eq!(store.load_chunk(&chunk.hash).unwrap().data, chunk.data, "{tier}");
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn listing_skips_files_that_are_not_objects() {
+        let temp = tempdir().unwrap();
+        let store = ObjectStore::new(temp.path());
+        assert!(store.list(ObjectType::Chunk).unwrap().is_empty());
+        store.init().unwrap();
+        let chunk = Chunk::new(b"object".to_vec());
+        store.store_chunk(&chunk).unwrap();
+
+        let path = store.object_path(ObjectType::Chunk, &chunk.hash);
+        fs::write(temporary_path_in(path.parent().unwrap()), "interrupted").unwrap();
+        fs::write(temp.path().join("objects/chunks/README"), "note").unwrap();
+
+        assert_eq!(store.list(ObjectType::Chunk).unwrap(), [(chunk.hash, 6)]);
+        assert_eq!(store.count_objects().unwrap(), (1, 0, 0));
+    }
+
+    #[test]
+    fn a_manifest_cannot_use_one_path_as_file_and_folder() {
+        let temp = tempdir().unwrap();
+        let store = ObjectStore::new(temp.path());
+        store.init().unwrap();
+        let entry =
+            |path: &str| crate::core::ManifestEntry::new(path.to_string(), 0, Hash::ZERO, vec![]);
+
+        let mut manifest = Manifest::new();
+        for path in ["scene", "scene-2/take", "scene.txt"] {
+            manifest.add(entry(path));
+        }
+        store.store_manifest(&manifest).unwrap();
+
+        manifest.add(entry("scene/take"));
+        assert!(matches!(
+            store.store_manifest(&manifest),
+            Err(ObjectError::InvalidManifest(reason)) if reason.contains("'scene'")
+        ));
     }
 
     #[test]
@@ -568,7 +779,7 @@ mod tests {
         let data = b"\x80\x81\x82not-json";
         let hash = Hasher::hash(data);
         let path = store.object_path(ObjectType::Manifest, &hash);
-        assert!(write_atomic_if_missing(&path, data).unwrap());
+        assert!(write_object(&path, data, Durability::Immediate).unwrap());
 
         assert!(matches!(store.load_manifest(&hash), Err(ObjectError::SerializationError(_))));
     }
@@ -592,7 +803,7 @@ mod tests {
         let data = traversal.to_json();
         let hash = Hasher::hash(data.as_bytes());
         let path = store.object_path(ObjectType::Manifest, &hash);
-        assert!(write_atomic_if_missing(&path, data.as_bytes()).unwrap());
+        assert!(write_object(&path, data.as_bytes(), Durability::Immediate).unwrap());
         assert!(matches!(store.load_manifest(&hash), Err(ObjectError::InvalidManifest(_))));
 
         let mut mismatch = Manifest::new();

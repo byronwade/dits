@@ -9,7 +9,7 @@ use dits::{
         chunk_data_with_refs, Author, Chunk, ChunkRef, ChunkerConfig, Commit, FileType, Hash,
         Hasher, Index, IndexEntry, Manifest, ManifestEntry,
     },
-    store::Repository,
+    store::{OverwritePolicy, Repository},
 };
 use tempfile::TempDir;
 
@@ -534,7 +534,8 @@ mod workflow_tests {
 
         create_file(temp.path(), "test.txt", b"Modified content");
 
-        repo.checkout(&commit.hash).unwrap();
+        repo.checkout_with(&commit.hash, OverwritePolicy::Discard)
+            .unwrap();
 
         let content = fs::read_to_string(temp.path().join("test.txt")).unwrap();
         assert_eq!(content, "Original content");
@@ -614,7 +615,8 @@ mod integrity_tests {
 
         create_file(temp.path(), "random.bin", b"corrupted");
 
-        repo.checkout(&commit.hash).unwrap();
+        repo.checkout_with(&commit.hash, OverwritePolicy::Discard)
+            .unwrap();
 
         let restored = fs::read(temp.path().join("random.bin")).unwrap();
         assert_eq!(original_content, restored);

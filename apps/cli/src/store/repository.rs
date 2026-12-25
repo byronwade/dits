@@ -10,46 +10,35 @@
 //! Files are automatically classified by the `FileClassifier`.
 
 use std::{
-    fs::{self, File},
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    collections::BTreeSet,
+    fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
-#[cfg(unix)]
-fn file_mode(metadata: &std::fs::Metadata) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode()
-}
-
-#[cfg(not(unix))]
-fn file_mode(_metadata: &std::fs::Metadata) -> u32 {
-    0o644
-}
-
 use thiserror::Error;
-use walkdir::WalkDir;
 
+use super::{
+    atomic::replace_file,
+    operation::OperationKind,
+    reflog::set_aside,
+    refs::validate_new_ref_name,
+    repo_lock::{LockSlot, RepoLock},
+    restore::staged_tree,
+    sparse::SparseSelection,
+    stat_cache::Fingerprint,
+    tree_merge::ConflictKind,
+    worktree::{relative_to, ConflictList, OverwriteConflict, OverwritePolicy, Transition},
+};
 use crate::{
     config::Config,
     core::{
-        chunk_data_with_refs, chunk_data_with_refs_parallel, stream_chunk_reader, Author,
-        ChunkStreamError, ChunkerConfig, Commit, FileClassifier, FileMode, FileStatus, FileType,
-        Hash, Hasher, IgnoreMatcher, Index, IndexEntry, Manifest, ManifestEntry, Mp4Metadata,
-        StorageStrategy, StoredAtom,
+        Author, ChunkerConfig, Commit, FileClassifier, FileStatus, Hash, IgnoreMatcher, Index,
+        IndexEntry, Manifest,
     },
-    mp4::Deconstructor,
     security::KeyStore,
     store::{GitTextEngine, ObjectStore, RefStore},
 };
-
-/// Minimum file size to use parallel chunking (1 MB).
-/// Below this threshold, sequential chunking is faster due to lower overhead.
-const PARALLEL_CHUNK_THRESHOLD: usize = 1024 * 1024;
-
-/// Files at or above this size are ingested through streaming FastCDC so peak
-/// memory stays near the chunker `max_size` rather than the whole file.
-const STREAMING_INGEST_THRESHOLD: u64 = 1024 * 1024;
 
 /// Index metadata should remain tiny compared with tracked content. This cap
 /// bounds both the enclosing JSON/legacy-bincode file and bincode's declared
@@ -119,114 +108,115 @@ pub enum RepoError {
 
     #[error("Streaming ingest failed for '{path}': {message}")]
     StreamingIngest { path: String, message: String },
+
+    #[error("'{path}' cannot be restored exactly: {reason}")]
+    Unrestorable { path: String, reason: String },
+
+    #[error("{}", ConflictList(.0))]
+    WouldOverwrite(Vec<OverwriteConflict>),
+
+    #[error(
+        "{0}\nThe working tree is partly updated, and every file is complete. Fix the problem and \
+         run the same command again to continue."
+    )]
+    TransitionInterrupted(Box<RepoError>),
+
+    #[error("the working tree at {} is not usable: {reason}", .path.display())]
+    BrokenWorktree { path: PathBuf, reason: String },
+
+    #[error("there are no commits yet")]
+    NoCommits,
+
+    #[error("'{0}' does not name a commit")]
+    UnknownRevision(String),
+
+    #[error("'{0}' is not enough to tell these commits apart:{}", hashes(.1))]
+    AmbiguousRevision(String, Vec<Hash>),
+
+    #[error("a branch named '{0}' already exists")]
+    BranchExists(String),
+
+    #[error("a tag named '{0}' already exists")]
+    TagExists(String),
+
+    #[error("branch '{branch}' is in use by the working tree at {}", .path.display())]
+    BranchInUse { branch: String, path: PathBuf },
+
+    #[error(
+        "branch '{0}' has commits that no other branch contains. Deleting it would leave them \
+         without a name."
+    )]
+    NotMerged(String),
+
+    #[error("there is no stash@{{{0}}}")]
+    NoSuchStash(usize),
+
+    #[error(
+        "the stashed changes conflict with newer commits, so nothing was changed and the stash was \
+         kept. Conflicting files:{}",
+        listing(.0)
+    )]
+    StashConflicts(Vec<String>),
+
+    #[error("the text store in .dits/objects/git cannot be used: {0}")]
+    TextStoreUnavailable(String),
+
+    #[error("commit or stash these changes first:{}", listing(.0))]
+    UncommittedChanges(Vec<String>),
+
+    #[error(
+        "a {cmd} is in progress. Finish it with \"dits {cmd} --continue\" or undo it with \"dits {cmd} \
+         --abort\".",
+        cmd = .0.command()
+    )]
+    OperationInProgress(OperationKind),
+
+    #[error("no {} is in progress", .0.command())]
+    NoOperation(OperationKind),
+
+    #[error("the saved state of an unfinished operation cannot be used: {0}")]
+    BadOperation(String),
+
+    #[error("there are no conflicts to resolve")]
+    NoConflicts,
+
+    #[error("these files still have conflicts:{}", listing(.0))]
+    UnresolvedConflicts(Vec<String>),
+
+    #[error(
+        "another Dits command is changing this repository. Wait for it to finish and try again."
+    )]
+    Locked,
 }
 
-/// Same-directory checkout writer that keeps the destination untouched until
-/// every object has been loaded and the complete byte count is known.
-///
-/// This bounds restore memory to one decoded chunk while preserving the prior
-/// failure behavior: a missing or corrupt object cannot leave a tracked file
-/// partially truncated.
-struct CheckoutWriter {
-    destination:          PathBuf,
-    temporary:            PathBuf,
-    writer:               Option<BufWriter<File>>,
-    existing_permissions: Option<fs::Permissions>,
-    bytes_written:        u64,
-    published:            bool,
+/// Paths on separate lines, shortened if there are many.
+fn listing(paths: &[String]) -> String {
+    const LISTED: usize = 10;
+    let mut text: String = paths
+        .iter()
+        .take(LISTED)
+        .map(|path| format!("\n    {path}"))
+        .collect();
+    if paths.len() > LISTED {
+        text.push_str(&format!("\n    … and {} more", paths.len() - LISTED));
+    }
+    text
 }
 
-impl CheckoutWriter {
-    fn new(destination: &Path) -> Result<Self, RepoError> {
-        let parent = destination.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "checkout path has no parent directory")
-        })?;
-        let file_name = destination
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("checkout");
-        let temporary =
-            parent.join(format!(".{file_name}.{}.checkout.tmp", uuid::Uuid::new_v4().simple()));
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-
-        Ok(Self {
-            destination: destination.to_path_buf(),
-            temporary,
-            writer: Some(BufWriter::new(file)),
-            existing_permissions: fs::metadata(destination).ok().map(|m| m.permissions()),
-            bytes_written: 0,
-            published: false,
-        })
-    }
-
-    fn write_all(&mut self, data: &[u8]) -> Result<(), RepoError> {
-        self.writer
-            .as_mut()
-            .expect("checkout writer is available before publication")
-            .write_all(data)?;
-        self.bytes_written = self
-            .bytes_written
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "checkout size overflow"))?;
-        Ok(())
-    }
-
-    fn finish(mut self, expected_size: u64) -> Result<(), RepoError> {
-        if self.bytes_written != expected_size {
-            return Err(RepoError::IndexError(format!(
-                "checkout for '{}' reconstructed {} bytes, expected {}",
-                self.destination.display(),
-                self.bytes_written,
-                expected_size
-            )));
-        }
-
-        if let Some(writer) = self.writer.as_mut() {
-            writer.flush()?;
-        }
-        drop(self.writer.take());
-
-        // File::create historically retained an existing file's permissions.
-        // Preserve that behavior even though publication now uses rename.
-        if let Some(permissions) = self.existing_permissions.take() {
-            fs::set_permissions(&self.temporary, permissions)?;
-        }
-
-        #[cfg(windows)]
-        if self.destination.exists() {
-            // std::fs::rename does not replace existing files on Windows.
-            // The fully validated temporary file is already closed at this
-            // point, so this keeps the non-atomic window platform-specific and
-            // as small as the standard library permits.
-            fs::remove_file(&self.destination)?;
-        }
-
-        fs::rename(&self.temporary, &self.destination)?;
-        self.published = true;
-        Ok(())
-    }
-}
-
-impl Drop for CheckoutWriter {
-    fn drop(&mut self) {
-        // Close before unlinking; Windows rejects removal of an open file.
-        drop(self.writer.take());
-        if !self.published {
-            let _ = fs::remove_file(&self.temporary);
-        }
-    }
+fn hashes(hashes: &[Hash]) -> String {
+    hashes
+        .iter()
+        .map(|hash| format!("\n    {}", hash.short()))
+        .collect()
 }
 
 /// Cached index with metadata for performance optimization.
 #[derive(Clone)]
 struct CachedIndex {
     /// The index data.
-    index: Index,
-    /// Last modification time of the index file.
-    mtime: std::time::SystemTime,
+    index:       Index,
+    /// Identity of the index file the data was read from.
+    fingerprint: Fingerprint,
 }
 
 #[derive(Debug)]
@@ -262,25 +252,29 @@ impl std::fmt::Display for IndexDecodeError {
 pub struct Repository {
     /// Working directory (where files are).
     work_dir:        PathBuf,
-    /// .dits directory.
+    /// .dits directory, shared by all working trees.
     dits_dir:        PathBuf,
+    /// Where this working tree keeps its own `HEAD`, index, and unfinished
+    /// operation. The same as `dits_dir` for the main working tree.
+    state_dir:       PathBuf,
     /// Object store (for binary/chunked files).
     objects:         ObjectStore,
     /// Reference store.
     refs:            RefStore,
-    /// Chunker configuration.
-    chunker_config:  ChunkerConfig,
     /// Ignore pattern matcher.
     ignore:          IgnoreMatcher,
     /// Repository configuration.
-    #[allow(dead_code)]
     config:          Config,
-    /// Git text engine for text files (Phase 3.6).
-    git_engine:      Option<GitTextEngine>,
+    /// Git text engine for text files (Phase 3.6), or why it is unavailable.
+    git_engine:      Result<GitTextEngine, String>,
     /// File classifier for storage strategy selection (Phase 3.6).
     file_classifier: FileClassifier,
     /// Cached index for performance (Phase 6 optimization).
     index_cache:     Mutex<Option<CachedIndex>>,
+    /// Exclusive access for operations that change the repository.
+    lock_slot:       LockSlot,
+    /// Tracked files that belong in the working tree, if restricted.
+    sparse:          Option<SparseSelection>,
 }
 
 impl Repository {
@@ -303,40 +297,33 @@ impl Repository {
         refs.init()?;
 
         // Create empty index
-        let index = Index::new();
-        let index_path = dits_dir.join("index");
-        fs::write(&index_path, index.to_json())?;
+        replace_file(&dits_dir, &dits_dir.join("index"), Index::new().to_json().as_bytes())?;
 
         // Initialize ignore matcher
         let ignore = IgnoreMatcher::new(&work_dir);
 
         // Load config (or default)
         let config = Self::load_config(&dits_dir)?;
-        // Create chunker config from config values (avoid type mismatch between
-        // binary/lib crates)
-        let chunker_config = ChunkerConfig {
-            min_size: config.chunking.min_size as u32,
-            avg_size: config.chunking.target_size as u32,
-            max_size: config.chunking.max_size as u32,
-        };
 
         // Phase 3.6: Initialize Git text engine
-        let git_engine = GitTextEngine::init(&dits_dir).ok();
+        let git_engine = GitTextEngine::init(&dits_dir)?;
 
         // Phase 3.6: Initialize file classifier
         let file_classifier = FileClassifier::new();
 
         Ok(Self {
             work_dir,
+            state_dir: dits_dir.clone(),
             dits_dir,
             objects,
             refs,
-            chunker_config,
             ignore,
             config,
-            git_engine,
+            git_engine: Ok(git_engine),
             file_classifier,
             index_cache: Mutex::new(None),
+            lock_slot: LockSlot::default(),
+            sparse: None,
         })
     }
 
@@ -356,11 +343,7 @@ impl Repository {
 
     fn open_internal(path: &Path, initialize_missing_git: bool) -> Result<Self, RepoError> {
         let work_dir = Self::find_repo_root(path)?;
-        let dits_dir = work_dir.join(".dits");
-
-        if !dits_dir.exists() {
-            return Err(RepoError::NotARepository(path.to_path_buf()));
-        }
+        let (dits_dir, state_dir) = Self::metadata_directories(&work_dir)?;
 
         // Fail before loading configuration or initializing storage for
         // repositories created with the early encryption experiment. That
@@ -380,23 +363,18 @@ impl Repository {
         // inheriting chunking parameters would make object boundaries depend on
         // the machine that opened the repository.
         let config = Self::load_config(&dits_dir)?;
-        // Create chunker config from config values (avoid type mismatch between
-        // binary/lib crates)
-        let chunker_config = ChunkerConfig {
-            min_size: config.chunking.min_size as u32,
-            avg_size: config.chunking.target_size as u32,
-            max_size: config.chunking.max_size as u32,
-        };
 
-        // Phase 3.6: Open or initialize Git text engine
-        let git_engine = if GitTextEngine::exists(&dits_dir) {
-            GitTextEngine::open(&dits_dir).ok()
-        } else if initialize_missing_git {
-            // Initialize for existing repos that don't have it yet
-            GitTextEngine::init(&dits_dir).ok()
+        // Phase 3.6: Open or initialize Git text engine. Media can be used
+        // without it, so a problem is only reported once text is involved.
+        let git_engine = if !initialize_missing_git {
+            GitTextEngine::open_read_only(&dits_dir)
+        } else if GitTextEngine::exists(&dits_dir) {
+            GitTextEngine::open(&dits_dir)
         } else {
-            None
-        };
+            // Initialize for existing repos that don't have it yet
+            GitTextEngine::init(&dits_dir)
+        }
+        .map_err(|error| error.to_string());
 
         // Phase 3.6: Initialize file classifier
         let file_classifier = FileClassifier::new();
@@ -405,16 +383,57 @@ impl Repository {
 
         Ok(Self {
             work_dir: work_dir.clone(),
-            dits_dir: dits_dir.clone(),
             objects,
-            refs: RefStore::new(&dits_dir),
-            chunker_config,
+            refs: RefStore::for_worktree(&dits_dir, &state_dir),
             ignore,
             config,
             git_engine,
             file_classifier,
             index_cache: Mutex::new(None),
+            lock_slot: LockSlot::default(),
+            sparse: SparseSelection::load(&state_dir)?,
+            dits_dir,
+            state_dir,
         })
+    }
+
+    /// Locate the shared metadata and this working tree's own state.
+    ///
+    /// In a linked working tree `.dits` is a file naming its state directory,
+    /// `<repository>/.dits/worktrees/<name>`. That directory must name the
+    /// working tree in turn. Otherwise a copied or crafted `.dits` file could
+    /// make commands operate on an unrelated repository.
+    fn metadata_directories(work_dir: &Path) -> Result<(PathBuf, PathBuf), RepoError> {
+        let marker = work_dir.join(".dits");
+        if marker.is_dir() {
+            return Ok((marker.clone(), marker));
+        }
+        let broken = |reason: &str| RepoError::BrokenWorktree {
+            path:   work_dir.to_path_buf(),
+            reason: reason.to_string(),
+        };
+        let link = fs::read_to_string(&marker)?;
+        let state_dir = link
+            .trim()
+            .strip_prefix("gitdir:")
+            .map(|path| work_dir.join(path.trim()))
+            .ok_or_else(|| broken("its .dits file does not name a repository"))?
+            .canonicalize()
+            .map_err(|_| broken("the repository it belongs to is missing"))?;
+        let dits_dir = state_dir
+            .parent()
+            .filter(|parent| parent.file_name().is_some_and(|name| name == "worktrees"))
+            .and_then(Path::parent)
+            .filter(|dits_dir| dits_dir.join("objects").is_dir())
+            .ok_or_else(|| broken("its .dits file does not point into a repository"))?
+            .to_path_buf();
+        let registered = fs::read_to_string(state_dir.join("gitdir"))
+            .ok()
+            .and_then(|back| PathBuf::from(back.trim()).canonicalize().ok());
+        if registered != marker.canonicalize().ok() {
+            return Err(broken("the repository knows this working tree under another path"));
+        }
+        Ok((dits_dir, state_dir))
     }
 
     /// Load the repository-local configuration, or defaults when no file
@@ -440,6 +459,27 @@ impl Repository {
         }
     }
 
+    /// Take exclusive access for an operation that changes the repository.
+    ///
+    /// Commands that read state, decide, and write it back hold the returned
+    /// guard for the whole sequence. Nested calls on the same `Repository`
+    /// share it.
+    pub fn lock(&self) -> Result<Arc<RepoLock>, RepoError> {
+        self.lock_slot.acquire(&self.dits_dir)
+    }
+
+    pub(crate) fn ignore(&self) -> &IgnoreMatcher {
+        &self.ignore
+    }
+
+    pub(crate) fn file_classifier(&self) -> &FileClassifier {
+        &self.file_classifier
+    }
+
+    pub(crate) fn chunker_config(&self) -> Result<ChunkerConfig, RepoError> {
+        Ok(self.config.chunking.to_chunker_config()?)
+    }
+
     /// Get the working directory path.
     pub fn work_dir(&self) -> &Path {
         &self.work_dir
@@ -448,6 +488,20 @@ impl Repository {
     /// Get the .dits directory path.
     pub fn dits_dir(&self) -> &Path {
         &self.dits_dir
+    }
+
+    /// Directory holding this working tree's `HEAD`, index, and unfinished
+    /// operation. Everything shared between working trees is in
+    /// [`Repository::dits_dir`].
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Whether a sparse checkout leaves `path` out of the working tree.
+    pub(crate) fn is_sparse_excluded(&self, path: &str) -> bool {
+        self.sparse
+            .as_ref()
+            .is_some_and(|selection| !selection.includes(path))
     }
 
     /// Get the repository root (same as work_dir).
@@ -465,154 +519,11 @@ impl Repository {
         &self.refs
     }
 
-    /// Resolve a reference or commit prefix to a commit hash.
-    /// Supports: HEAD, HEAD~N, HEAD^N, branch names, tags, and commit prefixes.
-    pub fn resolve_ref_or_prefix(&self, ref_str: &str) -> Result<Option<Hash>, RepoError> {
-        // Check for relative refs (HEAD~N, branch~N, etc.)
-        if let Some((base, offset)) = Self::parse_relative_ref(ref_str) {
-            // Resolve the base reference first
-            let base_hash = if base.eq_ignore_ascii_case("HEAD") {
-                self.head()?
-            } else if let Some(hash) = self.refs.get_branch(&base)? {
-                Some(hash)
-            } else if let Some(hash) = self.refs.get_tag(&base)? {
-                Some(hash)
-            } else if base.len() >= 6 {
-                self.find_commit_by_prefix(&base)?
-            } else {
-                None
-            };
-
-            // Walk back N commits
-            if let Some(hash) = base_hash {
-                return self.walk_back_commits(&hash, offset);
-            }
-            return Ok(None);
-        }
-
-        // Try as "HEAD"
-        if ref_str.eq_ignore_ascii_case("HEAD") || ref_str.eq_ignore_ascii_case("head") {
-            return self.head();
-        }
-
-        // Try as branch name
-        if let Some(hash) = self.refs.get_branch(ref_str)? {
-            return Ok(Some(hash));
-        }
-
-        // Try as tag name
-        if let Some(hash) = self.refs.get_tag(ref_str)? {
-            return Ok(Some(hash));
-        }
-
-        // Try as commit prefix
-        if ref_str.len() >= 6 {
-            if let Some(hash) = self.find_commit_by_prefix(ref_str)? {
-                return Ok(Some(hash));
-            }
-        }
-
-        Ok(None)
-    }
-
-    /// Parse relative reference like HEAD~3 or main^2.
-    /// Returns (base_ref, offset) or None if not a relative ref.
-    fn parse_relative_ref(ref_str: &str) -> Option<(String, usize)> {
-        // Check for ~ syntax (HEAD~3)
-        if let Some(pos) = ref_str.find('~') {
-            let base = ref_str[..pos].to_string();
-            let offset_str = &ref_str[pos + 1..];
-            if offset_str.is_empty() {
-                return Some((base, 1)); // HEAD~ means HEAD~1
-            }
-            if let Ok(offset) = offset_str.parse::<usize>() {
-                return Some((base, offset));
-            }
-        }
-
-        // Check for ^ syntax (HEAD^, HEAD^1, HEAD^2)
-        if let Some(pos) = ref_str.find('^') {
-            let base = ref_str[..pos].to_string();
-            let offset_str = &ref_str[pos + 1..];
-            if offset_str.is_empty() {
-                return Some((base, 1)); // HEAD^ means HEAD^1
-            }
-            if let Ok(offset) = offset_str.parse::<usize>() {
-                return Some((base, offset));
-            }
-        }
-
-        None
-    }
-
-    /// Walk back N commits from a starting point.
-    fn walk_back_commits(&self, start: &Hash, steps: usize) -> Result<Option<Hash>, RepoError> {
-        let mut current = *start;
-        for _ in 0..steps {
-            let commit = self.objects.load_commit(&current)?;
-            match commit.parent {
-                Some(parent) => current = parent,
-                None => return Ok(None), // Reached root commit
-            }
-        }
-        Ok(Some(current))
-    }
-
     // ========== Public API for VFS/Mount ==========
 
     /// Get the current HEAD commit hash.
     pub fn head(&self) -> Result<Option<Hash>, RepoError> {
         Ok(self.refs.resolve_head()?)
-    }
-
-    /// Resolve a reference (branch name, commit prefix, or "HEAD") to a commit
-    /// hash.
-    pub fn resolve_ref(&self, ref_str: &str) -> Result<Option<Hash>, RepoError> {
-        // Try as branch name first
-        if let Some(hash) = self.refs.get_branch(ref_str)? {
-            return Ok(Some(hash));
-        }
-
-        // Try as commit prefix
-        if ref_str.len() >= 6 {
-            // Try to find a commit starting with this prefix
-            if let Some(hash) = self.find_commit_by_prefix(ref_str)? {
-                return Ok(Some(hash));
-            }
-        }
-
-        Ok(None)
-    }
-
-    /// Find a commit by hash prefix.
-    fn find_commit_by_prefix(&self, prefix: &str) -> Result<Option<Hash>, RepoError> {
-        // Walk commit directory looking for matches
-        let commits_dir = self.dits_dir.join("objects").join("commits");
-        if !commits_dir.exists() {
-            return Ok(None);
-        }
-
-        for subdir in fs::read_dir(&commits_dir)? {
-            let subdir = subdir?;
-            if !subdir.file_type()?.is_dir() {
-                continue;
-            }
-
-            let subdir_name = subdir.file_name().to_string_lossy().to_string();
-            if !prefix.starts_with(&subdir_name) && !subdir_name.starts_with(prefix) {
-                continue;
-            }
-
-            for file in fs::read_dir(subdir.path())? {
-                let file = file?;
-                let full_hex = format!("{}{}", subdir_name, file.file_name().to_string_lossy());
-                if full_hex.starts_with(prefix) {
-                    return Ok(Some(Hash::from_hex(&full_hex)?));
-                }
-            }
-        }
-
-        Ok(None)
     }
 
     /// Load a commit by hash.
@@ -632,82 +543,72 @@ impl Repository {
 
     // ========== Index Operations ==========
 
-    /// Load the index with caching for performance optimization.
-    /// Supports the current JSON representation and legacy bincode indexes.
+    /// Load the index, reusing the in-memory copy while the file is unchanged.
+    ///
+    /// Supports the current JSON representation and legacy bincode indexes. A
+    /// missing or damaged index is rebuilt from `HEAD`. Starting from an empty
+    /// one instead would make the next commit delete every tracked file.
+    ///
+    /// The index stores what is staged relative to one commit. If `HEAD` has
+    /// moved since, for example by a soft reset or because a command was killed
+    /// between its last two steps, the staged state is derived again.
     pub fn load_index(&self) -> Result<Index, RepoError> {
-        let index_path = self.dits_dir.join("index");
-
-        // Check if we have a valid cached index
-        if let Ok(cache_guard) = self.index_cache.lock() {
-            if let Some(ref cached) = *cache_guard {
-                if index_path.exists() {
-                    // Check if the file hasn't been modified since we cached it
-                    if let Ok(metadata) = index_path.metadata() {
-                        if let Ok(mtime) = metadata.modified() {
-                            if mtime == cached.mtime {
-                                // Cache is still valid
-                                return Ok(cached.index.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Cache miss or invalid - load from disk
-        if !index_path.exists() {
-            let index = Index::new();
-            if let Ok(mut cache_guard) = self.index_cache.lock() {
-                *cache_guard = Some(CachedIndex {
-                    index: index.clone(),
-                    mtime: std::time::SystemTime::now(), // For new index, use current time
-                });
-            }
+        let index = self.load_recorded_index()?;
+        if index.base_commit == self.refs.resolve_head()? {
             return Ok(index);
         }
+        self.index_on_head(index)
+    }
 
-        let data = Self::read_index_bytes(&index_path)?;
-        let mtime = index_path.metadata()?.modified()?;
+    /// Express an index relative to the current commit.
+    fn index_on_head(&self, index: Index) -> Result<Index, RepoError> {
+        let base_commit = self.refs.resolve_head()?;
+        Ok(relative_to(Index { base_commit, ..index }, &self.head_tree()?))
+    }
 
-        // Current indexes are JSON. Dispatch on the first significant byte so
-        // the normal path does not pay for a guaranteed failed bincode parse,
-        // while still accepting every legacy bincode index.
-        let index = match Self::decode_index_bytes(&data) {
-            Ok(index) => index,
-            Err(error) => {
-                match &error.text {
-                    IndexTextDecodeError::Utf8(utf8_error) => eprintln!(
-                        "Warning: Index file contains invalid UTF-8 data (bincode error: {}, \
-                         UTF-8 error: {}). Creating new empty index.",
-                        error.bincode, utf8_error
-                    ),
-                    IndexTextDecodeError::Json(json_error) => eprintln!(
-                        "Warning: Index file appears to be corrupted (bincode error: {}, JSON \
-                         error: {}). Creating new empty index.",
-                        error.bincode, json_error
-                    ),
-                }
-
-                // Preserve the existing recovery behavior: move malformed
-                // bytes aside before returning a fresh index.
-                let backup_path = index_path.with_extension("index.corrupted");
-                if let Err(e) = fs::rename(&index_path, &backup_path) {
-                    eprintln!("Warning: Could not backup corrupted index file: {}", e);
-                } else {
-                    eprintln!("Corrupted index file backed up to: {}", backup_path.display());
-                }
-                Index::new()
+    fn load_recorded_index(&self) -> Result<Index, RepoError> {
+        let index_path = self.state_dir.join("index");
+        let metadata = match fs::metadata(&index_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return self.index_from_head();
             },
+            Err(error) => return Err(error.into()),
         };
 
-        Self::validate_index_paths(&index)?;
-
-        // Cache the loaded index
-        if let Ok(mut cache_guard) = self.index_cache.lock() {
-            *cache_guard = Some(CachedIndex { index: index.clone(), mtime });
+        let fingerprint = Fingerprint::of(&metadata);
+        if let Ok(cache) = self.index_cache.lock() {
+            if let Some(cached) = cache
+                .as_ref()
+                .filter(|cached| cached.fingerprint == fingerprint)
+            {
+                return Ok(cached.index.clone());
+            }
         }
 
+        let index = match Self::decode_index_bytes(&Self::read_index_bytes(&index_path)?) {
+            Ok(index) => index,
+            Err(error) => {
+                let backup_path = set_aside(&self.dits_dir, &index_path, "index")?;
+                eprintln!(
+                    "Warning: the index is damaged ({error}). It was moved to {} and rebuilt from \
+                     HEAD; staged changes need to be added again.",
+                    backup_path.display()
+                );
+                return self.index_from_head();
+            },
+        };
+        Self::validate_index_paths(&index)?;
+
+        if let Ok(mut cache) = self.index_cache.lock() {
+            *cache = Some(CachedIndex { index: index.clone(), fingerprint });
+        }
         Ok(index)
+    }
+
+    fn index_from_head(&self) -> Result<Index, RepoError> {
+        let head = self.refs.resolve_head()?;
+        Ok(Self::index_for(&self.head_tree()?, head))
     }
 
     /// Load the index without repairing, renaming, or caching it.
@@ -717,22 +618,29 @@ impl Repository {
     /// promises not to change repository metadata must instead surface the
     /// corruption as an error and leave the original bytes in place.
     pub fn load_index_read_only(&self) -> Result<Index, RepoError> {
-        let index_path = self.dits_dir.join("index");
-        if !index_path.exists() {
-            return Ok(Index::new());
+        match Self::read_index(&self.state_dir.join("index"))? {
+            Some(index) if index.base_commit == self.refs.resolve_head()? => Ok(index),
+            Some(index) => self.index_on_head(index),
+            None => self.index_from_head(),
         }
-
-        let data = Self::read_index_bytes(&index_path)?;
-        let index = Self::decode_index_bytes(&data)
-            .map_err(|error| RepoError::IndexError(error.to_string()))?;
-
-        Self::validate_index_paths(&index)?;
-        Ok(index)
     }
 
-    fn save_index(&self, index: &Index) -> Result<(), RepoError> {
+    /// Read an index file as it is. `None` if it does not exist.
+    pub(crate) fn read_index(index_path: &Path) -> Result<Option<Index>, RepoError> {
+        if !index_path.exists() {
+            return Ok(None);
+        }
+        let data = Self::read_index_bytes(index_path)?;
+        let index = Self::decode_index_bytes(&data)
+            .map_err(|error| RepoError::IndexError(error.to_string()))?;
+        Self::validate_index_paths(&index)?;
+        Ok(Some(index))
+    }
+
+    /// Publish a new index. Readers see either the old or the new one.
+    pub fn save_index(&self, index: &Index) -> Result<(), RepoError> {
         Self::validate_index_paths(index)?;
-        let index_path = self.dits_dir.join("index");
+        let index_path = self.state_dir.join("index");
         let json = index.to_json();
         if json.len() as u64 > MAX_INDEX_FILE_SIZE {
             return Err(RepoError::IndexError(format!(
@@ -741,61 +649,14 @@ impl Repository {
                 MAX_INDEX_FILE_SIZE
             )));
         }
+        // The index must not outlive the objects it names.
+        self.objects.flush()?;
+        replace_file(&self.dits_dir, &index_path, json.as_bytes())?;
 
-        // Stage beside the destination and rename into place so readers never
-        // observe a truncated index after a crash mid-write.
-        let temporary = self
-            .dits_dir
-            .join(format!("index.{}.tmp", uuid::Uuid::new_v4().simple()));
-        fs::write(&temporary, &json).map_err(|e| RepoError::IndexError(e.to_string()))?;
-        // Best-effort durability before publication. Failures here are ignored
-        // on filesystems that do not support sync_data.
-        if let Ok(file) = File::open(&temporary) {
-            let _ = file.sync_data();
-        }
-        fs::rename(&temporary, &index_path).map_err(|e| {
-            let _ = fs::remove_file(&temporary);
-            RepoError::IndexError(e.to_string())
-        })?;
-
-        // Update cache with new mtime
-        let mtime = index_path.metadata()?.modified()?;
-        if let Ok(mut cache_guard) = self.index_cache.lock() {
-            *cache_guard = Some(CachedIndex { index: index.clone(), mtime });
-        }
-
-        Ok(())
-    }
-
-    /// Capture size + mtime used to detect writers mutating a source
-    /// mid-ingest.
-    fn source_fingerprint(path: &Path) -> Result<(u64, i64), RepoError> {
-        let metadata = fs::metadata(path)?;
-        let mtime = metadata
-            .modified()
-            .map(|t| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64
-            })
-            .unwrap_or(0);
-        Ok((metadata.len(), mtime))
-    }
-
-    fn ensure_source_unchanged(
-        path: &str,
-        full_path: &Path,
-        expected_size: u64,
-        expected_mtime: i64,
-    ) -> Result<(), RepoError> {
-        let (actual_size, actual_mtime) = Self::source_fingerprint(full_path)?;
-        if actual_size != expected_size || actual_mtime != expected_mtime {
-            return Err(RepoError::SourceMutated {
-                path: path.to_string(),
-                expected_size,
-                expected_mtime,
-                actual_size,
-                actual_mtime,
+        if let Ok(mut cache) = self.index_cache.lock() {
+            *cache = Some(CachedIndex {
+                index:       index.clone(),
+                fingerprint: Fingerprint::of(&fs::metadata(&index_path)?),
             });
         }
         Ok(())
@@ -873,1171 +734,24 @@ impl Repository {
         Ok(())
     }
 
-    // ========== Add/Stage Operations ==========
-
-    /// Add a file to the staging area.
-    pub fn add(&self, path: &str) -> Result<AddResult, RepoError> {
-        let (path, full_path) = self.prepare_add_path(path)?;
-        let mut index = self.load_index()?;
-        let (result, should_save) =
-            self.add_prepared_path_to_index(&mut index, &path, &full_path)?;
-        if should_save {
-            self.save_index(&index)?;
-        }
-        Ok(result)
-    }
-
-    /// Add multiple paths while loading and publishing the index only once.
-    ///
-    /// Each path is isolated from the next: a failed path discards its index
-    /// mutations, successful paths remain staged, and the caller receives one
-    /// result per input path in the original order.
-    pub fn add_paths<S: AsRef<str>>(
-        &self,
-        paths: &[S],
-    ) -> Result<Vec<Result<AddResult, RepoError>>, RepoError> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Resolve and reject malformed/ignored inputs before loading the index,
-        // matching the side-effect behavior of the former per-path CLI loop.
-        let prepared: Vec<_> = paths
-            .iter()
-            .map(|path| self.prepare_add_path(path.as_ref()))
-            .collect();
-        let mut index = if prepared.iter().any(Result::is_ok) {
-            Some(self.load_index()?)
-        } else {
-            None
-        };
-        let mut should_save = false;
-        let mut outcomes = Vec::with_capacity(paths.len());
-
-        for path in prepared {
-            let (path, full_path) = match path {
-                Ok(path) => path,
-                Err(error) => {
-                    outcomes.push(Err(error));
-                    continue;
-                },
-            };
-
-            // Preserve the old per-path atomicity. Object writes may still be
-            // left deduplicated in the store after an error, just as they were
-            // when `add` saved only after a complete path succeeded.
-            let mut candidate = index
-                .as_ref()
-                .expect("prepared path requires an index")
-                .clone();
-            match self.add_prepared_path_to_index(&mut candidate, &path, &full_path) {
-                Ok((result, path_should_save)) => {
-                    if path_should_save {
-                        index = Some(candidate);
-                        should_save = true;
-                    }
-                    outcomes.push(Ok(result));
-                },
-                Err(error) => outcomes.push(Err(error)),
-            }
-        }
-
-        if should_save {
-            self.save_index(index.as_ref().expect("changed path requires an index"))?;
-        }
-        Ok(outcomes)
-    }
-
-    fn prepare_add_path(&self, path: &str) -> Result<(String, PathBuf), RepoError> {
-        // Store repository-relative paths with `/` on every platform so
-        // manifests and commit hashes match across Windows and Unix.
-        let path = crate::util::normalize_repo_input_path(path)
-            .map_err(|reason| RepoError::InvalidPath { path: path.to_string(), reason })?;
-        let full_path = if path == "." {
-            self.work_dir.clone()
-        } else {
-            self.resolve_worktree_path(&path)?
-        };
-
-        // Missing paths are allowed through so tracked deletions can be staged.
-        // Existing ignored paths fail before the index is loaded or repaired.
-        if full_path.exists() && self.ignore.is_ignored_str(&path) {
-            return Err(RepoError::FileIgnored(path));
-        }
-
-        Ok((path, full_path))
-    }
-
-    /// Apply one prepared path to an in-memory index. The boolean indicates
-    /// whether the caller should publish the resulting index.
-    fn add_prepared_path_to_index(
-        &self,
-        index: &mut Index,
-        path: &str,
-        full_path: &Path,
-    ) -> Result<(AddResult, bool), RepoError> {
-        if !full_path.exists() {
-            let mut result = AddResult::default();
-            let (matched, changed) = self.stage_missing_under_scope(index, path, &mut result)?;
-            if matched {
-                return Ok((result, changed));
-            }
-            return Err(RepoError::FileNotFound(path.to_string()));
-        }
-
-        // Recheck after preparation in case a batch input changed on disk.
-        if self.ignore.is_ignored_str(path) {
-            return Err(RepoError::FileIgnored(path.to_string()));
-        }
-
-        let mut result = AddResult::default();
-
-        if full_path.is_file() {
-            self.add_file(index, path, full_path, &mut result)?;
-        } else if full_path.is_dir() {
-            // Add all files in directory
-            for entry in WalkDir::new(full_path)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_file() || e.file_type().is_symlink())
-            {
-                let rel_path = crate::util::normalize_separators(
-                    &entry
-                        .path()
-                        .strip_prefix(&self.work_dir)
-                        .unwrap()
-                        .to_string_lossy(),
-                );
-
-                // Skip ignored files (includes .dits directory)
-                if self.ignore.is_ignored_str(&rel_path) {
-                    result.files_ignored += 1;
-                    continue;
-                }
-
-                crate::util::validate_repo_relative_path(&rel_path)
-                    .map_err(|reason| RepoError::InvalidPath { path: rel_path.clone(), reason })?;
-
-                // Symlink versioning is not supported yet. Skip them, but count
-                // them so the user is warned rather than silently losing links.
-                if entry.file_type().is_symlink() {
-                    result.symlinks_skipped += 1;
-                    continue;
-                }
-
-                self.add_file(index, &rel_path, entry.path(), &mut result)?;
-            }
-
-            // Treat a directory add as a complete reconciliation of tracked
-            // paths in that scope. Missing tracked files become staged
-            // deletions; a newly staged file that disappeared is unstaged.
-            self.stage_missing_under_scope(index, path, &mut result)?;
-        }
-
-        Ok((result, true))
-    }
-
-    fn stage_missing_under_scope(
-        &self,
-        index: &mut Index,
-        scope: &str,
-        result: &mut AddResult,
-    ) -> Result<(bool, bool), RepoError> {
-        let prefix = if scope == "." {
-            None
-        } else {
-            Some(format!("{scope}/"))
-        };
-        let candidates: Vec<String> = index
-            .entries
-            .keys()
-            .filter(|tracked| {
-                scope == "."
-                    || tracked.as_str() == scope
-                    || prefix
-                        .as_ref()
-                        .is_some_and(|prefix| tracked.starts_with(prefix))
-            })
-            .cloned()
-            .collect();
-
-        let mut matched = false;
-        let mut changed = false;
-        for tracked in candidates {
-            if self.resolve_worktree_path(&tracked)?.exists() {
-                continue;
-            }
-
-            matched = true;
-            match index.get(&tracked).map(|entry| entry.status) {
-                Some(FileStatus::Added) => {
-                    index.unstage(&tracked);
-                    result.files_unstaged += 1;
-                    changed = true;
-                },
-                Some(FileStatus::Deleted) | None => {},
-                Some(_) => {
-                    if let Some(entry) = index.entries.get_mut(&tracked) {
-                        entry.status = FileStatus::Deleted;
-                    }
-                    result.files_deleted += 1;
-                    result.files_staged += 1;
-                    changed = true;
-                },
-            }
-        }
-        Ok((matched, changed))
-    }
-
-    fn status_for_updated_content(
-        &self,
-        index: &Index,
-        path: &str,
-        content_hash: Hash,
-    ) -> Result<FileStatus, RepoError> {
-        match index.get(path).map(|entry| entry.status) {
-            None | Some(FileStatus::Added) => Ok(FileStatus::Added),
-            Some(FileStatus::Deleted) => {
-                let Some(base_commit_hash) = index.base_commit else {
-                    return Ok(FileStatus::Added);
-                };
-                let base_commit = self.objects.load_commit(&base_commit_hash)?;
-                let base_manifest = self.objects.load_manifest(&base_commit.manifest)?;
-                Ok(match base_manifest.get(path) {
-                    Some(entry) if entry.content_hash == content_hash => FileStatus::Unchanged,
-                    Some(_) => FileStatus::Modified,
-                    None => FileStatus::Added,
-                })
-            },
-            Some(_) => Ok(FileStatus::Modified),
-        }
-    }
-
-    /// Reconcile an add whose bytes still equal the retained index entry.
-    /// Deleted entries need special handling because their retained bytes may
-    /// represent either HEAD or an earlier staged modification.
-    fn reconcile_equal_index_content(
-        &self,
-        index: &mut Index,
-        path: &str,
-        content_hash: Hash,
-        result: &mut AddResult,
-    ) -> Result<bool, RepoError> {
-        let Some(existing) = index.get(path) else {
-            return Ok(false);
-        };
-        if existing.content_hash != content_hash {
-            return Ok(false);
-        }
-
-        if existing.status == FileStatus::Deleted {
-            let status = self.status_for_updated_content(index, path, content_hash)?;
-            if let Some(entry) = index.entries.get_mut(path) {
-                entry.status = status;
-            }
-            if status != FileStatus::Unchanged {
-                result.files_staged += 1;
-            }
-        }
-        Ok(true)
-    }
-
-    /// Add a single file to the index.
-    ///
-    /// Phase 3.6: Routes files based on storage strategy:
-    /// - GitText: Store via libgit2, line-based operations
-    /// - DitsChunk: Store via FastCDC chunking
-    /// - Hybrid: Both (for NLE projects)
-    ///
-    /// Large binary ingest streams through FastCDC so peak memory tracks the
-    /// chunker maximum rather than the whole file. Source size/mtime are
-    /// checked before and after ingest so mid-write mutations fail closed.
-    fn add_file(
-        &self,
-        index: &mut Index,
-        rel_path: &str,
-        full_path: &Path,
-        result: &mut AddResult,
-    ) -> Result<(), RepoError> {
-        // Check if this is an MP4 file - use specialized handler
-        if Self::is_mp4_file(full_path) {
-            return self.add_mp4_file(index, rel_path, full_path, result);
-        }
-
-        let (expected_size, expected_mtime) = Self::source_fingerprint(full_path)?;
-
-        // Extension/filename classification avoids reading whole files just to
-        // choose a storage engine. Unknown paths peek a small prefix.
-        let mut strategy = self.file_classifier.classify(full_path, None);
-        if matches!(strategy, StorageStrategy::DitsChunk)
-            && full_path.extension().is_none()
-            && expected_size > 0
-        {
-            let mut probe = File::open(full_path)?;
-            let mut sample = vec![0u8; expected_size.min(8192) as usize];
-            let read = probe.read(&mut sample)?;
-            sample.truncate(read);
-            strategy = self.file_classifier.classify(full_path, Some(&sample));
-        }
-
-        match strategy {
-            StorageStrategy::GitText => {
-                let data = fs::read(full_path)?;
-                Self::ensure_source_unchanged(rel_path, full_path, expected_size, expected_mtime)?;
-                let content_hash = Hasher::hash(&data);
-                if self.reconcile_equal_index_content(index, rel_path, content_hash, result)? {
-                    return Ok(());
-                }
-                self.add_text_file(index, rel_path, full_path, &data, content_hash, result)
-            },
-            StorageStrategy::DitsChunk | StorageStrategy::Hybrid => {
-                if expected_size >= STREAMING_INGEST_THRESHOLD {
-                    self.add_binary_file_streaming(
-                        index,
-                        rel_path,
-                        full_path,
-                        expected_size,
-                        expected_mtime,
-                        result,
-                    )
-                } else {
-                    let data = fs::read(full_path)?;
-                    Self::ensure_source_unchanged(
-                        rel_path,
-                        full_path,
-                        expected_size,
-                        expected_mtime,
-                    )?;
-                    let content_hash = Hasher::hash(&data);
-                    if self.reconcile_equal_index_content(index, rel_path, content_hash, result)? {
-                        return Ok(());
-                    }
-                    self.add_binary_file(index, rel_path, full_path, &data, content_hash, result)
-                }
-            },
-        }
-    }
-
-    /// Add a text file using Git storage (Phase 3.6).
-    ///
-    /// Text files are stored via libgit2, enabling:
-    /// - Line-based diff
-    /// - 3-way merge with conflict markers
-    /// - Blame/annotate
-    fn add_text_file(
-        &self,
-        index: &mut Index,
-        rel_path: &str,
-        full_path: &Path,
-        data: &[u8],
-        content_hash: Hash,
-        result: &mut AddResult,
-    ) -> Result<(), RepoError> {
-        // Get file metadata
-        let metadata = fs::metadata(full_path)?;
-        let mtime = metadata
-            .modified()
-            .map(|t| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64
-            })
-            .unwrap_or(0);
-        let mode = file_mode(&metadata);
-        let file_type = if metadata.is_dir() {
-            FileType::Directory
-        } else if metadata.is_symlink() {
-            FileType::Symlink
-        } else {
-            FileType::Regular
-        };
-        let symlink_target = if file_type == FileType::Symlink {
-            fs::read_link(full_path)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        // Store in Git object store if available
-        let git_oid = if let Some(ref engine) = self.git_engine {
-            let oid = engine.store_blob(data)?;
-            // Check if this was a new blob (simple heuristic: try to read it
-            // back) In a real implementation, libgit2 doesn't tell us if it was
-            // deduped, but we can infer from the fact that Git is
-            // content-addressable
-            result.new_bytes += data.len() as u64;
-            Some(oid.to_string())
-        } else {
-            // Fallback: store as Dits chunk
-            let (chunks, chunk_refs) = if data.len() >= PARALLEL_CHUNK_THRESHOLD {
-                chunk_data_with_refs_parallel(data, &self.chunker_config)
-            } else {
-                chunk_data_with_refs(data, &self.chunker_config)
-            };
-
-            for chunk in &chunks {
-                let was_new = self.objects.store_chunk(chunk)?;
-                if was_new {
-                    result.new_chunks += 1;
-                    result.new_bytes += chunk.size() as u64;
-                } else {
-                    result.dedup_chunks += 1;
-                    result.dedup_bytes += chunk.size() as u64;
-                }
-            }
-
-            // Create index entry with chunks (fallback mode)
-            let mut entry = IndexEntry::new(
-                rel_path.to_string(),
-                content_hash,
-                data.len() as u64,
-                mtime,
-                mode,
-                file_type,
-                symlink_target.clone(),
-                chunk_refs,
-            );
-            entry.status = self.status_for_updated_content(index, rel_path, content_hash)?;
-            index.stage(entry);
-            result.files_staged += 1;
-            return Ok(());
-        };
-
-        // Create Git-backed index entry
-        let mut entry = IndexEntry::new_text(
-            rel_path.to_string(),
-            content_hash,
-            data.len() as u64,
-            mtime,
-            mode,
-            file_type,
-            symlink_target,
-            git_oid.unwrap_or_default(),
-        );
-        entry.status = self.status_for_updated_content(index, rel_path, content_hash)?;
-
-        index.stage(entry);
-        result.files_staged += 1;
-
-        Ok(())
-    }
-
-    /// Add a binary file using Dits CDC storage.
-    fn add_binary_file(
-        &self,
-        index: &mut Index,
-        rel_path: &str,
-        full_path: &Path,
-        data: &[u8],
-        content_hash: Hash,
-        result: &mut AddResult,
-    ) -> Result<(), RepoError> {
-        // Chunk the file - use parallel chunking for large files
-        let (chunks, chunk_refs) = if data.len() >= PARALLEL_CHUNK_THRESHOLD {
-            chunk_data_with_refs_parallel(data, &self.chunker_config)
-        } else {
-            chunk_data_with_refs(data, &self.chunker_config)
-        };
-
-        // Store chunks (dedup happens here)
-        for chunk in &chunks {
-            let was_new = self.objects.store_chunk(chunk)?;
-            if was_new {
-                result.new_chunks += 1;
-                result.new_bytes += chunk.size() as u64;
-            } else {
-                result.dedup_chunks += 1;
-                result.dedup_bytes += chunk.size() as u64;
-            }
-        }
-
-        // Get file metadata
-        let metadata = fs::metadata(full_path)?;
-        let mtime = metadata
-            .modified()
-            .map(|t| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64
-            })
-            .unwrap_or(0);
-        let mode = file_mode(&metadata);
-        let file_type = if metadata.is_dir() {
-            FileType::Directory
-        } else if metadata.is_symlink() {
-            FileType::Symlink
-        } else {
-            FileType::Regular
-        };
-        let symlink_target = if file_type == FileType::Symlink {
-            fs::read_link(full_path)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        // Create index entry
-        let mut entry = IndexEntry::new(
-            rel_path.to_string(),
-            content_hash,
-            data.len() as u64,
-            mtime,
-            mode,
-            file_type,
-            symlink_target,
-            chunk_refs,
-        );
-        entry.status = self.status_for_updated_content(index, rel_path, content_hash)?;
-
-        index.stage(entry);
-        result.files_staged += 1;
-
-        Ok(())
-    }
-
-    /// Stream a large binary file through FastCDC and publish chunks
-    /// immediately.
-    fn add_binary_file_streaming(
-        &self,
-        index: &mut Index,
-        rel_path: &str,
-        full_path: &Path,
-        expected_size: u64,
-        expected_mtime: i64,
-        result: &mut AddResult,
-    ) -> Result<(), RepoError> {
-        let file = File::open(full_path)?;
-        let objects = &self.objects;
-        let summary = stream_chunk_reader(file, &self.chunker_config, |chunk| {
-            match objects.store_chunk(chunk) {
-                Ok(true) => {
-                    result.new_chunks += 1;
-                    result.new_bytes += chunk.size() as u64;
-                    Ok(())
-                },
-                Ok(false) => {
-                    result.dedup_chunks += 1;
-                    result.dedup_bytes += chunk.size() as u64;
-                    Ok(())
-                },
-                Err(error) => Err(ChunkStreamError::Chunker(error.to_string())),
-            }
-        })
-        .map_err(|error| RepoError::StreamingIngest {
-            path:    rel_path.to_string(),
-            message: error.to_string(),
-        })?;
-
-        Self::ensure_source_unchanged(rel_path, full_path, expected_size, expected_mtime)?;
-        if summary.size != expected_size {
-            return Err(RepoError::SourceMutated {
-                path: rel_path.to_string(),
-                expected_size,
-                expected_mtime,
-                actual_size: summary.size,
-                actual_mtime: expected_mtime,
-            });
-        }
-
-        if self.reconcile_equal_index_content(index, rel_path, summary.content_hash, result)? {
-            return Ok(());
-        }
-
-        let metadata = fs::metadata(full_path)?;
-        let mode = file_mode(&metadata);
-        let file_type = if metadata.is_symlink() {
-            FileType::Symlink
-        } else {
-            FileType::Regular
-        };
-        let symlink_target = if file_type == FileType::Symlink {
-            fs::read_link(full_path)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        let mut entry = IndexEntry::new(
-            rel_path.to_string(),
-            summary.content_hash,
-            summary.size,
-            expected_mtime,
-            mode,
-            file_type,
-            symlink_target,
-            summary.chunk_refs,
-        );
-        entry.status = self.status_for_updated_content(index, rel_path, summary.content_hash)?;
-
-        index.stage(entry);
-        result.files_staged += 1;
-        Ok(())
-    }
-
-    /// Check if a file is an ISO Base Media File Format (MP4/MOV family).
-    /// These formats share the same atom-based structure and can use MP4-aware
-    /// versioning.
-    fn is_mp4_file(path: &Path) -> bool {
-        if let Some(ext) = path.extension() {
-            let ext = ext.to_string_lossy().to_lowercase();
-            matches!(
-                ext.as_str(),
-                "mp4"
-                    | "m4v"
-                    | "mov"
-                    | "m4a"
-                    | "m4b"
-                    | "m4p"
-                    | "3gp"
-                    | "3g2"
-                    | "mj2"
-                    | "mqv"
-                    | "f4v"
-            )
-        } else {
-            false
-        }
-    }
-
-    /// Add an MP4 file with structure-aware versioning.
-    fn add_mp4_file(
-        &self,
-        index: &mut Index,
-        rel_path: &str,
-        full_path: &Path,
-        result: &mut AddResult,
-    ) -> Result<(), RepoError> {
-        // Deconstruction already parses and retains the MP4 structure. Reuse
-        // it instead of parsing every media file twice.
-        let deconstructed = match Deconstructor::deconstruct(full_path) {
-            Ok(d) => d,
-            Err(_) => {
-                // Fall back to regular file handling
-                return self.add_regular_file(index, rel_path, full_path, result);
-            },
-        };
-        let structure = &deconstructed.structure;
-
-        // Compute content hash of the full file for change detection
-        let data = fs::read(full_path)?;
-        let content_hash = Hasher::hash(&data);
-        let actual_file_size = data.len() as u64;
-
-        // Check if file has changed
-        if self.reconcile_equal_index_content(index, rel_path, content_hash, result)? {
-            return Ok(());
-        }
-
-        // Store ftyp atom
-        let (ftyp_hash, ftyp_new) = self.objects.store_blob(&deconstructed.ftyp_data)?;
-        if ftyp_new {
-            result.new_bytes += deconstructed.ftyp_data.len() as u64;
-        } else {
-            result.dedup_bytes += deconstructed.ftyp_data.len() as u64;
-        }
-
-        // Store moov atom (normalized)
-        let (moov_hash, moov_new) = self.objects.store_blob(&deconstructed.moov_data)?;
-        if moov_new {
-            result.new_bytes += deconstructed.moov_data.len() as u64;
-        } else {
-            result.dedup_bytes += deconstructed.moov_data.len() as u64;
-        }
-
-        // Store other atoms (uuid, free, etc.)
-        let mut stored_other_atoms = Vec::new();
-        for (atom_type, atom_data) in &deconstructed.other_atoms {
-            let atom_type_str = atom_type.as_fourcc();
-            // For small atoms (< 64 bytes), store inline; otherwise store as
-            // blob
-            if atom_data.len() < 64 {
-                stored_other_atoms.push(StoredAtom {
-                    atom_type:   atom_type_str.to_string(),
-                    hash:        None,
-                    inline_data: Some(atom_data.clone()),
-                });
-            } else {
-                let (hash, was_new) = self.objects.store_blob(atom_data)?;
-                if was_new {
-                    result.new_bytes += atom_data.len() as u64;
-                } else {
-                    result.dedup_bytes += atom_data.len() as u64;
-                }
-                stored_other_atoms.push(StoredAtom {
-                    atom_type:   atom_type_str.to_string(),
-                    hash:        Some(hash),
-                    inline_data: None,
-                });
-            }
-        }
-
-        // Build atom order from structure.atoms
-        let atom_order: Vec<String> = structure
-            .atoms
-            .iter()
-            .map(|a| a.atom_type.as_fourcc().to_string())
-            .collect();
-
-        // Read and chunk only the mdat data
-        let mut file = File::open(full_path)?;
-        file.seek(SeekFrom::Start(deconstructed.mdat_data_offset))?;
-        let mut mdat_data = vec![0u8; deconstructed.mdat_data_size as usize];
-        file.read_exact(&mut mdat_data)?;
-
-        // Chunk the mdat data - use parallel chunking for large files
-        let (chunks, chunk_refs) = if mdat_data.len() >= PARALLEL_CHUNK_THRESHOLD {
-            chunk_data_with_refs_parallel(&mdat_data, &self.chunker_config)
-        } else {
-            chunk_data_with_refs(&mdat_data, &self.chunker_config)
-        };
-
-        // Store mdat chunks
-        for chunk in &chunks {
-            let was_new = self.objects.store_chunk(chunk)?;
-            if was_new {
-                result.new_chunks += 1;
-                result.new_bytes += chunk.size() as u64;
-            } else {
-                result.dedup_chunks += 1;
-                result.dedup_bytes += chunk.size() as u64;
-            }
-        }
-
-        // Calculate the reconstructed file size for MP4
-        // Structure: all atoms in original order
-        let other_atoms_size: u64 = deconstructed
-            .other_atoms
-            .iter()
-            .map(|(_, data)| data.len() as u64)
-            .sum();
-        let _reconstructed_size = (deconstructed.ftyp_data.len() as u64)
-            .saturating_add(other_atoms_size)
-            .saturating_add(deconstructed.moov_data.len() as u64)
-            .saturating_add(8) // mdat header
-            .saturating_add(deconstructed.mdat_data_size);
-
-        // Build MP4 metadata
-        // We always normalize offsets, so we always need to denormalize on
-        // checkout
-        let has_offset_tables =
-            !structure.stco_locations.is_empty() || !structure.co64_locations.is_empty();
-        let mp4_metadata = Mp4Metadata {
-            ftyp_hash: Some(ftyp_hash),
-            moov_hash: Some(moov_hash),
-            moov_size: deconstructed.moov_data.len() as u64,
-            mdat_size: deconstructed.mdat_data_size,
-            needs_offset_patching: has_offset_tables,
-            stco_offsets: structure
-                .stco_locations
-                .iter()
-                .map(|s| (s.data_offset - structure.moov.start, s.entry_count))
-                .collect(),
-            co64_offsets: structure
-                .co64_locations
-                .iter()
-                .map(|c| (c.data_offset - structure.moov.start, c.entry_count))
-                .collect(),
-            atom_order,
-            other_atoms: stored_other_atoms,
-        };
-
-        // Get file metadata
-        let metadata = fs::metadata(full_path)?;
-        let mtime = metadata
-            .modified()
-            .map(|t| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64
-            })
-            .unwrap_or(0);
-        let mode = file_mode(&metadata);
-        let file_type = if metadata.is_dir() {
-            FileType::Directory
-        } else if metadata.is_symlink() {
-            FileType::Symlink
-        } else {
-            FileType::Regular
-        };
-        let symlink_target = if file_type == FileType::Symlink {
-            fs::read_link(full_path)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        // Create MP4-aware index entry
-        let mut entry = IndexEntry::new_mp4(
-            rel_path.to_string(),
-            content_hash,
-            actual_file_size, // Use actual file size for consistency
-            mtime,
-            mode,
-            file_type,
-            symlink_target,
-            chunk_refs,
-            mp4_metadata,
-        );
-        entry.status = self.status_for_updated_content(index, rel_path, content_hash)?;
-
-        index.stage(entry);
-        result.files_staged += 1;
-
-        Ok(())
-    }
-
-    /// Add a regular (non-MP4) file to the index.
-    fn add_regular_file(
-        &self,
-        index: &mut Index,
-        rel_path: &str,
-        full_path: &Path,
-        result: &mut AddResult,
-    ) -> Result<(), RepoError> {
-        let data = fs::read(full_path)?;
-        let content_hash = Hasher::hash(&data);
-
-        // Check if file has changed
-        if self.reconcile_equal_index_content(index, rel_path, content_hash, result)? {
-            return Ok(());
-        }
-
-        // Chunk the file - use parallel chunking for large files
-        let (chunks, chunk_refs) = if data.len() >= PARALLEL_CHUNK_THRESHOLD {
-            chunk_data_with_refs_parallel(&data, &self.chunker_config)
-        } else {
-            chunk_data_with_refs(&data, &self.chunker_config)
-        };
-
-        // Store chunks
-        for chunk in &chunks {
-            let was_new = self.objects.store_chunk(chunk)?;
-            if was_new {
-                result.new_chunks += 1;
-                result.new_bytes += chunk.size() as u64;
-            } else {
-                result.dedup_chunks += 1;
-                result.dedup_bytes += chunk.size() as u64;
-            }
-        }
-
-        // Get file metadata
-        let metadata = fs::metadata(full_path)?;
-        let mtime = metadata
-            .modified()
-            .map(|t| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64
-            })
-            .unwrap_or(0);
-
-        // Get file mode and type
-        let mode = file_mode(&metadata);
-        let file_type = if metadata.is_dir() {
-            FileType::Directory
-        } else if metadata.file_type().is_symlink() {
-            FileType::Symlink
-        } else {
-            FileType::Regular
-        };
-        let symlink_target = if file_type == FileType::Symlink {
-            fs::read_link(full_path)?.to_string_lossy().to_string()
-        } else {
-            String::new()
-        };
-
-        // Create index entry
-        let mut entry = IndexEntry::new(
-            rel_path.to_string(),
-            content_hash,
-            data.len() as u64,
-            mtime,
-            mode,
-            file_type,
-            symlink_target,
-            chunk_refs,
-        );
-        entry.status = self.status_for_updated_content(index, rel_path, content_hash)?;
-
-        index.stage(entry);
-        result.files_staged += 1;
-
-        Ok(())
-    }
-
-    // ========== Status Operations ==========
-
-    /// Get repository status.
-    pub fn status(&self) -> Result<Status, RepoError> {
-        let index = self.load_index()?;
-        let head_manifest = self.get_head_manifest()?;
-
-        let mut status = Status { branch: self.refs.current_branch()?, ..Default::default() };
-
-        // Check staged files
-        let mut staged_added = Vec::new();
-        for (path, entry) in &index.entries {
-            match entry.status {
-                FileStatus::Added => staged_added.push((path.clone(), entry.content_hash)),
-                FileStatus::Modified => status.staged_modified.push(path.clone()),
-                FileStatus::Deleted => {
-                    status.staged_deleted.push(path.clone());
-                },
-                FileStatus::TypeChanged => status.staged_type_changed.push(path.clone()),
-                FileStatus::ModeChanged => status.staged_mode_changed.push(path.clone()),
-                _ => {},
-            }
-        }
-
-        // Build set of working directory files early (needed for rename
-        // detection)
-        let mut working_file_paths = std::collections::HashSet::new();
-        let mut working_files = Vec::new();
-        for entry in WalkDir::new(&self.work_dir)
-            .into_iter()
-            .filter_entry(|entry| {
-                if entry.depth() == 0 || !entry.file_type().is_dir() {
-                    return true;
-                }
-
-                let Ok(relative) = entry.path().strip_prefix(&self.work_dir) else {
-                    return false;
-                };
-                let relative = crate::util::normalize_separators(&relative.to_string_lossy());
-                self.ignore.should_descend_into(&relative)
-            })
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-        {
-            let rel_path = crate::util::normalize_separators(
-                &entry
-                    .path()
-                    .strip_prefix(&self.work_dir)
-                    .unwrap()
-                    .to_string_lossy(),
-            ); // Normalize path separators (no-op on Unix; preserves literal
-               // '\' in names)
-
-            // Skip ignored files (includes .dits directory)
-            if self.ignore.is_ignored_str(&rel_path) {
-                continue;
-            }
-
-            working_file_paths.insert(rel_path.clone());
-            working_files.push((rel_path, entry.path().to_path_buf()));
-        }
-
-        if let Some(ref manifest) = head_manifest {
-            let mut matched_old_paths = std::collections::HashSet::new();
-
-            for (new_path, new_hash) in &staged_added {
-                let mut rename_source = None;
-                let new_path_norm = crate::util::normalize_separators(new_path);
-
-                for (head_path, head_entry) in manifest.iter() {
-                    if matched_old_paths.contains(head_path) {
-                        continue;
-                    }
-                    if head_entry.content_hash != *new_hash {
-                        continue;
-                    }
-
-                    let head_path_norm = crate::util::normalize_separators(head_path);
-                    if head_path_norm == new_path_norm {
-                        continue;
-                    }
-                    if working_file_paths.contains(&head_path_norm) {
-                        continue;
-                    }
-
-                    rename_source = Some(head_path.clone());
-                    break;
-                }
-
-                if let Some(old_path) = rename_source {
-                    status
-                        .staged_renamed
-                        .push((old_path.clone(), new_path.clone()));
-                    matched_old_paths.insert(old_path);
-                } else {
-                    status.staged_new.push(new_path.clone());
-                }
-            }
-
-            if !matched_old_paths.is_empty() && !status.staged_deleted.is_empty() {
-                status
-                    .staged_deleted
-                    .retain(|path| !matched_old_paths.contains(path));
-            }
-        } else {
-            for (path, _) in staged_added {
-                status.staged_new.push(path);
-            }
-        }
-
-        // Process working files and detect unstaged renames
-        if let Some(ref manifest) = head_manifest {
-            let mut potential_rename_paths = Vec::new();
-            let mut head_files_in_working = std::collections::HashSet::new();
-
-            // First pass: identify modified, type-changed files and collect
-            // working files
-            for (rel_path, full_path) in &working_files {
-                head_files_in_working.insert(rel_path.clone());
-
-                let is_staged_change = index
-                    .get(rel_path)
-                    .map(|entry| entry.status != FileStatus::Unchanged)
-                    .unwrap_or(false);
-                if is_staged_change {
-                    continue;
-                }
-
-                if manifest.contains(rel_path) {
-                    // File exists in HEAD - check various change types
-                    let metadata = fs::metadata(full_path)?;
-                    let current_mode = file_mode(&metadata);
-                    let current_file_type = if metadata.is_dir() {
-                        FileType::Directory
-                    } else if metadata.is_symlink() {
-                        FileType::Symlink
-                    } else {
-                        FileType::Regular
-                    };
-
-                    if let Some(manifest_entry) = manifest.get(rel_path) {
-                        let data = fs::read(full_path)?;
-                        let hash = Hasher::hash(&data);
-
-                        // Check for content changes
-                        let content_changed = manifest_entry.content_hash != hash;
-
-                        // Check for type changes (only for files that exist in
-                        // both)
-                        let type_changed = manifest_entry.mp4_metadata.is_none()
-                            && (current_file_type != FileType::Regular
-                                || manifest_entry.file_type != current_file_type);
-
-                        // Check for mode changes - convert FileMode to
-                        // comparable u32
-                        let manifest_mode_u32 = match manifest_entry.mode {
-                            FileMode::Executable => 0o755,
-                            FileMode::Symlink => 0o777, // symlinks typically have this mode
-                            FileMode::Regular => 0o644,
-                        };
-                        let mode_changed = manifest_mode_u32 != (current_mode & 0o777);
-
-                        // Prioritize change types: content > type > mode
-                        if content_changed || type_changed || mode_changed {
-                            status.modified.push(rel_path.clone());
-                        }
-                    }
-                } else {
-                    // File doesn't exist in HEAD - could be new or renamed
-                    status.untracked.push(rel_path.clone());
-                    potential_rename_paths.push((rel_path.clone(), full_path.clone()));
-                }
-            }
-
-            // Find files that are in HEAD but missing from working directory
-            let mut missing_from_working = Vec::new();
-            for (head_path, head_entry) in manifest.iter() {
-                if head_files_in_working.contains(head_path) {
-                    continue;
-                }
-                let staged = index
-                    .get(head_path)
-                    .map(|entry| entry.status != FileStatus::Unchanged)
-                    .unwrap_or(false);
-                if staged {
-                    continue;
-                }
-                missing_from_working.push((
-                    head_path.clone(),
-                    head_entry.content_hash,
-                    head_entry.size,
-                ));
-            }
-
-            // Only files whose size matches a missing source can be renames.
-            // Hash each viable untracked candidate once, then match through a
-            // hash map instead of rereading it for every missing path.
-            let missing_sizes: std::collections::HashSet<u64> = missing_from_working
-                .iter()
-                .map(|(_, _, size)| *size)
-                .collect();
-            let mut potential_renames =
-                std::collections::HashMap::<Hash, std::collections::VecDeque<String>>::new();
-            if !missing_sizes.is_empty() {
-                for (new_path, new_full_path) in potential_rename_paths {
-                    let Ok(metadata) = fs::metadata(&new_full_path) else {
-                        continue;
-                    };
-                    if !missing_sizes.contains(&metadata.len()) {
-                        continue;
-                    }
-                    if let Ok(data) = fs::read(new_full_path) {
-                        potential_renames
-                            .entry(Hasher::hash(&data))
-                            .or_default()
-                            .push_back(new_path);
-                    }
-                }
-            }
-
-            let mut matched_new_paths = std::collections::HashSet::new();
-            for (old_path, old_hash, _) in &missing_from_working {
-                if let Some(new_path) = potential_renames
-                    .get_mut(old_hash)
-                    .and_then(|paths| paths.pop_front())
-                {
-                    status
-                        .unstaged_renamed
-                        .push((old_path.clone(), new_path.clone()));
-                    matched_new_paths.insert(new_path);
-                } else {
-                    status.deleted.push(old_path.clone());
-                }
-            }
-            status
-                .untracked
-                .retain(|path| !matched_new_paths.contains(path));
-        } else {
-            // No HEAD manifest, all working files are untracked
-            for (rel_path, _) in working_files {
-                if !index.is_staged(&rel_path) {
-                    status.untracked.push(rel_path);
-                }
-            }
-        }
-
-        Ok(status)
-    }
-
-    /// Get the manifest for HEAD commit.
-    fn get_head_manifest(&self) -> Result<Option<Manifest>, RepoError> {
-        if let Some(head_hash) = self.refs.resolve_head()? {
-            let commit = self.objects.load_commit(&head_hash)?;
-            let manifest = self.objects.load_manifest(&commit.manifest)?;
-            Ok(Some(manifest))
-        } else {
-            Ok(None)
-        }
-    }
-
     // ========== Commit Operations ==========
 
     /// Create a commit from staged changes.
+    ///
+    /// After a merge, cherry-pick, or rebase stopped at a conflict, this
+    /// records its result: with both parents for a merge, and with the original
+    /// author for a repeated commit.
     pub fn commit(&self, message: &str) -> Result<Commit, RepoError> {
+        let _lock = self.lock()?;
         let index = self.load_index()?;
-
-        if index.is_empty()
-            || index
+        let operation = self.commit_context()?;
+        // A merge is worth recording even if it kept our version of everything.
+        let merging = operation
+            .as_ref()
+            .filter(|operation| operation.kind == OperationKind::Merge)
+            .and_then(|operation| operation.applying);
+        if merging.is_none()
+            && index
                 .entries
                 .values()
                 .all(|entry| entry.status == FileStatus::Unchanged)
@@ -2045,538 +759,141 @@ impl Repository {
             return Err(RepoError::NothingToCommit);
         }
 
-        // Build manifest from index
-        let mut manifest = Manifest::new();
-        for (path, entry) in &index.entries {
-            if entry.status == FileStatus::Deleted {
-                continue;
+        // A commit is a promise that its files can come back. Check it while
+        // the originals are still in the working tree.
+        for entry in index.entries.values() {
+            if !matches!(entry.status, FileStatus::Unchanged | FileStatus::Deleted) {
+                self.check_restorable(&entry.to_manifest_entry())?;
             }
-            let manifest_entry = if let Some(ref mp4_meta) = entry.mp4_metadata {
-                let index_mode = entry.mode;
-                let mut manifest_entry = ManifestEntry::new_mp4(
-                    path.clone(),
-                    entry.size,
-                    entry.content_hash,
-                    entry.chunks.clone(),
-                    mp4_meta.clone(),
-                );
-                manifest_entry.mode = if index_mode & 0o111 != 0 {
-                    FileMode::Executable
-                } else if entry.file_type == FileType::Symlink {
-                    FileMode::Symlink
-                } else {
-                    FileMode::Regular
-                };
-                manifest_entry.file_type = entry.file_type;
-                manifest_entry.symlink_target = entry.symlink_target.clone();
-                manifest_entry
-            } else if entry.is_git_text() {
-                // Phase 3.6: Text file stored in Git
-                let index_mode = entry.mode;
-                let mut manifest_entry = ManifestEntry::new_text(
-                    path.clone(),
-                    entry.size,
-                    entry.content_hash,
-                    entry.git_oid.clone().unwrap_or_default(),
-                );
-                manifest_entry.mode = if index_mode & 0o111 != 0 {
-                    FileMode::Executable
-                } else if entry.file_type == FileType::Symlink {
-                    FileMode::Symlink
-                } else {
-                    FileMode::Regular
-                };
-                manifest_entry.file_type = entry.file_type;
-                manifest_entry.symlink_target = entry.symlink_target.clone();
-                manifest_entry
-            } else {
-                // Binary file stored as chunks
-                let index_mode = entry.mode;
-                let mut manifest_entry = ManifestEntry::new(
-                    path.clone(),
-                    entry.size,
-                    entry.content_hash,
-                    entry.chunks.clone(),
-                );
-                manifest_entry.mode = if index_mode & 0o111 != 0 {
-                    FileMode::Executable
-                } else if entry.file_type == FileType::Symlink {
-                    FileMode::Symlink
-                } else {
-                    FileMode::Regular
-                };
-                manifest_entry.file_type = entry.file_type;
-                manifest_entry.symlink_target = entry.symlink_target.clone();
-                manifest_entry
-            };
-            manifest.add(manifest_entry);
         }
-
-        // Store manifest
+        let manifest = staged_tree(&index);
         let manifest_hash = self.objects.store_manifest(&manifest)?;
 
-        // Get parent commit
         let parent = self.refs.resolve_head()?;
-        if let Some(parent_hash) = parent {
-            let parent_commit = self.objects.load_commit(&parent_hash)?;
-            if parent_commit.manifest == manifest_hash {
-                let mut normalized_index = Index::from_commit(parent_hash);
-                for entry in index.entries.values() {
-                    if entry.status == FileStatus::Deleted {
-                        continue;
-                    }
-                    let mut normalized_entry = entry.clone();
-                    normalized_entry.status = FileStatus::Unchanged;
-                    normalized_index.stage(normalized_entry);
-                }
-                self.save_index(&normalized_index)?;
-                return Err(RepoError::NothingToCommit);
-            }
+        let unchanged = match parent {
+            Some(parent) => self.objects.load_commit(&parent)?.manifest == manifest_hash,
+            None => false,
+        };
+        if unchanged && merging.is_none() {
+            self.save_index(&Self::index_for(&manifest, parent))?;
+            return Err(RepoError::NothingToCommit);
         }
 
-        // Create commit
         let author = Author::from_env();
-        let commit = Commit::new(parent, manifest_hash, message, author);
-
-        // Store commit
+        let repeated = operation.as_ref().and_then(|operation| operation.applying);
+        let commit =
+            match (parent, merging, repeated) {
+                (Some(ours), Some(theirs), _) => {
+                    Commit::new_merge(ours, vec![theirs], manifest_hash, message, author)
+                },
+                (Some(parent), None, Some(original)) => self
+                    .objects
+                    .load_commit(&original)?
+                    .reapplied(parent, manifest_hash, message, author),
+                _ => Commit::new(parent, manifest_hash, message, author),
+            };
         self.objects.store_commit(&commit)?;
-
-        // Update HEAD
-        if let Some(branch) = self.refs.current_branch()? {
-            self.refs.set_branch(&branch, &commit.hash)?;
-        } else {
-            self.refs.set_head_detached(&commit.hash)?;
-        }
-
-        // Update index base commit
-        let mut new_index = Index::from_commit(commit.hash);
-        for (_path, entry) in index.entries {
-            if entry.status == FileStatus::Deleted {
-                continue;
-            }
-            let mut new_entry = entry;
-            new_entry.status = FileStatus::Unchanged;
-            new_index.stage(new_entry);
-        }
-        self.save_index(&new_index)?;
-
+        let kind = match (parent, merging) {
+            (None, _) => "commit (initial)",
+            (_, Some(_)) => "commit (merge)",
+            _ => "commit",
+        };
+        let summary = message.lines().next().unwrap_or("");
+        self.move_head(&commit.hash, &format!("{kind}: {summary}"))?;
+        self.save_index(&Self::index_for(&manifest, Some(commit.hash)))?;
+        self.end_step()?;
         Ok(commit)
+    }
+
+    /// The tree that a commit would record now.
+    pub fn staged(&self) -> Result<Manifest, RepoError> {
+        Ok(staged_tree(&self.load_index_read_only()?))
+    }
+
+    /// The index of a working tree with no staged changes.
+    pub(crate) fn index_for(tree: &Manifest, base_commit: Option<Hash>) -> Index {
+        Index {
+            entries: tree
+                .iter()
+                .map(|(path, entry)| (path.clone(), IndexEntry::from_manifest_entry(entry)))
+                .collect(),
+            base_commit,
+        }
     }
 
     // ========== Checkout Operations ==========
 
-    /// Checkout a commit, restoring all files.
+    /// Check out a commit, detaching `HEAD`.
+    ///
+    /// Refuses to overwrite uncommitted work; see [`OverwritePolicy`].
     pub fn checkout(&self, hash: &Hash) -> Result<CheckoutResult, RepoError> {
-        // Capture the current HEAD manifest (if any) so we can remove files
-        // that no longer exist in the target commit (branch switches should not
-        // leave tracked leftovers behind).
-        let previous_manifest = match self.head()? {
-            Some(prev_hash) => {
-                let prev_commit = self.objects.load_commit(&prev_hash)?;
-                Some(self.objects.load_manifest(&prev_commit.manifest)?)
-            },
-            None => None,
-        };
+        self.checkout_with(hash, OverwritePolicy::Preserve)
+    }
 
-        let commit = self.objects.load_commit(hash)?;
-        let manifest = self.objects.load_manifest(&commit.manifest)?;
-
-        // Resolve every path before mutating the working tree. This prevents a
-        // malformed manifest or an existing symlink ancestor from turning a
-        // partial checkout into an out-of-repository write.
-        if let Some(ref previous) = previous_manifest {
-            for (path, _) in previous.iter() {
-                self.resolve_worktree_path(path)?;
-            }
-        }
-        for (path, _) in manifest.iter() {
-            self.resolve_worktree_path(path)?;
-        }
-
-        let mut result = CheckoutResult::default();
-
-        // Remove files that were tracked in the previous commit but do not
-        // exist in the target.
-        if let Some(prev_manifest) = previous_manifest {
-            for (old_path, old_entry) in prev_manifest.iter() {
-                if manifest.contains(old_path) {
-                    continue;
-                }
-
-                let full_old_path = self.resolve_worktree_path(old_path)?;
-                if !full_old_path.exists() {
-                    continue;
-                }
-
-                // Best-effort safety: only remove if the working tree matches
-                // the previous commit (otherwise leave it in place).
-                let should_remove = match old_entry.file_type {
-                    FileType::Symlink => fs::read_link(&full_old_path)
-                        .ok()
-                        .and_then(|p| p.to_str().map(|s| s.to_string()))
-                        .map(|target| target == old_entry.symlink_target)
-                        .unwrap_or(false),
-                    _ => fs::read(&full_old_path)
-                        .ok()
-                        .map(|data| Hasher::hash(&data) == old_entry.content_hash)
-                        .unwrap_or(false),
-                };
-
-                if should_remove {
-                    // If this was a file or symlink, remove it. (We don't
-                    // expect directories in manifests.)
-                    let _ = fs::remove_file(&full_old_path);
-                }
-            }
-        }
-
-        for (path, entry) in manifest.iter() {
-            let full_path = self.resolve_worktree_path(path)?;
-
-            // Create parent directories
-            if let Some(parent) = full_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-
-            // Check if this is an MP4 file
-            if let Some(ref mp4_meta) = entry.mp4_metadata {
-                self.checkout_mp4_file(&full_path, entry, mp4_meta, &mut result)?;
-            } else {
-                self.checkout_regular_file(&full_path, entry, &mut result)?;
-            }
-        }
-
-        // Update HEAD
-        self.refs.set_head_detached(hash)?;
-
-        // Update index
-        let mut index = Index::from_commit(*hash);
-        for (path, entry) in manifest.iter() {
-            let full_path = self.resolve_worktree_path(path)?;
-
-            // Get file metadata if possible
-            let (mode, file_type, symlink_target) = if full_path.exists() {
-                if let Ok(metadata) = fs::metadata(&full_path) {
-                    let mode = file_mode(&metadata);
-                    let file_type = if metadata.is_dir() {
-                        FileType::Directory
-                    } else if metadata.is_symlink() {
-                        FileType::Symlink
-                    } else {
-                        FileType::Regular
-                    };
-                    let symlink_target = if file_type == FileType::Symlink {
-                        fs::read_link(&full_path)
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    (mode, file_type, symlink_target)
-                } else {
-                    (0o644, FileType::Regular, String::new())
-                }
-            } else {
-                (0o644, FileType::Regular, String::new())
-            };
-
-            // Recreate index entries from the manifest. These are tracked
-            // files, so mark them unchanged (not staged), and preserve storage
-            // strategy metadata.
-            let mut idx_entry = if let Some(ref mp4_meta) = entry.mp4_metadata {
-                IndexEntry::new_mp4(
-                    path.clone(),
-                    entry.content_hash,
-                    entry.size,
-                    0,
-                    mode,
-                    file_type,
-                    symlink_target,
-                    entry.chunks.clone(),
-                    mp4_meta.clone(),
-                )
-            } else {
-                IndexEntry::new_with_strategy(
-                    path.clone(),
-                    entry.content_hash,
-                    entry.size,
-                    0,
-                    mode,
-                    file_type,
-                    symlink_target,
-                    entry.chunks.clone(),
-                    entry.storage,
-                    entry.git_oid.clone(),
-                )
-            };
-            idx_entry.status = FileStatus::Unchanged;
-            index.stage(idx_entry);
-        }
-        self.save_index(&index)?;
-
+    /// Check out a commit, detaching `HEAD`, with an explicit policy for local
+    /// changes.
+    pub fn checkout_with(
+        &self,
+        hash: &Hash,
+        policy: OverwritePolicy,
+    ) -> Result<CheckoutResult, RepoError> {
+        let _lock = self.lock()?;
+        self.ensure_no_operation()?;
+        let result = self.move_worktree_to(hash, policy)?;
+        self.detach_head(hash, &format!("checkout: moving to {}", hash.short()))?;
         Ok(result)
     }
 
-    /// Checkout a branch.
+    /// Check out a branch.
     pub fn checkout_branch(&self, branch: &str) -> Result<CheckoutResult, RepoError> {
-        if let Some(hash) = self.refs.get_branch(branch)? {
-            let result = self.checkout(&hash)?;
-            self.refs.set_head_branch(branch)?;
-            Ok(result)
-        } else {
-            Err(RepoError::FileNotFound(format!("branch '{}'", branch)))
-        }
+        self.checkout_branch_with(branch, OverwritePolicy::Preserve)
     }
 
-    /// Checkout an MP4 file with structure-aware reconstruction.
-    fn checkout_mp4_file(
+    /// Check out a branch with an explicit policy for local changes.
+    pub fn checkout_branch_with(
         &self,
-        full_path: &Path,
-        entry: &ManifestEntry,
-        mp4_meta: &Mp4Metadata,
-        result: &mut CheckoutResult,
-    ) -> Result<(), RepoError> {
-        // Load ftyp data
-        let ftyp_data = if let Some(ref ftyp_hash) = mp4_meta.ftyp_hash {
-            self.objects.load_blob(ftyp_hash)?
-        } else {
-            // Fall back to regular checkout if no ftyp stored
-            return self.checkout_regular_file(full_path, entry, result);
-        };
-
-        // Load moov data (normalized)
-        let mut moov_data = if let Some(ref moov_hash) = mp4_meta.moov_hash {
-            self.objects.load_blob(moov_hash)?
-        } else {
-            return self.checkout_regular_file(full_path, entry, result);
-        };
-
-        // Load other atoms
-        let mut other_atoms_data: std::collections::HashMap<String, Vec<u8>> =
-            std::collections::HashMap::new();
-        for stored_atom in &mp4_meta.other_atoms {
-            let data = if let Some(ref inline_data) = stored_atom.inline_data {
-                inline_data.clone()
-            } else if let Some(ref hash) = stored_atom.hash {
-                self.objects.load_blob(hash)?
-            } else {
-                continue;
-            };
-            other_atoms_data.insert(stored_atom.atom_type.clone(), data);
+        branch: &str,
+        policy: OverwritePolicy,
+    ) -> Result<CheckoutResult, RepoError> {
+        let _lock = self.lock()?;
+        self.ensure_no_operation()?;
+        self.ensure_branch_is_free(branch)?;
+        // Before the first commit the current branch has no commit yet.
+        if self.refs.current_branch()?.as_deref() == Some(branch) && self.head()?.is_none() {
+            return Ok(CheckoutResult::default());
         }
-
-        // Chunk references carry the complete mdat byte count, so atom offsets
-        // can be calculated without materializing the media payload.
-        let mdat_size = entry.chunks.iter().try_fold(0u64, |total, chunk| {
-            total.checked_add(chunk.size).ok_or_else(|| {
-                RepoError::IndexError(format!("mdat size overflow for '{}'", entry.path))
-            })
-        })?;
-        if mdat_size != mp4_meta.mdat_size {
-            return Err(RepoError::IndexError(format!(
-                "mdat size mismatch for '{}': chunk references total {}, metadata records {}",
-                entry.path, mdat_size, mp4_meta.mdat_size
-            )));
-        }
-
-        // Create mdat header
-        let mdat_header = crate::mp4::create_mdat_header(mdat_size);
-
-        // Determine atom order and calculate positions
-        // If we have a saved atom_order, use it; otherwise use default: ftyp,
-        // moov, mdat
-        let atom_order = if mp4_meta.atom_order.is_empty() {
-            vec!["ftyp".to_string(), "moov".to_string(), "mdat".to_string()]
-        } else {
-            mp4_meta.atom_order.clone()
-        };
-
-        // Calculate where mdat data will start in the final file
-        let mut current_offset: u64 = 0;
-        let mut mdat_data_start: u64 = 0;
-        for atom_type in &atom_order {
-            match atom_type.as_str() {
-                "ftyp" => {
-                    current_offset += ftyp_data.len() as u64;
-                },
-                "moov" => {
-                    current_offset += moov_data.len() as u64;
-                },
-                "mdat" => {
-                    mdat_data_start = current_offset + mdat_header.len() as u64;
-                    current_offset += mdat_header.len() as u64 + mdat_size;
-                },
-                other => {
-                    if let Some(data) = other_atoms_data.get(other) {
-                        current_offset += data.len() as u64;
-                    }
-                },
-            }
-        }
-
-        // Denormalize moov offsets (convert from 0-based to actual
-        // mdat_data_start)
-        if mp4_meta.needs_offset_patching {
-            Self::denormalize_moov_offsets(
-                &mut moov_data,
-                &mp4_meta.stco_offsets,
-                &mp4_meta.co64_offsets,
-                mdat_data_start as i64,
-            )?;
-        }
-
-        // Stream the reconstructed MP4 to a same-directory temporary file.
-        // Only the small structural atoms and one decoded mdat chunk are held
-        // in memory at a time.
-        let mut writer = CheckoutWriter::new(full_path)?;
-
-        for atom_type in &atom_order {
-            match atom_type.as_str() {
-                "ftyp" => {
-                    writer.write_all(&ftyp_data)?;
-                },
-                "moov" => {
-                    writer.write_all(&moov_data)?;
-                },
-                "mdat" => {
-                    writer.write_all(&mdat_header)?;
-                    for chunk_ref in &entry.chunks {
-                        let chunk = self.objects.load_chunk(&chunk_ref.hash)?;
-                        if chunk.data.len() as u64 != chunk_ref.size {
-                            return Err(RepoError::IndexError(format!(
-                                "chunk size mismatch for '{}': {} records {}, object contains {}",
-                                entry.path,
-                                chunk_ref.hash,
-                                chunk_ref.size,
-                                chunk.data.len()
-                            )));
-                        }
-                        writer.write_all(&chunk.data)?;
-                    }
-                },
-                other => {
-                    if let Some(data) = other_atoms_data.get(other) {
-                        writer.write_all(data)?;
-                    }
-                },
-            }
-        }
-
-        writer.finish(entry.size)?;
-
-        result.files_restored += 1;
-        result.bytes_restored += entry.size;
-
-        Ok(())
+        let hash = self
+            .refs
+            .get_branch(branch)?
+            .ok_or_else(|| RepoError::UnknownRevision(branch.to_string()))?;
+        let result = self.move_worktree_to(&hash, policy)?;
+        self.attach_head(branch, &format!("checkout: moving to {branch}"))?;
+        Ok(result)
     }
 
-    /// Denormalize offsets in moov data for reconstruction.
-    fn denormalize_moov_offsets(
-        moov_data: &mut [u8],
-        stco_offsets: &[(u64, u32)],
-        co64_offsets: &[(u64, u32)],
-        delta: i64,
-    ) -> Result<(), RepoError> {
-        use byteorder::{BigEndian, ByteOrder};
-
-        // Patch stco tables (32-bit offsets)
-        for (offset, count) in stco_offsets {
-            let offset = *offset as usize;
-            for i in 0..*count as usize {
-                let pos = offset + i * 4;
-                if pos + 4 > moov_data.len() {
-                    break;
-                }
-                let current = BigEndian::read_u32(&moov_data[pos..pos + 4]) as i64;
-                let new_value = (current + delta) as u32;
-                BigEndian::write_u32(&mut moov_data[pos..pos + 4], new_value);
-            }
-        }
-
-        // Patch co64 tables (64-bit offsets)
-        for (offset, count) in co64_offsets {
-            let offset = *offset as usize;
-            for i in 0..*count as usize {
-                let pos = offset + i * 8;
-                if pos + 8 > moov_data.len() {
-                    break;
-                }
-                let current = BigEndian::read_u64(&moov_data[pos..pos + 8]) as i64;
-                let new_value = (current + delta) as u64;
-                BigEndian::write_u64(&mut moov_data[pos..pos + 8], new_value);
-            }
-        }
-
-        Ok(())
+    /// Bring the working tree back to the current commit. `HEAD` does not move,
+    /// and with [`OverwritePolicy::Preserve`] only missing files return.
+    pub fn checkout_head(&self, policy: OverwritePolicy) -> Result<CheckoutResult, RepoError> {
+        let _lock = self.lock()?;
+        self.ensure_no_operation()?;
+        let head = self.head()?.ok_or(RepoError::NoCommits)?;
+        self.move_worktree_to(&head, policy)
     }
 
-    /// Checkout a regular (non-MP4) file by reassembling chunks or loading from
-    /// Git.
-    fn checkout_regular_file(
+    /// Update the working tree and index to a commit without moving `HEAD`.
+    pub fn move_worktree_to(
         &self,
-        full_path: &Path,
-        entry: &ManifestEntry,
-        result: &mut CheckoutResult,
-    ) -> Result<(), RepoError> {
-        // Phase 3.6: Check storage strategy
-        if entry.is_git_text() {
-            // Load from Git object store
-            if let (Some(ref git_oid), Some(ref engine)) = (&entry.git_oid, &self.git_engine) {
-                let oid = GitTextEngine::parse_oid(git_oid)?;
-                let data = engine.read_blob(oid)?;
-                let mut writer = CheckoutWriter::new(full_path)?;
-                writer.write_all(&data)?;
-                writer.finish(entry.size)?;
-                result.files_restored += 1;
-                result.bytes_restored += entry.size;
-                return Ok(());
-            }
-            // Fall through to chunk-based restore if Git engine not available
-        }
-
-        // Reassemble directly into a temporary worktree file. A failed object
-        // load leaves the existing destination untouched.
-        let mut writer = CheckoutWriter::new(full_path)?;
-        for chunk_ref in &entry.chunks {
-            let chunk = self.objects.load_chunk(&chunk_ref.hash)?;
-            if chunk.data.len() as u64 != chunk_ref.size {
-                return Err(RepoError::IndexError(format!(
-                    "chunk size mismatch for '{}': {} records {}, object contains {}",
-                    entry.path,
-                    chunk_ref.hash,
-                    chunk_ref.size,
-                    chunk.data.len()
-                )));
-            }
-            writer.write_all(&chunk.data)?;
-        }
-
-        writer.finish(entry.size)?;
-        result.files_restored += 1;
-        result.bytes_restored += entry.size;
-
-        Ok(())
-    }
-
-    /// Reconstruct a manifest entry's full byte content, honoring its storage
-    /// strategy (GitText files read from the git engine; others reassemble
-    /// from Dits chunks). Use this anywhere you need a tracked file's
-    /// committed bytes (e.g. stash reset).
-    pub fn reconstruct_entry_bytes(&self, entry: &ManifestEntry) -> Result<Vec<u8>, RepoError> {
-        if entry.is_git_text() {
-            if let (Some(ref git_oid), Some(ref engine)) = (&entry.git_oid, &self.git_engine) {
-                let oid = GitTextEngine::parse_oid(git_oid)?;
-                return Ok(engine.read_blob(oid)?);
-            }
-            // Fall through to chunk reassembly if the git engine is
-            // unavailable.
-        }
-        let mut data = Vec::with_capacity(entry.size as usize);
-        for chunk_ref in &entry.chunks {
-            let chunk = self.objects.load_chunk(&chunk_ref.hash)?;
-            data.extend_from_slice(&chunk.data);
-        }
-        Ok(data)
+        hash: &Hash,
+        policy: OverwritePolicy,
+    ) -> Result<CheckoutResult, RepoError> {
+        let target = self.manifest_of(hash)?;
+        self.transition(&Transition {
+            from:    &self.head_tree()?,
+            to:      &target,
+            head:    (Some(*hash), &target),
+            discard: policy.into(),
+            inspect: &BTreeSet::new(),
+        })
     }
 
     // ========== Branch Operations ==========
@@ -2590,7 +907,14 @@ impl Repository {
 
     /// Get reference to the Git engine (for extensions like sparse checkout).
     pub fn git_engine(&self) -> Option<&GitTextEngine> {
-        self.git_engine.as_ref()
+        self.git_engine.as_ref().ok()
+    }
+
+    /// The store for text files, or the reason why it cannot be used.
+    pub(crate) fn text_engine(&self) -> Result<&GitTextEngine, RepoError> {
+        self.git_engine
+            .as_ref()
+            .map_err(|reason| RepoError::TextStoreUnavailable(reason.clone()))
     }
 
     /// Resolve a canonical manifest/index path beneath the working tree.
@@ -2609,49 +933,154 @@ impl Repository {
 
     /// Create a new branch at HEAD.
     pub fn create_branch(&self, name: &str) -> Result<(), RepoError> {
-        // Get current HEAD commit
-        let head = self.refs.resolve_head()?;
-        match head {
-            Some(hash) => {
-                self.refs.set_branch(name, &hash)?;
-                Ok(())
-            },
-            None => {
-                // No commits yet - can still create branch, it just won't point
-                // anywhere
-                Err(RepoError::NothingToCommit)
-            },
+        let head = self.refs.resolve_head()?.ok_or(RepoError::NoCommits)?;
+        self.create_branch_at(name, &head)
+    }
+
+    /// Create a new branch at `commit`. An existing branch is never moved.
+    pub fn create_branch_at(&self, name: &str, commit: &Hash) -> Result<(), RepoError> {
+        validate_new_ref_name(name)?;
+        let _lock = self.lock()?;
+        if self.branch_exists(name)? {
+            return Err(RepoError::BranchExists(name.to_string()));
+        }
+        self.move_branch(name, commit, &format!("branch: created at {}", commit.short()))
+    }
+
+    /// Name a commit. An existing tag is never moved.
+    pub fn create_tag(&self, name: &str, commit: &Hash) -> Result<(), RepoError> {
+        validate_new_ref_name(name)?;
+        let _lock = self.lock()?;
+        if self.refs.get_tag(name)?.is_some() {
+            return Err(RepoError::TagExists(name.to_string()));
+        }
+        Ok(self.refs.set_tag(name, commit)?)
+    }
+
+    /// Delete a branch whose commits are all contained in another branch or in
+    /// `HEAD`. Returns whether it existed.
+    pub fn delete_merged_branch(&self, name: &str) -> Result<bool, RepoError> {
+        let _lock = self.lock()?;
+        let Some(tip) = self.refs.get_branch(name)? else {
+            return Ok(false);
+        };
+        let mut others: Vec<Hash> = self.head()?.into_iter().collect();
+        for branch in self.refs.list_branches()? {
+            if branch != name {
+                others.extend(self.refs.get_branch(&branch)?);
+            }
+        }
+        if self.is_contained(&tip, &others)? {
+            self.delete_branch(name)
+        } else {
+            Err(RepoError::NotMerged(name.to_string()))
         }
     }
 
-    /// Delete a branch.
+    /// Whether a branch or tag contains `commit`, so that it cannot get lost.
+    pub fn is_named(&self, commit: &Hash) -> Result<bool, RepoError> {
+        let mut names = Vec::new();
+        for branch in self.refs.list_branches()? {
+            names.extend(self.refs.get_branch(&branch)?);
+        }
+        for tag in self.refs.list_tags()? {
+            names.extend(self.refs.get_tag(&tag)?);
+        }
+        self.is_contained(commit, &names)
+    }
+
+    /// Whether `commit` is one of `tips` or an ancestor of one.
+    fn is_contained(&self, commit: &Hash, tips: &[Hash]) -> Result<bool, RepoError> {
+        for ancestor in self.history(tips)? {
+            if ancestor?.hash == *commit {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Make an existing branch point somewhere else, and return where it
+    /// pointed. A branch that is checked out has to be moved with a reset
+    /// instead.
+    pub fn redirect_branch(&self, name: &str, commit: &Hash) -> Result<Hash, RepoError> {
+        let _lock = self.lock()?;
+        let previous = self
+            .refs
+            .get_branch(name)?
+            .ok_or_else(|| RepoError::UnknownRevision(name.to_string()))?;
+        if let Some(path) = self.branch_user(name)? {
+            return Err(RepoError::BranchInUse { branch: name.to_string(), path });
+        }
+        self.move_branch(name, commit, &format!("branch: moved to {}", commit.short()))?;
+        Ok(previous)
+    }
+
+    /// Delete a branch even if that leaves its commits without a name. Returns
+    /// whether it existed.
     pub fn delete_branch(&self, name: &str) -> Result<bool, RepoError> {
+        let _lock = self.lock()?;
+        if let Some(path) = self.branch_user(name)? {
+            return Err(RepoError::BranchInUse { branch: name.to_string(), path });
+        }
         Ok(self.refs.delete_branch(name)?)
+    }
+
+    /// The working tree that has `name` as its current branch.
+    pub fn branch_user(&self, name: &str) -> Result<Option<PathBuf>, RepoError> {
+        for (path, state_dir) in self.working_trees()? {
+            let refs = RefStore::for_worktree(&self.dits_dir, &state_dir);
+            // A damaged linked working tree must not block the others.
+            if refs
+                .current_branch()
+                .is_ok_and(|branch| branch.as_deref() == Some(name))
+            {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Two working trees on one branch would each undo the other's commits.
+    fn ensure_branch_is_free(&self, name: &str) -> Result<(), RepoError> {
+        match self.branch_user(name)? {
+            Some(path) if path != self.work_dir => {
+                Err(RepoError::BranchInUse { branch: name.to_string(), path })
+            },
+            _ => Ok(()),
+        }
+    }
+
+    /// All working trees of this repository with the directory that holds their
+    /// state, the main one first.
+    pub fn working_trees(&self) -> Result<Vec<(PathBuf, PathBuf)>, RepoError> {
+        let main = self
+            .dits_dir
+            .parent()
+            .expect(".dits lies in the main working tree")
+            .to_path_buf();
+        let mut trees = vec![(main, self.dits_dir.clone())];
+        let linked = match fs::read_dir(self.dits_dir.join("worktrees")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(trees),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in linked {
+            let state_dir = entry?.path();
+            if let Ok(marker) = fs::read_to_string(state_dir.join("gitdir")) {
+                let path = Path::new(marker.trim())
+                    .parent()
+                    .unwrap_or(Path::new(""))
+                    .to_path_buf();
+                trees.push((path, state_dir));
+            }
+        }
+        trees[1..].sort();
+        Ok(trees)
     }
 
     /// Check if a branch exists.
     pub fn branch_exists(&self, name: &str) -> Result<bool, RepoError> {
         Ok(self.refs.get_branch(name)?.is_some())
-    }
-
-    // ========== Log Operations ==========
-
-    /// Get commit history.
-    pub fn log(&self, limit: usize) -> Result<Vec<Commit>, RepoError> {
-        let mut commits = Vec::new();
-        let mut current = self.refs.resolve_head()?;
-
-        while let Some(hash) = current {
-            if commits.len() >= limit {
-                break;
-            }
-
-            let commit = self.objects.load_commit(&hash)?;
-            current = commit.parent;
-            commits.push(commit);
-        }
-
-        Ok(commits)
     }
 
     // ========== Stats ==========
@@ -2825,6 +1254,16 @@ impl Repository {
     }
 }
 
+/// A file that could not be added.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddFailure {
+    /// Path relative to the repository. Characters that are not valid Unicode
+    /// are replaced.
+    pub path:   String,
+    /// Why the file was skipped.
+    pub reason: String,
+}
+
 /// Result of an add operation.
 #[derive(Debug, Default)]
 pub struct AddResult {
@@ -2843,9 +1282,26 @@ pub struct AddResult {
     pub new_bytes:        u64,
     pub dedup_chunks:     usize,
     pub dedup_bytes:      u64,
+    /// Files below an added directory that were skipped because they could not
+    /// be read or recorded. Everything else was staged.
+    pub failures:         Vec<AddFailure>,
 }
 
 impl AddResult {
+    /// Add the counts of another result.
+    pub fn include(&mut self, other: &Self) {
+        self.files_staged += other.files_staged;
+        self.files_deleted += other.files_deleted;
+        self.files_unstaged += other.files_unstaged;
+        self.files_ignored += other.files_ignored;
+        self.symlinks_skipped += other.symlinks_skipped;
+        self.new_chunks += other.new_chunks;
+        self.new_bytes += other.new_bytes;
+        self.dedup_chunks += other.dedup_chunks;
+        self.dedup_bytes += other.dedup_bytes;
+        self.failures.extend(other.failures.iter().cloned());
+    }
+
     /// Calculate dedup ratio.
     pub fn dedup_ratio(&self) -> f64 {
         let total = self.new_bytes + self.dedup_bytes;
@@ -2871,6 +1327,12 @@ pub struct Status {
     pub deleted:             Vec<String>,
     pub untracked:           Vec<String>,
     pub unstaged_renamed:    Vec<(String, String)>, // (old_path, new_path)
+    /// The unfinished merge, cherry-pick, or rebase, if there is one.
+    pub operation:           Option<OperationKind>,
+    /// Paths it could not combine and that still need a decision.
+    pub conflicts:           Vec<(String, ConflictKind)>,
+    /// Partial files left in the working tree by an interrupted command.
+    pub leftovers:           Vec<String>,
 }
 
 impl Status {
@@ -2885,6 +1347,7 @@ impl Status {
             && self.modified.is_empty()
             && self.deleted.is_empty()
             && self.unstaged_renamed.is_empty()
+            && self.conflicts.is_empty()
     }
 
     /// Check if there are staged changes.
@@ -2901,8 +1364,12 @@ impl Status {
 /// Result of a checkout operation.
 #[derive(Debug, Default)]
 pub struct CheckoutResult {
+    /// Files written because their content or existence differed.
     pub files_restored: usize,
+    /// Total size of the files written.
     pub bytes_restored: u64,
+    /// Tracked files deleted because the target does not contain them.
+    pub files_removed:  usize,
 }
 
 /// Repository statistics.
@@ -3283,13 +1750,15 @@ mod tests {
         // Modify the file
         fs::write(&test_file, b"modified content").unwrap();
 
-        // Checkout the original commit
-        let result = repo.checkout(&commit1.hash).unwrap();
-        assert_eq!(result.files_restored, 1);
+        // The edit is kept unless the caller asks for it to be discarded.
+        repo.checkout(&commit1.hash).unwrap();
+        assert_eq!(fs::read(&test_file).unwrap(), b"modified content");
 
-        // Verify file content
-        let content = fs::read_to_string(&test_file).unwrap();
-        assert_eq!(content, "original content");
+        let result = repo
+            .checkout_with(&commit1.hash, OverwritePolicy::Discard)
+            .unwrap();
+        assert_eq!(result.files_restored, 1);
+        assert_eq!(fs::read(&test_file).unwrap(), b"original content");
     }
 
     #[test]
@@ -3315,12 +1784,14 @@ mod tests {
         fs::remove_file(missing_path).unwrap();
         fs::write(&file, b"keep existing bytes").unwrap();
 
-        assert!(repo.checkout(&commit.hash).is_err());
+        assert!(repo
+            .checkout_with(&commit.hash, OverwritePolicy::Discard)
+            .is_err());
         assert_eq!(fs::read(&file).unwrap(), b"keep existing bytes");
         assert!(!fs::read_dir(temp.path())
             .unwrap()
             .filter_map(Result::ok)
-            .any(|entry| entry.file_name().to_string_lossy().contains("checkout.tmp")));
+            .any(|entry| crate::store::is_temporary_name(&entry.file_name().to_string_lossy())));
     }
 
     #[test]
@@ -3366,8 +1837,15 @@ mod tests {
         fs::remove_dir(temp.path().join("media")).unwrap();
         symlink(outside.path(), temp.path().join("media")).unwrap();
 
-        assert!(matches!(repo.checkout(&commit.hash), Err(RepoError::InvalidPath { .. })));
-        assert!(!outside.path().join("shot.bin").exists());
+        for policy in [OverwritePolicy::Preserve, OverwritePolicy::Discard] {
+            // The file counts as changed. Its replacement is never followed.
+            let _ = repo.checkout_with(&commit.hash, policy);
+            assert!(!outside.path().join("shot.bin").exists());
+        }
+        assert!(matches!(
+            repo.checkout_with(&commit.hash, OverwritePolicy::Discard),
+            Err(RepoError::WouldOverwrite(_))
+        ));
     }
 
     #[test]
@@ -3570,21 +2048,6 @@ mod tests {
         let checkout = repo.checkout(&commit.hash).unwrap();
         assert_eq!(checkout.files_restored, 1);
         assert_eq!(fs::read(&path).unwrap(), content);
-    }
-
-    #[test]
-    fn test_add_detects_source_mutation_after_read() {
-        let temp = tempdir().unwrap();
-        let _repo = Repository::init(temp.path()).unwrap();
-        let path = temp.path().join("notes.txt");
-        fs::write(&path, b"stable text").unwrap();
-
-        let (size, mtime) = Repository::source_fingerprint(&path).unwrap();
-        fs::write(&path, b"mutated after fingerprint").unwrap();
-
-        let err = Repository::ensure_source_unchanged("notes.txt", &path, size, mtime)
-            .expect_err("mutated source must fail closed");
-        assert!(matches!(err, RepoError::SourceMutated { .. }));
     }
 
     #[test]

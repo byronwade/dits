@@ -36,8 +36,9 @@ fn conflicting_merge_writes_conflict_markers() {
     dits(dir).args(["add", "f.txt"]).assert().success();
     dits(dir).args(["commit", "-m", "main2"]).assert().success();
 
-    // Merge — this is a real conflict on the shared line.
-    dits(dir).args(["merge", "b1"]).assert().success();
+    // Merge — this is a real conflict on the shared line. The merge did not
+    // finish, and scripts have to be able to see that.
+    dits(dir).args(["merge", "b1"]).assert().failure();
 
     let merged = fs::read_to_string(dir.join("f.txt")).unwrap();
     assert!(merged.contains("<<<<<<<"), "missing <<<<<<< marker:\n{merged}");

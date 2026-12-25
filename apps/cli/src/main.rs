@@ -19,6 +19,8 @@ mod telemetry;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+#[cfg(feature = "fuser")]
+pub(crate) use dits::vfs;
 pub(crate) use dits::{config, core, facr, mp4, segment, store, stream, util};
 use tokio::sync::Mutex;
 
@@ -53,85 +55,73 @@ enum Commands {
 
     /// Create a commit from staged changes
     Commit {
-        /// Commit message
+        /// Commit message (optional when finishing a merge, cherry-pick, or
+        /// rebase)
         #[arg(short, long)]
-        message: String,
+        message: Option<String>,
     },
 
     /// Show commit history
-    Log {
-        /// Number of commits to show
-        #[arg(short = 'n', long, default_value = "10")]
-        limit:   usize,
-        /// Show each commit on a single line
-        #[arg(long)]
-        oneline: bool,
-        /// Draw ASCII graph of branch structure
-        #[arg(long)]
-        graph:   bool,
-        /// Show commits from all branches
-        #[arg(long)]
-        all:     bool,
-    },
+    Log(commands::LogArgs),
 
     /// Checkout a commit or branch
     Checkout {
-        /// Commit hash or branch name
+        /// Branch, tag, or commit
         target: String,
-        /// Checkout mode: full (default) or proxy
-        #[arg(short, long, default_value = "full")]
-        mode:   String,
+        /// What to restore
+        #[arg(short, long, value_enum, default_value = "full")]
+        mode:   commands::CheckoutMode,
+        /// Discard local changes that are in the way
+        #[arg(short, long)]
+        force:  bool,
     },
 
     /// List, create, or delete branches
-    Branch {
-        /// Branch name to create or delete
-        name:   Option<String>,
-        /// Delete the branch
-        #[arg(short, long)]
-        delete: bool,
-    },
+    Branch(commands::BranchArgs),
 
     /// Switch to a different branch
     Switch {
         /// Branch name to switch to
         branch: String,
+        /// Create the branch first
+        #[arg(short, long)]
+        create: bool,
+        /// Discard local changes that are in the way
+        #[arg(short, long)]
+        force:  bool,
     },
 
     /// Show changes between commits, working tree, etc.
-    Diff {
-        /// Show staged changes
-        #[arg(long)]
-        staged: bool,
-        /// Compare against specific commit
-        #[arg(short, long)]
-        commit: Option<String>,
-        /// Specific file to diff
-        file:   Option<String>,
-    },
+    Diff(commands::DiffArgs),
 
     /// List, create, or delete tags
     Tag {
         /// Tag name to create or delete
         name:   Option<String>,
         /// Commit to tag (default: HEAD)
-        #[arg(short, long)]
+        #[arg(conflicts_with = "delete")]
+        target: Option<String>,
+        /// The same as TARGET
+        #[arg(short, long, conflicts_with_all = ["target", "delete"], hide = true)]
         commit: Option<String>,
         /// Delete the tag
         #[arg(short, long)]
         delete: bool,
-        /// Sort order for listing tags: name, created, version
-        #[arg(long, default_value = "name")]
-        sort:   String,
+        /// Sort order for listing tags
+        #[arg(long, value_enum, default_value = "name")]
+        sort:   commands::TagSort,
     },
 
     /// Merge a branch into the current branch
     Merge {
-        /// Branch to merge into current branch
-        branch:  String,
+        /// Branch, tag, or commit to merge into the current branch
+        #[arg(conflicts_with = "Resume")]
+        branch:  Option<String>,
         /// Merge commit message (used when a merge commit is created)
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "Resume")]
         message: Option<String>,
+        #[command(flatten)]
+        resume:  commands::Resume,
     },
 
     /// Show details of a commit
@@ -183,66 +173,32 @@ enum Commands {
     /// Reapply commits on top of another base
     Rebase {
         /// Upstream branch to rebase onto
-        upstream:        Option<String>,
-        /// Rebase onto specific commit
-        #[arg(long)]
-        onto:            Option<String>,
-        /// Continue rebase after resolving conflicts
-        #[arg(long, name = "continue")]
-        continue_rebase: bool,
-        /// Abort current rebase
-        #[arg(long)]
-        abort:           bool,
-        /// Skip the current commit
-        #[arg(long)]
-        skip:            bool,
+        #[arg(conflicts_with = "ResumeSequence")]
+        upstream: Option<String>,
+        /// Place the commits on this commit instead of on the upstream branch
+        #[arg(long, requires = "upstream")]
+        onto:     Option<String>,
+        #[command(flatten)]
+        resume:   commands::ResumeSequence,
     },
 
     /// Apply specific commits to current branch
     CherryPick {
         /// Commits to apply
+        #[arg(conflicts_with = "ResumeSequence")]
         commits:   Vec<String>,
-        /// Apply without committing
-        #[arg(long)]
+        /// Stage the changes without committing
+        #[arg(long, requires = "commits")]
         no_commit: bool,
+        #[command(flatten)]
+        resume:    commands::ResumeSequence,
     },
 
     /// Reset HEAD to a specific state
-    Reset {
-        /// Commit to reset to (default: HEAD)
-        target: Option<String>,
-        /// Soft reset (only move HEAD)
-        #[arg(long)]
-        soft:   bool,
-        /// Hard reset (reset HEAD, index, and working tree)
-        #[arg(long)]
-        hard:   bool,
-        /// Paths to unstage (reset specific files)
-        #[arg(last = true)]
-        paths:  Vec<String>,
-    },
+    Reset(commands::ResetArgs),
 
     /// Restore working tree files or unstage
-    Restore {
-        /// Paths to restore
-        #[arg(required = true)]
-        paths:    Vec<String>,
-        /// Restore staged files (unstage)
-        #[arg(long)]
-        staged:   bool,
-        /// Restore working tree (default)
-        #[arg(long)]
-        worktree: bool,
-        /// Source commit to restore from
-        #[arg(short, long)]
-        source:   Option<String>,
-        /// Use "ours" version during merge conflict
-        #[arg(long)]
-        ours:     bool,
-        /// Use "theirs" version during merge conflict
-        #[arg(long)]
-        theirs:   bool,
-    },
+    Restore(commands::RestoreArgs),
 
     /// Get and set repository or global options
     Config {
@@ -1112,8 +1068,24 @@ enum TelemetryCommands {
     Status,
 }
 
+/// Stop without a panic report when nothing reads our output any more, as in
+/// `dits log | head`.
+fn stop_when_output_closes() {
+    /// What a shell reports for a program that was ended by a closed pipe.
+    const CLOSED_PIPE: i32 = 128 + 13;
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info.payload().downcast_ref::<String>();
+        if message.is_some_and(|message| message.starts_with("failed printing to stdout")) {
+            std::process::exit(CLOSED_PIPE);
+        }
+        report(info);
+    }));
+}
+
 #[tokio::main]
 async fn main() {
+    stop_when_output_closes();
     let cli = Cli::parse();
 
     // Initialize telemetry (async operation)
@@ -1149,7 +1121,7 @@ async fn main() {
         Commands::Switch { .. } => "switch",
         Commands::Diff { .. } => "diff",
         Commands::Tag { .. } => "tag",
-        Commands::Reset { .. } => "reset",
+        Commands::Reset(..) => "reset",
         Commands::Restore { .. } => "restore",
         Commands::Stash { .. } => "stash",
         Commands::Clone { .. } => "clone",
@@ -1242,34 +1214,18 @@ async fn main() {
         Commands::Init { path } => commands::init(&path),
         Commands::Add { files } => commands::add(&files),
         Commands::Status => commands::status(),
-        Commands::Commit { message } => commands::commit(&message),
-        Commands::Log { limit, oneline, graph, all } => commands::log(limit, oneline, graph, all),
-        Commands::Checkout { target, mode } => {
-            let checkout_mode =
-                commands::CheckoutMode::from_str(&mode).unwrap_or(commands::CheckoutMode::Full);
-            commands::checkout(&target, checkout_mode)
+        Commands::Commit { message } => commands::commit(message.as_deref()),
+        Commands::Log(args) => commands::log(&args),
+        Commands::Checkout { target, mode, force } => commands::checkout(&target, mode, force),
+        Commands::Branch(args) => commands::branch(&args),
+        Commands::Switch { branch, create, force } => commands::switch(&branch, create, force),
+        Commands::Diff(args) => commands::diff(&args),
+        Commands::Tag { name, target, commit, delete, sort } => {
+            commands::tag(name.as_deref(), target.or(commit).as_deref(), delete, sort)
         },
-        Commands::Branch { name, delete } => commands::branch(name.as_deref(), delete),
-        Commands::Switch { branch } => commands::switch(&branch),
-        Commands::Diff { staged, commit, file } => {
-            commands::diff(staged, commit.as_deref(), file.as_deref())
+        Commands::Merge { branch, message, resume } => {
+            commands::merge(branch.as_deref(), message.as_deref(), &resume)
         },
-        Commands::Tag { name, commit, delete, sort } => {
-            let sort_mode = match sort.as_str() {
-                "name" => commands::TagSort::Name,
-                "created" => commands::TagSort::CreatedAt,
-                "version" => commands::TagSort::Version,
-                _ => {
-                    eprintln!(
-                        "Invalid sort option '{}'. Valid options: name, created, version",
-                        sort
-                    );
-                    std::process::exit(1);
-                },
-            };
-            commands::tag(name.as_deref(), commit.as_deref(), delete, sort_mode)
-        },
-        Commands::Merge { branch, message } => commands::merge(&branch, message.as_deref()),
         Commands::Show { object, stat, name_only, name_status, no_patch } => {
             commands::show(&object, stat, name_only, name_status, no_patch)
         },
@@ -1278,23 +1234,14 @@ async fn main() {
         Commands::Bisect { action, commit } => {
             commands::bisect(action.as_deref(), commit.as_deref())
         },
-        Commands::Rebase { upstream, onto, continue_rebase, abort, skip } => {
-            commands::rebase(upstream.as_deref(), onto.as_deref(), continue_rebase, abort, skip)
+        Commands::Rebase { upstream, onto, resume } => {
+            commands::rebase(upstream.as_deref(), onto.as_deref(), &resume)
         },
-        Commands::CherryPick { commits, no_commit } => commands::cherry_pick(&commits, no_commit),
-        Commands::Reset { target, soft, hard, paths } => {
-            let mode = if soft {
-                commands::ResetMode::Soft
-            } else if hard {
-                commands::ResetMode::Hard
-            } else {
-                commands::ResetMode::Mixed
-            };
-            commands::reset(target.as_deref(), mode, &paths)
+        Commands::CherryPick { commits, no_commit, resume } => {
+            commands::cherry_pick(&commits, no_commit, &resume)
         },
-        Commands::Restore { paths, staged, worktree, source, ours, theirs } => {
-            commands::restore(&paths, staged, worktree, source.as_deref(), ours, theirs)
-        },
+        Commands::Reset(args) => commands::reset(&args),
+        Commands::Restore(args) => commands::restore(&args),
         Commands::Config { key, value, global, list, unset } => {
             commands::config(key.as_deref(), value.as_deref(), global, list, unset)
         },

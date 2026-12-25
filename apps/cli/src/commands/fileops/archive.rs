@@ -124,7 +124,7 @@ pub fn archive(options: &ArchiveOptions) -> Result<PathBuf> {
     // and full/short hashes — resolve_ref alone does not understand the HEAD
     // symbolic ref).
     let commit_hash = repo
-        .resolve_ref_or_prefix(&options.tree_ish)?
+        .resolve_revision(&options.tree_ish)?
         .with_context(|| format!("Cannot resolve '{}' to a commit", options.tree_ish))?;
 
     let commit = repo.load_commit(&commit_hash)?;

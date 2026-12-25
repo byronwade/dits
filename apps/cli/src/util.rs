@@ -85,6 +85,50 @@ pub fn normalize_repo_input_path(path: &str) -> Result<String, String> {
     Ok(canonical.join("/"))
 }
 
+/// The component of `path` that names repository metadata, if there is one.
+///
+/// `.dits` holds the repository itself, and Git executes hooks it finds in
+/// `.git`. A recorded tree can come from someone else, so neither name is ever
+/// tracked or written, at any depth. The comparison includes the other
+/// spellings that macOS and Windows resolve to the same directory.
+pub fn metadata_component(path: &str) -> Option<&str> {
+    path.split('/')
+        .find(|component| is_metadata_name(component))
+}
+
+fn is_metadata_name(component: &str) -> bool {
+    // HFS+ skips these code points when it looks up a name.
+    let visible: String = component
+        .chars()
+        .filter(|character| {
+            !matches!(
+                character,
+                '\u{200c}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{206a}'..='\u{206f}'
+                    | '\u{feff}'
+            )
+        })
+        .collect();
+    // Windows drops trailing dots and spaces, and offers `GIT~1` as a short
+    // name for `.git`.
+    let name = visible.trim_end_matches(['.', ' ']).to_lowercase();
+    let is_short_name = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    };
+    name == ".dits" || name == ".git" || is_short_name("dits~") || is_short_name("git~")
+}
+
+/// Whether `path` is `scope` itself or lies below it. The scope `.` contains
+/// everything.
+pub fn path_is_within(path: &str, scope: &str) -> bool {
+    scope == "."
+        || path
+            .strip_prefix(scope)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Validate a path already stored in an index or manifest.
 pub fn validate_repo_relative_path(path: &str) -> Result<(), String> {
     let normalized = normalize_repo_input_path(path)?;
@@ -128,7 +172,14 @@ pub fn safe_join_repo_path(root: &Path, path: &str) -> io::Result<PathBuf> {
                     ));
                 }
             },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                break
+            },
             Err(error) => return Err(error),
         }
     }

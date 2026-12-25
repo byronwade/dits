@@ -8,6 +8,8 @@ pub mod fileops;
 pub mod repo;
 pub mod special;
 
+mod workspace;
+
 // Standalone commands (flat modules not yet folded into a category)
 pub mod bisect;
 pub mod blame;

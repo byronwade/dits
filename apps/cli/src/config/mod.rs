@@ -116,13 +116,45 @@ fn default_max_chunk() -> u64 {
 }
 
 impl ChunkingConfig {
-    /// Convert to a ChunkerConfig for use in chunking operations.
-    pub fn to_chunker_config(&self) -> crate::core::ChunkerConfig {
-        crate::core::ChunkerConfig {
-            min_size: self.min_size as u32,
-            avg_size: self.target_size as u32,
-            max_size: self.max_size as u32,
-        }
+    /// The chunker settings, if they are usable.
+    pub fn to_chunker_config(&self) -> Result<crate::core::ChunkerConfig, ConfigError> {
+        const KIB: u64 = 1024;
+        const MIB: u64 = 1024 * KIB;
+        let within = |key: &str, value: u64, smallest: u64, largest: u64| {
+            u32::try_from(value)
+                .ok()
+                .filter(|_| (smallest..=largest).contains(&value))
+                .ok_or_else(|| ConfigError::InvalidValue {
+                    key:    key.to_string(),
+                    value:  format_size(value),
+                    reason: format!(
+                        "expected {} to {}",
+                        format_size(smallest),
+                        format_size(largest)
+                    ),
+                })
+        };
+        let config = crate::core::ChunkerConfig {
+            min_size: within("chunking.min_size", self.min_size, 64, MIB)?,
+            avg_size: within("chunking.target_size", self.target_size, 256, 4 * MIB)?,
+            max_size: within("chunking.max_size", self.max_size, KIB, 16 * MIB)?,
+        };
+        let in_order = |key: &str, smaller: u64, larger_key: &str, larger: u64| {
+            if smaller <= larger {
+                return Ok(());
+            }
+            Err(ConfigError::InvalidValue {
+                key:    key.to_string(),
+                value:  format_size(smaller),
+                reason: format!(
+                    "it must not be larger than {larger_key} ({})",
+                    format_size(larger)
+                ),
+            })
+        };
+        in_order("chunking.min_size", self.min_size, "chunking.target_size", self.target_size)?;
+        in_order("chunking.target_size", self.target_size, "chunking.max_size", self.max_size)?;
+        Ok(config)
     }
 }
 
@@ -138,15 +170,18 @@ impl Config {
     }
 
     /// Save configuration to file.
+    ///
+    /// Settings that `dits add` could not work with are refused here, so a
+    /// typing mistake surfaces when it is made.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent)?;
-        }
+        self.chunking.to_chunker_config()?;
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)?;
         let content = toml::to_string_pretty(self)?;
-        fs::write(path, content)?;
+        crate::store::replace_file(parent, path, content.as_bytes())?;
         Ok(())
     }
 
@@ -311,7 +346,11 @@ pub fn parse_size(s: &str) -> Result<u64, ConfigError> {
         .trim()
         .parse()
         .map_err(|_| ConfigError::InvalidSize(s.clone()))?;
-    Ok((n * multiplier as f64) as u64)
+    let bytes = n * multiplier as f64;
+    if !(0.0..u64::MAX as f64).contains(&bytes) {
+        return Err(ConfigError::InvalidSize(s));
+    }
+    Ok(bytes as u64)
 }
 
 /// Format a size as human-readable.
@@ -358,6 +397,43 @@ mod tests {
             .list()
             .iter()
             .any(|(key, _)| key == "telemetry.user_id"));
+    }
+
+    #[test]
+    fn unusable_chunk_sizes_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        for (key, value, expected) in [
+            ("chunking.max_size", "5GB", "1KB to 16MB"),
+            ("chunking.min_size", "0", "64 to 1MB"),
+            ("chunking.target_size", "1MB", "must not be larger than chunking.max_size (256KB)"),
+            ("chunking.min_size", "128KB", "must not be larger than chunking.target_size (64KB)"),
+        ] {
+            let mut config = Config::default();
+            config.set(key, value).unwrap();
+            let error = config.save(&path).unwrap_err().to_string();
+            assert!(error.contains(expected), "{key}={value}: {error}");
+            assert!(!path.exists());
+        }
+
+        let mut config = Config::default();
+        for (key, value) in [
+            ("chunking.max_size", "1MB"),
+            ("chunking.target_size", "256KB"),
+            ("chunking.min_size", "64KB"),
+        ] {
+            config.set(key, value).unwrap();
+            config.save(&path).unwrap();
+        }
+        assert_eq!(Config::load(&path).unwrap().chunking.max_size, 1024 * 1024);
+    }
+
+    #[test]
+    fn sizes_that_are_not_sizes_are_refused() {
+        for text in ["-1KB", "infKB", "nanKB", "1e30GB", "lots"] {
+            assert!(parse_size(text).is_err(), "{text}");
+        }
+        assert_eq!(parse_size("1.5KB").unwrap(), 1536);
     }
 
     #[test]

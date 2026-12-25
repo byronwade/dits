@@ -45,7 +45,7 @@ pub fn describe(options: &DescribeOptions) -> Result<DescribeResult> {
     // Resolve the starting commit.
     let start = match &options.commit {
         Some(c) => repo
-            .resolve_ref_or_prefix(c)?
+            .resolve_revision(c)?
             .with_context(|| format!("Unknown revision: {}", c))?,
         None => repo
             .head()?

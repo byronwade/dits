@@ -8,15 +8,33 @@
 //!
 //! Files are routed to the appropriate engine based on `StorageStrategy`.
 
+mod atomic;
 mod git_engine;
+mod ingest;
 pub mod locks;
+mod materialize;
+mod mp4_layout;
 mod objects;
+mod operation;
+mod reachability;
+pub mod reflog;
 mod refs;
 pub mod remote;
 pub mod remote_server;
+mod repo_lock;
 pub mod repository;
+mod restore;
+mod revision;
+mod sparse;
+mod stash;
+mod stat_cache;
+mod status;
 pub mod sync;
+mod tree_merge;
+mod worktree;
 
+pub use atomic::is_temporary_name;
+pub(crate) use atomic::replace_file;
 // Phase 3.6: Git text engine for hybrid storage
 #[allow(unused_imports)]
 pub use git_engine::{
@@ -26,11 +44,21 @@ pub use git_engine::{
 #[allow(unused_imports)]
 pub use {
     locks::{Lock, LockError, LockStore},
-    objects::ObjectStore,
-    refs::{validate_ref_name, HeadRef, RefStore},
+    materialize::{ContentSink, VerifyOnly},
+    objects::{ObjectError, ObjectStore, ObjectType},
+    operation::{Applied, Operation, OperationKind, Outcome, Side},
+    reachability::Reachable,
+    reflog::{Reflog, ReflogEntry},
+    refs::{validate_new_ref_name, validate_ref_name, HeadRef, RefStore},
     remote::{Remote, RemoteError, RemoteStore, RemoteType},
+    repo_lock::RepoLock,
     repository::{
-        AddResult, CheckoutResult, FileDedupStats, FileStats, RepoDedupStats, RepoError, RepoStats,
-        Repository, Status,
+        AddFailure, AddResult, CheckoutResult, FileDedupStats, FileStats, RepoDedupStats,
+        RepoError, RepoStats, Repository, Status,
     },
+    restore::{ResetMode, RestoreRequest, RestoreResult},
+    revision::History,
+    stash::{StashEntry, StashList, StashedTrees},
+    tree_merge::{ConflictKind, MergeLabels, TreeConflict, TreeMerge},
+    worktree::{OverwriteConflict, OverwritePolicy, OverwriteReason, PathState},
 };
