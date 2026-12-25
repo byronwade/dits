@@ -186,7 +186,7 @@ pub(crate) fn with_executable(permissions: fs::Permissions, executable: bool) ->
 }
 
 /// The byte sources that make up one entry.
-enum Body {
+pub(crate) enum Body {
     /// Complete content held by the embedded Git text store.
     Text(Vec<u8>),
     /// Alternative layouts, most likely first. Exactly one matches the content
@@ -217,12 +217,23 @@ impl Repository {
             Body::Layouts(layouts) => layouts,
         };
 
+        self.matching_layout(entry, &layouts, sink).map(|_| ())
+    }
+
+    /// Write one layout after the other into `sink` until one matches the
+    /// recorded hash, and return its position.
+    pub(crate) fn matching_layout(
+        &self,
+        entry: &ManifestEntry,
+        layouts: &[Vec<Segment>],
+        sink: &mut dyn ContentSink,
+    ) -> Result<usize, RepoError> {
         for (attempt, segments) in layouts.iter().enumerate() {
             if attempt > 0 {
                 sink.restart()?;
             }
             if self.write_segments(entry, segments, sink)? == entry.content_hash {
-                return Ok(());
+                return Ok(attempt);
             }
         }
         Err(unrestorable(entry, "the reconstructed bytes do not match the recorded content hash"))
@@ -287,7 +298,7 @@ impl Repository {
         self.entry_body(entry).map(|_| ())
     }
 
-    fn entry_body(&self, entry: &ManifestEntry) -> Result<Body, RepoError> {
+    pub(crate) fn entry_body(&self, entry: &ManifestEntry) -> Result<Body, RepoError> {
         if entry.file_type != FileType::Regular || entry.mode == FileMode::Symlink {
             return Err(unrestorable(entry, "only regular files can be restored"));
         }

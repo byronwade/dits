@@ -17,6 +17,7 @@ mod mp4_layout;
 mod objects;
 mod operation;
 mod reachability;
+mod reader;
 pub mod reflog;
 mod refs;
 pub mod remote;
@@ -48,6 +49,7 @@ pub use {
     objects::{ObjectError, ObjectStore, ObjectType},
     operation::{Applied, Operation, OperationKind, Outcome, Side},
     reachability::Reachable,
+    reader::{ContentMap, EntryReader},
     reflog::{Reflog, ReflogEntry},
     refs::{validate_new_ref_name, validate_ref_name, HeadRef, RefStore},
     remote::{Remote, RemoteError, RemoteStore, RemoteType},

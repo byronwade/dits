@@ -64,6 +64,11 @@ fn assert_round_trip(name: &str, content: &[u8]) {
         .reconstruct_entry_bytes(tree.get(name).unwrap())
         .unwrap();
     assert!(bytes == content, "reading changed {name}");
+    // Through the reader that gives access to any part.
+    let mut reader = fixture.repo.open_entry(tree.get(name).unwrap()).unwrap();
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+    assert!(bytes == content, "streaming changed {name}");
     fixture.assert_clean();
 }
 

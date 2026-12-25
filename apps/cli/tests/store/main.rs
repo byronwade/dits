@@ -6,6 +6,7 @@
 mod ingest;
 mod mp4;
 mod operations;
+mod reader;
 mod restore;
 mod state;
 mod support;
