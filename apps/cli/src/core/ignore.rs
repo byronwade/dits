@@ -39,7 +39,7 @@ impl IgnoreMatcher {
     /// Problems in `.ditsignore` are reported on standard error, because files
     /// that should have been ignored would otherwise be recorded silently.
     pub fn new(root: &Path) -> Self {
-        let content = match fs::read(root.join(".ditsignore")) {
+        let content = match Self::read_file(root) {
             Ok(content) => content,
             Err(error) => {
                 if error.kind() != io::ErrorKind::NotFound {
@@ -58,6 +58,31 @@ impl IgnoreMatcher {
             eprintln!("Warning: .ditsignore {problem}");
         }
         matcher
+    }
+
+    fn read_file(root: &Path) -> io::Result<Vec<u8>> {
+        let path = root.join(".ditsignore");
+        if !path.symlink_metadata()?.is_file() {
+            return Err(io::Error::other(".ditsignore must be a regular file"));
+        }
+        fs::read(path)
+    }
+
+    /// Destructive operations cannot guess which files an unreadable rule
+    /// might have protected.
+    pub(crate) fn checked(root: &Path) -> io::Result<Self> {
+        let content = match Self::read_file(root) {
+            Ok(content) => content,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let text = std::str::from_utf8(content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&content))
+            .map_err(|_| io::Error::other("invalid UTF-8 in .ditsignore"))?;
+        let (matcher, problems) = Self::parse(text, root);
+        if !problems.is_empty() {
+            return Err(io::Error::other(format!(".ditsignore {}", problems.join(", "))));
+        }
+        Ok(matcher)
     }
 
     /// Create a matcher from pattern text that does not come from

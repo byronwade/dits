@@ -8,4 +8,5 @@ mod branches;
 mod conflicts;
 mod files;
 mod history;
+mod safety;
 mod support;

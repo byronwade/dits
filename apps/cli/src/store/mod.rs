@@ -9,6 +9,7 @@
 //! Files are routed to the appropriate engine based on `StorageStrategy`.
 
 mod atomic;
+mod clean;
 mod git_engine;
 mod ingest;
 pub mod locks;
@@ -36,12 +37,15 @@ mod worktree;
 
 pub use atomic::is_temporary_name;
 pub(crate) use atomic::replace_file;
+pub use clean::{CleanOptions, CleanResult};
 // Phase 3.6: Git text engine for hybrid storage
 #[allow(unused_imports)]
 pub use git_engine::{
     BlameLine, BlameResult, DiffHunk, DiffLine, DiffLineType, DiffResult, DiffStats,
     GitEngineError, GitResult, GitStoreStats, GitTextEngine, MergeResult,
 };
+pub use stat_cache::hash_file;
+pub(crate) use stat_cache::Fingerprint;
 #[allow(unused_imports)]
 pub use {
     locks::{Lock, LockError, LockStore},

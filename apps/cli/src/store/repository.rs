@@ -405,6 +405,12 @@ impl Repository {
     /// make commands operate on an unrelated repository.
     fn metadata_directories(work_dir: &Path) -> Result<(PathBuf, PathBuf), RepoError> {
         let marker = work_dir.join(".dits");
+        if marker.symlink_metadata()?.is_symlink() {
+            return Err(RepoError::BrokenWorktree {
+                path:   work_dir.to_path_buf(),
+                reason: "the .dits marker is a symbolic link".into(),
+            });
+        }
         if marker.is_dir() {
             return Ok((marker.clone(), marker));
         }

@@ -240,10 +240,10 @@ impl StatCache {
 }
 
 /// Stream a file through BLAKE3 with bounded memory.
-pub(crate) fn hash_file(path: &Path) -> io::Result<(Hash, u64)> {
+pub fn hash_file(path: &Path) -> io::Result<(Hash, u64)> {
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
-    let mut buffer = vec![0u8; HASH_BUFFER_BYTES.min(length.max(1) as usize)];
+    let mut buffer = vec![0u8; length.clamp(1, HASH_BUFFER_BYTES as u64) as usize];
     let mut hasher = Hasher::new();
     let mut total = 0u64;
     loop {

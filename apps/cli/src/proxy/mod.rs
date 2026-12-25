@@ -8,7 +8,7 @@
 //! - FFmpeg-based proxy generation (1080p, 720p)
 //! - Timecode preservation for NLE compatibility
 //! - Thumbnail and sprite generation
-//! - Dual-stream checkout (proxy vs master)
+//! - Isolated checkout views for cached proxies
 
 mod config;
 mod generator;

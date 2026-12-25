@@ -9,7 +9,10 @@ use super::{
     config::{ProxyConfig, ProxyResolution},
     variant::{ProxyVariant, VariantType},
 };
-use crate::core::{chunk_data_with_refs_parallel, ChunkerConfig, Hash, Hasher};
+use crate::{
+    core::{stream_chunk_reader, ChunkerConfig, Hash},
+    store::{hash_file, Fingerprint},
+};
 
 /// Proxy generation errors.
 #[derive(Debug, Error)]
@@ -157,6 +160,7 @@ impl ProxyGenerator {
         source_path: &Path,
         output_dir: &Path,
     ) -> Result<ProxyResult, GenerationError> {
+        let before = Fingerprint::of(&source_path.metadata()?);
         // Probe source
         let source_info = self.probe_source(source_path)?;
 
@@ -217,11 +221,14 @@ impl ProxyGenerator {
         };
 
         // Hash and chunk the proxy
-        let proxy_data = std::fs::read(&proxy_path)?;
-        let content_hash = Hasher::hash(&proxy_data);
-        let chunker_config = ChunkerConfig::default();
-        let (_, chunk_refs) = chunk_data_with_refs_parallel(&proxy_data, &chunker_config);
-        let chunk_hashes: Vec<Hash> = chunk_refs.iter().map(|r| r.hash).collect();
+        let summary = stream_chunk_reader(
+            std::fs::File::open(&proxy_path)?,
+            &ChunkerConfig::default(),
+            |_| Ok(()),
+        )
+        .map_err(std::io::Error::other)?;
+        let content_hash = summary.content_hash;
+        let chunk_hashes = summary.chunk_refs.into_iter().map(|r| r.hash).collect();
 
         // Determine variant type
         let variant_type = match self.config.resolution {
@@ -233,22 +240,19 @@ impl ProxyGenerator {
         };
 
         // Create variant - hash the source file to get parent hash
-        let source_data = std::fs::read(source_path)?;
-        let source_hash = Hasher::hash(&source_data);
-        let mut variant = ProxyVariant::new(
-            source_hash,
-            variant_type,
-            content_hash,
-            proxy_data.len() as u64,
-            chunk_hashes,
-        )
-        .with_video_metadata(
-            proxy_info.duration,
-            proxy_info.width,
-            proxy_info.height,
-            self.config.codec.ffmpeg_encoder(),
-        )
-        .with_ffmpeg_command(&ffmpeg_command);
+        let (source_hash, _) = hash_file(source_path)?;
+        if before != Fingerprint::of(&source_path.metadata()?) {
+            return Err(std::io::Error::other("source changed during proxy generation").into());
+        }
+        let mut variant =
+            ProxyVariant::new(source_hash, variant_type, content_hash, summary.size, chunk_hashes)
+                .with_video_metadata(
+                    proxy_info.duration,
+                    proxy_info.width,
+                    proxy_info.height,
+                    self.config.codec.ffmpeg_encoder(),
+                )
+                .with_ffmpeg_command(&ffmpeg_command);
 
         if let Some(ref tc) = source_info.timecode {
             variant = variant.with_timecode(tc);
@@ -272,7 +276,7 @@ impl ProxyGenerator {
         source_info: &SourceInfo,
     ) -> Result<Vec<String>, GenerationError> {
         let mut args = vec![
-            "-y".to_string(), // Overwrite output
+            "-n".to_string(), // Never overwrite an existing file
             "-i".to_string(),
             source_path.display().to_string(),
             // Video codec
@@ -368,7 +372,7 @@ impl ProxyGenerator {
 
         let status = Command::new("ffmpeg")
             .args([
-                "-y",
+                "-n",
                 "-ss",
                 &position.to_string(),
                 "-i",

@@ -5,11 +5,12 @@
 use anyhow::{bail, Context, Result};
 use console::style;
 use dits::{
-    core::Hasher,
     proxy::{ProxyCodec, ProxyConfig, ProxyGenerator, ProxyResolution, ProxyStore},
     store::Repository,
 };
 use indicatif::{ProgressBar, ProgressStyle};
+
+use crate::commands::workspace::Workspace;
 
 /// Generate proxies for video files.
 pub fn proxy_generate(
@@ -19,9 +20,8 @@ pub fn proxy_generate(
     preset: Option<&str>,
     all: bool,
 ) -> Result<()> {
-    let cwd = std::env::current_dir()?;
-    let repo = Repository::open(&cwd).context("Not a dits repository")?;
-
+    let workspace = Workspace::open_read_only()?;
+    let repo = &workspace.repo;
     // Check FFmpeg availability
     let ffmpeg_version =
         ProxyGenerator::check_ffmpeg().context("FFmpeg is required for proxy generation")?;
@@ -45,11 +45,11 @@ pub fn proxy_generate(
 
     // Get files to process
     let video_files = if all {
-        find_all_video_files(&repo)?
+        find_all_video_files(repo)?
     } else if files.is_empty() {
         bail!("No files specified. Use --all to generate proxies for all videos.");
     } else {
-        files.iter().map(|s| s.to_string()).collect()
+        workspace.paths(files)?
     };
 
     if video_files.is_empty() {
@@ -61,27 +61,19 @@ pub fn proxy_generate(
     println!();
 
     let generator = ProxyGenerator::new(config);
-    let output_dir = repo.dits_dir().join("proxies").join("temp");
-    std::fs::create_dir_all(&output_dir)?;
-
     let mut success_count = 0;
     let skip_count = 0;
     let mut error_count = 0;
 
     for file_path in &video_files {
-        let display_path = if file_path.len() > 50 {
-            format!("...{}", &file_path[file_path.len() - 47..])
-        } else {
-            file_path.clone()
-        };
-
-        // Check if file exists
-        let full_path = cwd.join(file_path);
-        if !full_path.exists() {
-            println!("  {} {} (file not found)", style("✗").red(), display_path);
+        let display_path = workspace.display(file_path);
+        let full_path = repo.resolve_worktree_path(file_path)?;
+        if !full_path.is_file() || crate::util::metadata_component(file_path).is_some() {
+            println!("  {} {} (not a working file)", style("✗").red(), display_path);
             error_count += 1;
             continue;
         }
+        let output = tempfile::tempdir_in(repo.dits_dir().join("proxies"))?;
 
         // Create progress bar for this file
         let pb = ProgressBar::new_spinner();
@@ -93,36 +85,13 @@ pub fn proxy_generate(
         pb.set_message(format!("Generating proxy for {}...", display_path));
         pb.enable_steady_tick(std::time::Duration::from_millis(100));
 
-        match generator.generate(&full_path, &output_dir) {
+        match generator.generate(&full_path, output.path()) {
             Ok(result) => {
                 pb.finish_and_clear();
 
-                // Store variant metadata
-                proxy_store.store(&result.variant)?;
-
-                // Store proxy data
-                let proxy_data = std::fs::read(&result.proxy_path)?;
-                proxy_store.store_data(&result.variant.content_hash, &proxy_data)?;
-
-                // Store thumbnail data if generated
+                let _guard = repo.lock()?;
+                proxy_store.import(&result)?;
                 let variant_size = result.variant.size;
-                if let Some(ref thumb_path) = result.thumbnail_path {
-                    if thumb_path.exists() {
-                        let thumb_data = std::fs::read(thumb_path)?;
-                        let thumb_hash = Hasher::hash(&thumb_data);
-                        proxy_store.store_data(&thumb_hash, &thumb_data)?;
-                        // Update variant with thumbnail hash
-                        let updated_variant = result.variant.with_thumbnail(thumb_hash);
-                        proxy_store.store(&updated_variant)?;
-                    }
-                }
-
-                // Clean up temp files
-                let _ = std::fs::remove_file(&result.proxy_path);
-                if let Some(ref thumb_path) = result.thumbnail_path {
-                    let _ = std::fs::remove_file(thumb_path);
-                }
-
                 let size_mb = variant_size as f64 / (1024.0 * 1024.0);
                 println!(
                     "  {} {} ({:.1} MB, {:.1}s)",
@@ -141,9 +110,6 @@ pub fn proxy_generate(
         }
     }
 
-    // Clean up temp directory
-    let _ = std::fs::remove_dir(&output_dir);
-
     println!();
     println!(
         "{} Generated: {}, Skipped: {}, Errors: {}",
@@ -153,6 +119,7 @@ pub fn proxy_generate(
         style(error_count).red()
     );
 
+    anyhow::ensure!(error_count == 0, "failed to generate {error_count} proxy file(s)");
     Ok(())
 }
 
@@ -216,7 +183,7 @@ pub fn proxy_list(verbose: bool) -> Result<()> {
         };
 
         if verbose {
-            println!("  {}", style(&variant.id[..8]).yellow());
+            println!("  {}", style(variant.id.chars().take(8).collect::<String>()).yellow());
             println!("    Type:    {}", variant.variant_type);
             println!("    Parent:  {}", &variant.parent_hash.to_hex()[..12]);
             println!("    Size:    {}", size_str);
@@ -256,9 +223,9 @@ pub fn proxy_list(verbose: bool) -> Result<()> {
 
 /// Delete proxies for specific files or all proxies.
 pub fn proxy_delete(files: &[String], all: bool) -> Result<()> {
-    let cwd = std::env::current_dir()?;
-    let repo = Repository::open(&cwd).context("Not a dits repository")?;
-
+    let workspace = Workspace::open_read_only()?;
+    let repo = &workspace.repo;
+    let _guard = repo.lock()?;
     let proxy_store = ProxyStore::new(repo.dits_dir());
 
     if all {
@@ -279,16 +246,15 @@ pub fn proxy_delete(files: &[String], all: bool) -> Result<()> {
         // proxy parent_hash
         let mut deleted_count = 0;
 
-        for file_path in files {
-            let full_path = cwd.join(file_path);
+        for file_path in &workspace.paths(files)? {
+            let full_path = repo.resolve_worktree_path(file_path)?;
 
             // Compute content hash of the file
             let file_hash = if full_path.exists() {
-                let data = std::fs::read(&full_path)?;
-                dits::core::Hasher::hash(&data)
+                dits::store::hash_file(&full_path)?.0
             } else {
                 // Try to find from index
-                let index = repo.load_index()?;
+                let index = repo.load_index_read_only()?;
                 if let Some(entry) = index.entries.get(file_path) {
                     entry.content_hash
                 } else {
@@ -393,7 +359,10 @@ fn find_all_video_files(repo: &Repository) -> Result<Vec<String>> {
         .keys()
         .filter_map(|path| {
             let path_lower = path.to_lowercase();
-            if video_extensions.iter().any(|ext| path_lower.ends_with(ext)) {
+            if video_extensions
+                .iter()
+                .any(|ext| path_lower.ends_with(&format!(".{ext}")))
+            {
                 Some(path.clone())
             } else {
                 None

@@ -868,7 +868,7 @@ enum Commands {
         /// Actually remove files
         #[arg(short, long)]
         force:          bool,
-        /// Remove untracked directories
+        /// Descend into untracked directories and remove them if empty
         #[arg(short = 'd')]
         directories:    bool,
         /// Remove ignored files as well
@@ -1423,7 +1423,7 @@ async fn main() {
                 exclude,
                 paths,
             };
-            commands::clean::clean(&options).map(|result| {
+            commands::clean::clean(options).map(|result| {
                 commands::clean::print_results(&result, dry_run);
             })
         },
