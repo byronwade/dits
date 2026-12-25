@@ -3,70 +3,30 @@
 //! This module provides a read-only FUSE filesystem that exposes
 //! a repository commit as a virtual directory structure.
 
-use std::{ffi::OsStr, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    ffi::OsStr,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
-use byteorder::{BigEndian, ByteOrder};
 use fuser::{
     FileAttr, FileType, Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, Request,
 };
 use libc::{EISDIR, ENOENT, ENOTDIR};
 
 use super::{
-    cache::{CacheConfig, SyncChunkCache},
+    cache::CacheConfig,
     entry::{VfsEntry, VfsEntryType, VfsTree},
 };
 use crate::{
-    core::{Hash, Manifest, Mp4Metadata},
-    store::ObjectStore,
+    core::{FileMode, Manifest, ManifestEntry},
+    store::{ContentMap, Repository},
 };
 
 /// TTL for cached attributes.
 const TTL: Duration = Duration::from_secs(60);
-
-/// Patch stco/co64 offsets in moov data to denormalize them.
-///
-/// The moov is stored with offsets normalized to 0 (relative to mdat data
-/// start). When serving via FUSE, we need to add the actual mdat data position
-/// to each offset.
-fn patch_moov_offsets(moov_data: &mut [u8], meta: &Mp4Metadata, mdat_data_start: u64) {
-    if !meta.needs_offset_patching {
-        return;
-    }
-
-    // Patch stco tables (32-bit offsets)
-    for (offset_in_moov, entry_count) in &meta.stco_offsets {
-        let base = *offset_in_moov as usize;
-        for i in 0..*entry_count as usize {
-            let entry_offset = base + i * 4;
-            if entry_offset + 4 > moov_data.len() {
-                break;
-            }
-            let current = BigEndian::read_u32(&moov_data[entry_offset..entry_offset + 4]) as u64;
-            let new_value = current + mdat_data_start;
-            // Write back (assuming it fits in 32 bits)
-            if new_value <= u32::MAX as u64 {
-                BigEndian::write_u32(
-                    &mut moov_data[entry_offset..entry_offset + 4],
-                    new_value as u32,
-                );
-            }
-        }
-    }
-
-    // Patch co64 tables (64-bit offsets)
-    for (offset_in_moov, entry_count) in &meta.co64_offsets {
-        let base = *offset_in_moov as usize;
-        for i in 0..*entry_count as usize {
-            let entry_offset = base + i * 8;
-            if entry_offset + 8 > moov_data.len() {
-                break;
-            }
-            let current = BigEndian::read_u64(&moov_data[entry_offset..entry_offset + 8]);
-            let new_value = current + mdat_data_start;
-            BigEndian::write_u64(&mut moov_data[entry_offset..entry_offset + 8], new_value);
-        }
-    }
-}
 
 /// Convert VfsEntry to FUSE FileAttr.
 fn entry_to_attr(entry: &VfsEntry) -> FileAttr {
@@ -91,7 +51,7 @@ fn entry_to_attr(entry: &VfsEntry) -> FileAttr {
         ctime: entry.ctime,
         crtime: entry.ctime,
         kind,
-        perm: entry.mode as u16,
+        perm: (entry.mode & 0o555) as u16,
         nlink,
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
@@ -101,237 +61,108 @@ fn entry_to_attr(entry: &VfsEntry) -> FileAttr {
     }
 }
 
-/// Dits FUSE filesystem handler.
+const PAGE: u64 = 1 << 20;
+
+/// All media, including MP4, text and recipes, use the canonical content
+/// map. Keep one resolved map and a bounded FIFO of verified logical pages.
+/// Nothing in this cache is persisted or supplied by an untrusted disk cache.
 pub struct DitsFS {
-    /// Virtual filesystem tree.
-    tree:             VfsTree,
-    /// Chunk cache.
-    cache:            SyncChunkCache,
-    /// Object store for blob data (ftyp, moov).
-    object_store:     Arc<ObjectStore>,
-    /// Read buffer size.
-    read_buffer_size: usize,
+    tree:       VfsTree,
+    repository: Arc<Repository>,
+    files:      HashMap<u64, ManifestEntry>,
+    current:    Option<(u64, ContentMap)>,
+    pages:      HashMap<(u64, u64), Vec<u8>>,
+    order:      VecDeque<(u64, u64)>,
+    capacity:   u64,
 }
 
 impl DitsFS {
-    /// Create a new FUSE filesystem from a manifest.
     pub fn new(
         manifest: &Manifest,
-        object_store: Arc<ObjectStore>,
-        cache_config: CacheConfig,
+        repository: Arc<Repository>,
+        cache: CacheConfig,
     ) -> std::io::Result<Self> {
-        let tree = VfsTree::from_manifest(manifest);
-        let cache = SyncChunkCache::new(cache_config, object_store.clone())?;
-
+        if manifest.file_used_as_directory().is_some() {
+            return Err(std::io::Error::other("conflicting file and directory names"));
+        }
+        let mut tree = VfsTree::from_manifest(manifest);
+        let mut files = HashMap::new();
+        for (name, file) in manifest.iter() {
+            crate::util::validate_repo_relative_path(name).map_err(std::io::Error::other)?;
+            if crate::util::metadata_component(name).is_some() || name != &file.path {
+                return Err(std::io::Error::other("unsafe manifest path"));
+            }
+            let inode = tree
+                .lookup(Path::new(name))
+                .ok_or_else(|| std::io::Error::other("missing manifest path"))?
+                .inode;
+            if let Some(entry) = tree.get_mut(inode) {
+                entry.mode = if file.mode == FileMode::Executable {
+                    0o555
+                } else {
+                    0o444
+                };
+                // Addressing is exclusively through the canonical reader.
+                entry.chunks = Vec::new();
+                entry.mp4_metadata = None;
+            }
+            files.insert(inode, file.clone());
+        }
         Ok(Self {
             tree,
-            cache,
-            object_store,
-            read_buffer_size: 1024 * 1024, // 1MB read buffer
+            repository,
+            files,
+            current: None,
+            pages: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: cache.l1_max_bytes / PAGE,
         })
     }
 
-    /// Get file contents for a range.
-    fn read_file(&self, entry: &VfsEntry, offset: u64, size: u32) -> Option<Vec<u8>> {
-        if offset >= entry.size {
+    fn read_file(&mut self, ino: u64, mut offset: u64, size: u32) -> Option<Vec<u8>> {
+        let entry = self.files.get(&ino)?;
+        let length = entry.size.saturating_sub(offset).min(u64::from(size));
+        if length > 32 << 20 {
+            return None;
+        }
+        if length == 0 {
             return Some(Vec::new());
         }
-
-        let actual_size = std::cmp::min(size as u64, entry.size - offset) as usize;
-        let mut result = Vec::with_capacity(actual_size);
-
-        // Find chunks that cover this range
-        let ranges = entry.chunks_for_range(offset, actual_size as u64);
-
-        // Prefetch upcoming chunks
-        if !ranges.is_empty() {
-            let chunk_idx = ranges.last().unwrap().0;
-            let prefetch_hashes: Vec<Hash> = entry
-                .chunks
-                .iter()
-                .skip(chunk_idx + 1)
-                .take(4)
-                .map(|c| c.hash)
-                .collect();
-            self.cache.prefetch(&prefetch_hashes);
+        if self.current.as_ref().is_none_or(|(last, _)| *last != ino) {
+            self.current = Some((ino, self.repository.content_map(entry).ok()?));
         }
-
-        for (_idx, chunk_ref, chunk_offset, read_len) in ranges {
-            // Get chunk data
-            let chunk_data = match self.cache.get(&chunk_ref.hash) {
-                Some(data) => data,
-                None => {
-                    eprintln!(
-                        "Chunk not found: {} (expected size {})",
-                        chunk_ref.hash.to_hex(),
-                        chunk_ref.size
-                    );
+        let map = &self.current.as_ref()?.1;
+        let mut result = vec![0; length as usize];
+        let objects = self.repository.objects();
+        if self.capacity == 0 {
+            let n = map.read_at(objects, offset, &mut result).ok()?;
+            return (n == result.len()).then_some(result);
+        }
+        let mut position = 0;
+        while position < result.len() {
+            let start = offset / PAGE * PAGE;
+            let key = (ino, start);
+            if !self.pages.contains_key(&key) {
+                let n = (entry.size - start).min(PAGE) as usize;
+                let mut page = vec![0; n];
+                if map.read_at(objects, start, &mut page).ok()? != n {
                     return None;
-                },
-            };
-
-            // Extract the needed portion
-            let start = chunk_offset as usize;
-            let end = start + read_len as usize;
-            if end <= chunk_data.len() {
-                result.extend_from_slice(&chunk_data[start..end]);
-            } else {
-                eprintln!(
-                    "Chunk data too short: {} vs {}..{} (hash: {}, expected: {})",
-                    chunk_data.len(),
-                    start,
-                    end,
-                    chunk_ref.hash.to_hex(),
-                    chunk_ref.size
-                );
-                return None;
+                }
+                if self.order.len() as u64 >= self.capacity {
+                    let oldest = self.order.pop_front()?;
+                    self.pages.remove(&oldest);
+                }
+                self.pages.insert(key, page);
+                self.order.push_back(key);
             }
+            let page = self.pages.get(&key)?;
+            let first = (offset - start) as usize;
+            let count = (page.len() - first).min(result.len() - position);
+            result[position..position + count].copy_from_slice(&page[first..first + count]);
+            position += count;
+            offset += count as u64;
         }
-
         Some(result)
-    }
-
-    /// Read MP4 file data, reconstructing the full structure from ftyp + moov +
-    /// mdat.
-    fn read_mp4_file(&self, entry: &VfsEntry, offset: u64, size: u32) -> Option<Vec<u8>> {
-        let meta = entry.mp4_metadata.as_ref()?;
-
-        if offset >= entry.size {
-            return Some(Vec::new());
-        }
-
-        let actual_size = std::cmp::min(size as u64, entry.size - offset) as usize;
-        let mut result = Vec::with_capacity(actual_size);
-        let mut current_offset = offset;
-        let mut remaining = actual_size;
-
-        // Structure: ftyp (32 bytes) + moov + mdat header (8 bytes) + mdat data
-        // (chunks)
-        let ftyp_size: u64 = 32;
-        let moov_end = ftyp_size + meta.moov_size;
-        let mdat_header_end = moov_end + 8;
-
-        // Region 1: ftyp (0..32)
-        if current_offset < ftyp_size && remaining > 0 {
-            if let Some(ftyp_hash) = &meta.ftyp_hash {
-                if let Ok(ftyp_data) = self.object_store.load_blob(ftyp_hash) {
-                    let start = current_offset as usize;
-                    let end = std::cmp::min(ftyp_size as usize, start + remaining);
-                    if end <= ftyp_data.len() {
-                        result.extend_from_slice(&ftyp_data[start..end]);
-                        remaining -= end - start;
-                        current_offset = ftyp_size;
-                    }
-                } else {
-                    eprintln!("Failed to load ftyp blob");
-                    return None;
-                }
-            }
-        }
-
-        // Region 2: moov (32..32+moov_size)
-        if current_offset < moov_end && remaining > 0 {
-            if let Some(moov_hash) = &meta.moov_hash {
-                if let Ok(moov_data) = self.object_store.load_blob(moov_hash) {
-                    // Clone and patch the moov data to denormalize offsets
-                    // The mdat data starts right after: ftyp + moov +
-                    // mdat_header(8)
-                    let mdat_data_start = ftyp_size + meta.moov_size + 8;
-                    let mut patched_moov = moov_data.clone();
-                    patch_moov_offsets(&mut patched_moov, meta, mdat_data_start);
-
-                    let moov_offset = current_offset.saturating_sub(ftyp_size) as usize;
-                    let moov_remaining = (moov_end - current_offset) as usize;
-                    let to_read = std::cmp::min(moov_remaining, remaining);
-                    let end = moov_offset + to_read;
-                    if end <= patched_moov.len() {
-                        result.extend_from_slice(&patched_moov[moov_offset..end]);
-                        remaining -= to_read;
-                        current_offset += to_read as u64;
-                    } else {
-                        eprintln!(
-                            "moov data too short: {} vs {}..{}",
-                            patched_moov.len(),
-                            moov_offset,
-                            end
-                        );
-                        return None;
-                    }
-                } else {
-                    eprintln!("Failed to load moov blob");
-                    return None;
-                }
-            }
-        }
-
-        // Region 3: mdat header (moov_end..moov_end+8 or moov_end+16 for
-        // extended size)
-        if current_offset < mdat_header_end && remaining > 0 {
-            let mdat_total_size = meta.mdat_size + 8;
-
-            // For files > 4GB, use extended size (64-bit) header
-            let mdat_header: Vec<u8> = if mdat_total_size > u32::MAX as u64 {
-                // Extended size: size=1 (4 bytes) + "mdat" (4 bytes) +
-                // actual_size (8 bytes)
-                let mut header = Vec::with_capacity(16);
-                header.extend_from_slice(&1u32.to_be_bytes()); // size = 1 means
-                                                               // extended
-                header.extend_from_slice(b"mdat");
-                header.extend_from_slice(&(mdat_total_size + 8).to_be_bytes()); // +8 for extended header
-                header
-            } else {
-                // Standard header: size (4 bytes) + "mdat" (4 bytes)
-                let mut header = Vec::with_capacity(8);
-                header.extend_from_slice(&(mdat_total_size as u32).to_be_bytes());
-                header.extend_from_slice(b"mdat");
-                header
-            };
-
-            let header_offset = (current_offset - moov_end) as usize;
-            let to_read = std::cmp::min(mdat_header.len() - header_offset, remaining);
-            if header_offset < mdat_header.len() {
-                result.extend_from_slice(&mdat_header[header_offset..header_offset + to_read]);
-                remaining -= to_read;
-                current_offset += to_read as u64;
-            }
-        }
-
-        // Region 4: mdat data (chunks)
-        if current_offset >= mdat_header_end && remaining > 0 {
-            let chunk_offset = current_offset - mdat_header_end;
-            let ranges = entry.chunks_for_range(chunk_offset, remaining as u64);
-
-            for (_idx, chunk_ref, chunk_off, read_len) in ranges {
-                let chunk_data = match self.cache.get(&chunk_ref.hash) {
-                    Some(data) => data,
-                    None => {
-                        eprintln!("MP4 chunk not found: {}", chunk_ref.hash.to_hex());
-                        return None;
-                    },
-                };
-
-                let start = chunk_off as usize;
-                let end = start + read_len as usize;
-                if end <= chunk_data.len() {
-                    result.extend_from_slice(&chunk_data[start..end]);
-                } else {
-                    eprintln!(
-                        "MP4 chunk data too short: {} vs {}..{}",
-                        chunk_data.len(),
-                        start,
-                        end
-                    );
-                    return None;
-                }
-            }
-        }
-
-        Some(result)
-    }
-
-    /// Get cache statistics.
-    pub fn cache_stats(&self) -> super::cache::CacheStats {
-        self.cache.stats()
     }
 }
 
@@ -404,13 +235,11 @@ impl Filesystem for DitsFS {
                 return;
             }
 
-            // Use MP4-specific reader for files with MP4 metadata
-            let data = if entry.is_mp4() {
-                self.read_mp4_file(entry, offset as u64, size)
-            } else {
-                self.read_file(entry, offset as u64, size)
-            };
-
+            if offset < 0 {
+                reply.error(libc::EINVAL);
+                return;
+            }
+            let data = self.read_file(ino, offset as u64, size);
             if let Some(data) = data {
                 reply.data(&data);
             } else {
@@ -425,8 +254,12 @@ impl Filesystem for DitsFS {
     fn open(&mut self, _req: &Request, ino: u64, _flags: i32, reply: fuser::ReplyOpen) {
         if let Some(entry) = self.tree.get(ino) {
             if entry.is_file() {
-                // Use direct_io to disable kernel caching (we do our own)
-                reply.opened(0, fuser::consts::FOPEN_DIRECT_IO);
+                if _flags & libc::O_ACCMODE != libc::O_RDONLY {
+                    reply.error(libc::EROFS);
+                    return;
+                }
+                // An immutable commit is safe for kernel caching and mmap.
+                reply.opened(0, 0);
             } else {
                 reply.error(EISDIR);
             }
@@ -468,7 +301,7 @@ impl Filesystem for DitsFS {
 /// This function blocks until the filesystem is unmounted.
 pub fn mount(
     manifest: &Manifest,
-    object_store: Arc<ObjectStore>,
+    repository: Arc<Repository>,
     mount_point: &Path,
     cache_config: CacheConfig,
 ) -> Result<(), super::VfsError> {
@@ -478,17 +311,26 @@ pub fn mount(
             .map_err(|e| super::VfsError::Mount(format!("Failed to create mount point: {}", e)))?;
     }
 
-    // Create filesystem
-    let fs = DitsFS::new(manifest, object_store, cache_config)
+    if !mount_point.symlink_metadata()?.is_dir()
+        || mount_point.read_dir()?.next().is_some()
+        || mount_point
+            .canonicalize()?
+            .starts_with(repository.dits_dir())
+    {
+        return Err(super::VfsError::Mount(
+            "use an empty, real directory outside repository metadata".into(),
+        ));
+    }
+    let fs = DitsFS::new(manifest, repository, cache_config)
         .map_err(|e| super::VfsError::Mount(format!("Failed to create filesystem: {}", e)))?;
 
     // Mount options
     let options = vec![
         fuser::MountOption::RO, // Read-only
         fuser::MountOption::FSName("dits".to_string()),
-        fuser::MountOption::AutoUnmount, // Unmount on process exit
-        fuser::MountOption::AllowOther,  /* Allow other users (requires user_allow_other in
-                                          * fuse.conf) */
+        fuser::MountOption::NoDev,
+        fuser::MountOption::NoSuid,
+        fuser::MountOption::NoExec,
     ];
 
     println!("Mounting Dits filesystem at {}", mount_point.display());
@@ -532,11 +374,21 @@ pub fn unmount(mount_point: &Path) -> Result<(), super::VfsError> {
     // On Linux, use fusermount
     #[cfg(target_os = "linux")]
     {
-        let output = std::process::Command::new("fusermount")
-            .args(["-u"])
-            .arg(mount_point)
-            .output()
-            .map_err(|e| super::VfsError::Mount(format!("Failed to run fusermount: {}", e)))?;
+        let do_unmount = |binary: &str| {
+            std::process::Command::new(binary)
+                .args(["-u", "--"])
+                .arg(mount_point)
+                .output()
+        };
+        let output = do_unmount("fusermount3")
+            .or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    do_unmount("fusermount")
+                } else {
+                    Err(e)
+                }
+            })
+            .map_err(|e| super::VfsError::Mount(format!("Failed to run fusermount: {e}")))?;
 
         if !output.status.success() {
             return Err(super::VfsError::Mount(format!(
@@ -554,21 +406,20 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::core::{Chunk, ChunkRef, ManifestEntry};
+    use crate::core::{Chunk, ChunkRef, Hash, ManifestEntry};
 
-    fn create_test_manifest() -> (Manifest, ObjectStore, tempfile::TempDir) {
+    fn create_test_manifest() -> (Manifest, Repository, tempfile::TempDir) {
         let temp = tempdir().unwrap();
-        let store = ObjectStore::new(temp.path());
-        store.init().unwrap();
+        let store = Repository::init(temp.path()).unwrap();
 
         // Create some test chunks
         let chunk1_data = vec![0u8; 1000];
         let chunk1 = Chunk::new(chunk1_data);
-        store.store_chunk(&chunk1).unwrap();
+        store.objects().store_chunk(&chunk1).unwrap();
 
         let chunk2_data = vec![1u8; 500];
         let chunk2 = Chunk::new(chunk2_data);
-        store.store_chunk(&chunk2).unwrap();
+        store.objects().store_chunk(&chunk2).unwrap();
 
         // Create manifest
         let mut manifest = Manifest::new();
@@ -595,6 +446,44 @@ mod tests {
 
         let fs = DitsFS::new(&manifest, Arc::new(store), config).unwrap();
         assert_eq!(fs.tree.len(), 4); // root + dir + 2 files
+    }
+
+    #[test]
+    fn virtual_files_expose_the_same_graded_ranges_and_git_text_as_cat() {
+        use dits_core::recipe::{Edit, Transform};
+        let temp = tempdir().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        std::fs::write(temp.path().join("take.raw"), [49u8; 96]).unwrap();
+        std::fs::write(temp.path().join("notes.txt"), "notes").unwrap();
+        repo.add(".").unwrap();
+        let parent = repo.commit("master").unwrap();
+        let mut edit = Edit::source(parent.manifest, "take.raw".into(), 96);
+        edit.repeat = 30_000;
+        edit.transform = Transform::Add { delta: 11, period: 4, active: 3 };
+        let (commit, _) = repo
+            .commit_edit(parent.hash, "graded", edit, "grade")
+            .unwrap();
+        let tree = repo.manifest_of(&commit.hash).unwrap();
+        let repo = Arc::new(repo);
+        for capacity in [0, PAGE, 2 * PAGE] {
+            let mut fs = DitsFS::new(
+                &tree,
+                repo.clone(),
+                CacheConfig { l1_max_bytes: capacity, ..CacheConfig::default() },
+            )
+            .unwrap();
+            let take = fs.tree.lookup(Path::new("take.raw")).unwrap().inode;
+            let text = fs.tree.lookup(Path::new("notes.txt")).unwrap().inode;
+            for offset in [PAGE - 4, 0, 2 * PAGE, 2_880_000 - 8] {
+                assert_eq!(
+                    fs.read_file(take, offset, 8).unwrap(),
+                    [60, 60, 60, 49, 60, 60, 60, 49]
+                );
+                assert_eq!(fs.read_file(text, 1, 100).unwrap(), b"otes");
+            }
+            assert!(fs.pages.len() <= fs.capacity as usize);
+            assert_eq!(fs.read_file(take, u64::MAX, 1).unwrap(), b"");
+        }
     }
 
     #[test]

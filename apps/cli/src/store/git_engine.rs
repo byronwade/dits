@@ -177,7 +177,14 @@ impl GitTextEngine {
     /// Read a blob by its OID.
     pub fn read_blob(&self, oid: Oid) -> GitResult<Vec<u8>> {
         let repo = self.repo();
+        let (size, kind) = repo.odb()?.read_header(oid)?;
+        if kind != git2::ObjectType::Blob || size > 32 << 20 {
+            return Err(GitEngineError::InvalidOid(oid.to_string()));
+        }
         let blob = repo.find_blob(oid)?;
+        if git2::Oid::hash_object(git2::ObjectType::Blob, blob.content())? != oid {
+            return Err(GitEngineError::InvalidOid(oid.to_string()));
+        }
         Ok(blob.content().to_vec())
     }
 
@@ -189,7 +196,7 @@ impl GitTextEngine {
 
     /// Check if a blob exists.
     pub fn has_blob(&self, oid: Oid) -> bool {
-        self.repo().find_blob(oid).is_ok()
+        self.repo().odb().is_ok_and(|db| db.exists(oid))
     }
 
     /// Parse an OID from a hex string.

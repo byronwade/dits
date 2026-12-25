@@ -13,7 +13,10 @@ use std::{path::PathBuf, sync::Arc};
 use moka::future::Cache;
 use tokio::{fs, sync::RwLock};
 
-use crate::{core::Hash, store::ObjectStore};
+use crate::{
+    core::{Hash, Hasher},
+    store::ObjectStore,
+};
 
 /// Configuration for the chunk cache.
 #[derive(Clone, Debug)]
@@ -143,6 +146,9 @@ impl ChunkCache {
     /// Initialize the cache (create directories).
     pub async fn init(&self) -> std::io::Result<()> {
         fs::create_dir_all(&self.l2_path).await?;
+        if !fs::symlink_metadata(&self.l2_path).await?.is_dir() {
+            return Err(std::io::Error::other("invalid cache directory"));
+        }
         // L2 survives process restarts. Rebuild its byte accounting before
         // accepting writes so a fresh process cannot silently exceed the cap.
         let mut l2_size = self.l2_size.write().await;
@@ -198,13 +204,42 @@ impl ChunkCache {
     /// Get chunk from L2 disk cache.
     async fn get_l2(&self, hash: &Hash) -> Option<Vec<u8>> {
         let path = self.l2_chunk_path(hash);
-        fs::read(&path).await.ok()
+        use tokio::io::AsyncReadExt;
+        for directory in path.ancestors().skip(1).take(3) {
+            if !fs::symlink_metadata(directory).await.ok()?.is_dir() {
+                return None;
+            }
+        }
+        const MAX: u64 = 64 << 20;
+        let meta = fs::symlink_metadata(&path).await.ok()?;
+        if !meta.is_file() || meta.len() > MAX {
+            return None;
+        }
+        let mut data = Vec::new();
+        fs::File::open(path)
+            .await
+            .ok()?
+            .take(MAX + 1)
+            .read_to_end(&mut data)
+            .await
+            .ok()?;
+        (data.len() as u64 <= MAX && Hasher::hash(&data) == *hash).then_some(data)
     }
 
     /// Put chunk into L2 disk cache with size limiting.
     async fn put_l2(&self, hash: &Hash, data: &[u8]) -> std::io::Result<()> {
         let path = self.l2_chunk_path(hash);
 
+        if !fs::symlink_metadata(&self.l2_path).await?.is_dir() {
+            return Err(std::io::Error::other("invalid cache root"));
+        }
+        let relative = path
+            .strip_prefix(&self.l2_path)
+            .map_err(std::io::Error::other)?;
+        crate::util::safe_join_repo_path(
+            &self.l2_path,
+            &relative.to_string_lossy().replace('\\', "/"),
+        )?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).await?;
         }
@@ -231,7 +266,14 @@ impl ChunkCache {
             return Ok(());
         }
 
-        fs::write(&path, data).await?;
+        use tokio::io::AsyncWriteExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await?;
+        file.write_all(data).await?;
+        file.flush().await?;
         *current_size = current_size.saturating_add(data_size);
         Ok(())
     }
@@ -239,7 +281,10 @@ impl ChunkCache {
     /// Get the L2 cache path for a chunk.
     fn l2_chunk_path(&self, hash: &Hash) -> PathBuf {
         let hex = hash.to_hex();
-        self.l2_path.join(&hex[..2]).join(&hex[2..])
+        self.l2_path
+            .join("dits-pages-v1")
+            .join(&hex[..2])
+            .join(&hex[2..])
     }
 
     /// Prefetch chunks (for read-ahead optimization).
@@ -286,11 +331,41 @@ impl ChunkCache {
         // Synchronize with put_l2 so clearing cannot race a cache publication
         // and leave byte accounting out of sync with disk.
         let mut l2_size = self.l2_size.write().await;
-        if self.l2_path.exists() {
-            fs::remove_dir_all(&self.l2_path).await?;
+        // Never delete a user-configured directory recursively. Files from
+        // other programs (or unreadable leftovers) continue to count against
+        // the budget but remain untouched.
+        let pages = self.l2_path.join("dits-pages-v1");
+        if !fs::symlink_metadata(&self.l2_path).await?.is_dir() {
+            return Err(std::io::Error::other("invalid cache root"));
         }
-        fs::create_dir_all(&self.l2_path).await?;
-        *l2_size = 0;
+        if fs::symlink_metadata(&pages).await.is_ok_and(|m| m.is_dir()) {
+            let mut dirs = fs::read_dir(pages).await?;
+            while let Some(dir) = dirs.next_entry().await? {
+                let prefix = dir.file_name();
+                let Some(prefix) = prefix.to_str().filter(|n| n.len() == 2) else {
+                    continue;
+                };
+                if !dir.file_type().await?.is_dir() {
+                    continue;
+                }
+                let mut files = fs::read_dir(dir.path()).await?;
+                while let Some(file) = files.next_entry().await? {
+                    let name = file.file_name();
+                    let Some(name) = name.to_str().filter(|n| n.len() == 62) else {
+                        continue;
+                    };
+                    let Ok(hash) = Hash::from_hex(&format!("{prefix}{name}")) else {
+                        continue;
+                    };
+                    if self.l2_chunk_path(&hash) == file.path()
+                        && self.get_l2(&hash).await.is_some()
+                    {
+                        fs::remove_file(file.path()).await?;
+                    }
+                }
+            }
+        }
+        *l2_size = inventory_regular_file_bytes(&self.l2_path).await?;
         *self.stats.write().await = CacheStats::default();
         Ok(())
     }
@@ -470,6 +545,26 @@ mod tests {
         assert_eq!(*cache.l2_size.read().await, 7);
 
         cache.clear().await.unwrap();
-        assert_eq!(*cache.l2_size.read().await, 0);
+        assert_eq!(*cache.l2_size.read().await, 7);
+        assert_eq!(std::fs::read(l2_path.join("aa/existing")).unwrap(), [7; 7]);
+    }
+
+    #[tokio::test]
+    async fn bad_disk_cache_contents_never_replace_verified_chunk_data() {
+        let temp = tempdir().unwrap();
+        let store = Arc::new(ObjectStore::new(temp.path()));
+        store.init().unwrap();
+        let config = CacheConfig { l2_path: temp.path().join("cache"), ..CacheConfig::default() };
+        let chunk = Chunk::new(b"original".to_vec());
+        store.store_chunk(&chunk).unwrap();
+        let cache = ChunkCache::new(config, store);
+        cache.init().await.unwrap();
+        let path = cache.l2_chunk_path(&chunk.hash);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "corrupt!").unwrap();
+        assert_eq!(*cache.get(&chunk.hash).await.unwrap(), chunk.data);
+        assert_eq!(cache.stats().await.l2_hits, 0);
+        cache.clear().await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"corrupt!");
     }
 }

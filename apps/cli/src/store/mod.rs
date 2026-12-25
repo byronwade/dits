@@ -19,8 +19,10 @@ mod materialize;
 mod mp4_layout;
 mod objects;
 mod operation;
+mod peer;
 mod reachability;
 mod reader;
+mod receive;
 mod recipe;
 pub mod reflog;
 mod refs;
@@ -47,6 +49,8 @@ pub use git_engine::{
     BlameLine, BlameResult, DiffHunk, DiffLine, DiffLineType, DiffResult, DiffStats,
     GitEngineError, GitResult, GitStoreStats, GitTextEngine, MergeResult,
 };
+pub use peer::Peer;
+pub use receive::{ReceiveMode, SyncReport};
 pub use stat_cache::hash_file;
 pub(crate) use stat_cache::Fingerprint;
 #[allow(unused_imports)]

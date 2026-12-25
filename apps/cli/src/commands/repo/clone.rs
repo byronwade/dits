@@ -19,11 +19,11 @@ use crate::{
 /// Clone a repository.
 ///
 /// Currently supports local clones. Network clones will be added in future.
-pub fn clone(source: &str, dest: Option<&str>, branch: Option<&str>) -> Result<()> {
+pub async fn clone(source: &str, dest: Option<&str>, branch: Option<&str>) -> Result<()> {
     let source_type = RemoteType::parse(source);
 
     match source_type {
-        RemoteType::Local(source_path) => clone_local(&source_path, dest, branch),
+        RemoteType::Local(source_path) => clone_local(&source_path, dest, branch).await,
         RemoteType::Http(url) | RemoteType::Dits(url) | RemoteType::Ssh(url) => {
             bail!(
                 "Network cloning not yet implemented.\nURL: {}\n\nFor now, use local paths or \
@@ -59,7 +59,7 @@ impl CloneTarget {
 }
 
 /// Clone a local repository.
-fn clone_local(source: &Path, dest: Option<&str>, branch: Option<&str>) -> Result<()> {
+async fn clone_local(source: &Path, dest: Option<&str>, branch: Option<&str>) -> Result<()> {
     let current_dir = std::env::current_dir()?;
     let requested_source = if source.is_absolute() {
         source.to_path_buf()
@@ -130,7 +130,8 @@ fn clone_local(source: &Path, dest: Option<&str>, branch: Option<&str>) -> Resul
         )?;
     }
 
-    let clone_result = complete_local_clone(source_dits, &source_path, &dest_path, &refs, &target);
+    let clone_result =
+        complete_local_clone(&source_repo, &source_path, &dest_path, &refs, &target).await;
 
     let files_restored = clone_result.map_err(|error| {
         anyhow::anyhow!(
@@ -149,21 +150,31 @@ fn clone_local(source: &Path, dest: Option<&str>, branch: Option<&str>) -> Resul
     Ok(())
 }
 
-fn complete_local_clone(
-    source_dits: &Path,
+async fn complete_local_clone(
+    source: &Repository,
     source_path: &Path,
     dest_path: &Path,
     refs: &RefSnapshot,
     target: &CloneTarget,
 ) -> Result<usize> {
-    println!("Copying objects...");
-    copy_dir_recursive(&source_dits.join("objects"), &dest_path.join(".dits").join("objects"))?;
-    copy_local_config(source_dits, &dest_path.join(".dits"))?;
+    println!("Copying and verifying reachable objects...");
+    copy_local_config(source.dits_dir(), &dest_path.join(".dits"))?;
 
     // Re-open only after installing the validated local configuration so
     // future adds use the same chunking behavior as the source.
     let dest_repo =
         Repository::open(dest_path).context("Failed to open initialized destination")?;
+
+    let mut roots: Vec<Hash> = refs
+        .branches
+        .iter()
+        .chain(&refs.tags)
+        .map(|(_, hash)| *hash)
+        .collect();
+    if let HeadRef::Detached(id) = refs.head {
+        roots.push(id);
+    }
+    dest_repo.import_roots(source, roots).await?;
 
     let files_restored = match target {
         CloneTarget::Branch { hash, .. } | CloneTarget::Detached { hash } => {
@@ -372,66 +383,13 @@ fn copy_local_config(source_dits: &Path, dest_dits: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Recursively copy a directory without following source or destination
-/// symlinks. The destination is newly initialized, but it is still checked
-/// before overwriting any existing entry.
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    let source_metadata = fs::symlink_metadata(src)?;
-    if source_metadata.file_type().is_symlink() || !source_metadata.is_dir() {
-        bail!("Source copy root is not a real directory: {}", src.display());
-    }
-
-    match fs::symlink_metadata(dst) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            bail!("Destination copy root is not a real directory: {}", dst.display())
-        },
-        Ok(_) => {},
-        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(dst)?,
-        Err(error) => return Err(error).context("Could not inspect copy destination"),
-    }
-
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let source_path = entry.path();
-        let destination_path = dst.join(entry.file_name());
-        let file_type = entry.file_type()?;
-
-        if file_type.is_symlink() {
-            bail!("Refusing to copy symbolic link from source metadata: {}", source_path.display());
-        }
-        if file_type.is_dir() {
-            copy_dir_recursive(&source_path, &destination_path)?;
-            continue;
-        }
-        if !file_type.is_file() {
-            bail!("Refusing to copy special file from source metadata: {}", source_path.display());
-        }
-
-        if fs::symlink_metadata(&source_path)?.file_type().is_symlink() {
-            bail!("Source file became a symbolic link while cloning: {}", source_path.display());
-        }
-        if matches!(
-            fs::symlink_metadata(&destination_path),
-            Ok(metadata) if metadata.file_type().is_symlink()
-        ) {
-            bail!(
-                "Refusing to overwrite destination symbolic link: {}",
-                destination_path.display()
-            );
-        }
-        fs::copy(&source_path, &destination_path)?;
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_clone_nonexistent_source() {
-        let result = clone("/nonexistent/path", Some("/tmp/dest"), None);
+    #[tokio::test]
+    async fn test_clone_nonexistent_source() {
+        let result = clone("/nonexistent/path", Some("/tmp/dest"), None).await;
         assert!(result.is_err());
     }
 }

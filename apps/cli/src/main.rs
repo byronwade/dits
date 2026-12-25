@@ -272,7 +272,7 @@ enum Commands {
         output:       String,
     },
 
-    /// Mount repository as a virtual filesystem (Phase 4)
+    /// Mount a recorded tree read-only, rendering edited ranges on demand
     #[cfg(feature = "fuser")]
     Mount {
         /// Mount point path
@@ -280,7 +280,7 @@ enum Commands {
         /// Commit to mount (default: HEAD)
         #[arg(short, long)]
         commit:      Option<String>,
-        /// L1 (RAM) cache size in MB
+        /// Logical page cache limit in MiB (0 disables caching)
         #[arg(long, default_value = "256")]
         cache_mb:    u64,
     },
@@ -775,27 +775,27 @@ enum Commands {
         push:    bool,
     },
 
-    /// Push to a remote (fail-closed in this alpha; no objects/refs change)
+    /// Fast-forward one branch in a local repository
     Push {
         /// Remote name (default: origin)
         remote: Option<String>,
         /// Branch to push (default: current branch)
         branch: Option<String>,
-        /// Force push (overwrite remote)
+        /// Unsupported. Non-fast-forward pushes are refused
         #[arg(short, long)]
         force:  bool,
-        /// Push all branches
+        /// Unsupported. Push one named branch at a time
         #[arg(long)]
         all:    bool,
     },
 
-    /// Pull from a remote (fail-closed in this alpha; no objects/refs change)
+    /// Receive one named branch by verified fast-forward
     Pull {
         /// Remote name (default: origin)
         remote: Option<String>,
         /// Branch to pull
         branch: Option<String>,
-        /// Rebase instead of merge
+        /// Unsupported. Inspect the branch before rebasing
         #[arg(short, long)]
         rebase: bool,
     },
@@ -814,8 +814,8 @@ enum Commands {
         prune:  bool,
     },
 
-    /// Copy missing content-addressed objects from another local repository
-    /// (additive only; does not update refs or the working tree)
+    /// Fetch a local or HTTP source HEAD and its dependencies without changing
+    /// refs
     #[command(name = "fetch-objects")]
     FetchObjects {
         /// Path to the source dits repository
@@ -1050,20 +1050,29 @@ enum Commands {
         base_dir: Option<String>,
     },
 
-    /// Synchronize with a remote (fail-closed in this alpha; no objects/refs
-    /// change)
+    /// Receive missing objects and fast-forward one branch from a trusted path
+    /// or URL
     Sync {
         /// Remote name (default: origin)
         #[arg(default_value = "origin")]
-        remote:  String,
+        remote:    String,
         /// Branch to sync (default: current branch)
-        branch:  Option<String>,
-        /// Force sync (resolve conflicts automatically)
+        branch:    Option<String>,
+        /// Destination branch. Use a fresh name to leave the working tree alone
         #[arg(long)]
-        force:   bool,
+        into:      Option<String>,
+        /// Stop before downloading more than this many object bytes
+        #[arg(long)]
+        max_bytes: Option<u64>,
+        /// Print machine-readable transfer counts
+        #[arg(long)]
+        json:      bool,
+        /// Unsupported. Divergent histories are refused
+        #[arg(long)]
+        force:     bool,
         /// Dry run - show what would be synced
         #[arg(long)]
-        dry_run: bool,
+        dry_run:   bool,
     },
 }
 
@@ -1399,7 +1408,7 @@ async fn main() {
         Commands::AuditExport { output } => commands::audit_export(output.as_deref()),
         Commands::P2p { command } => commands::handle_p2p_command(command),
         Commands::Clone { source, dest, branch } => {
-            commands::clone(&source, dest.as_deref(), branch.as_deref())
+            commands::clone(&source, dest.as_deref(), branch.as_deref()).await
         },
         Commands::Remote { action, name, url, verbose, push } => {
             commands::remote(action.as_deref(), name.as_deref(), url.as_deref(), verbose, push)
@@ -1653,8 +1662,17 @@ async fn main() {
             }
             .await
         },
-        Commands::Sync { remote, branch, force, dry_run } => {
-            commands::sync(&remote, branch.as_deref(), force, dry_run).await
+        Commands::Sync { remote, branch, into, force, dry_run, max_bytes, json } => {
+            commands::sync(
+                &remote,
+                branch.as_deref(),
+                into.as_deref(),
+                force,
+                dry_run,
+                max_bytes,
+                json,
+            )
+            .await
         },
     };
 

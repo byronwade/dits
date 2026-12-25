@@ -75,7 +75,7 @@ pub fn diff(args: &DiffArgs) -> Result<()> {
     match &new {
         Some(new) => {
             for change in &TreeChanges::between(&old, new).0 {
-                if selected(change.path) || change.from.is_some_and(&selected) {
+                if selected(change.path) || change.from.is_some_and(selected) {
                     found = true;
                     let version = |entry| match entry {
                         Some(entry) => Version::Recorded(entry),

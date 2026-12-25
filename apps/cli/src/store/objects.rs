@@ -77,7 +77,7 @@ const PLAIN_TIERS: [&str; 2] = ["warm", "cold"];
 const COMPRESSED_TIER: &str = "archive";
 
 /// Type of object in the store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectType {
     /// Raw binary chunk.
     Chunk,
@@ -608,7 +608,12 @@ impl ObjectStore {
     /// The on-disk bytes are hashed and verified before parsing.
     pub fn load_manifest(&self, hash: &Hash) -> Result<Manifest, ObjectError> {
         let data = self.data(ObjectType::Manifest, hash)?;
-        let computed = Hasher::hash(&data);
+        Self::decode_manifest(hash, &data)
+    }
+
+    pub(super) fn decode_manifest(hash: &Hash, data: &[u8]) -> Result<Manifest, ObjectError> {
+        ObjectType::Manifest.check_size(data.len())?;
+        let computed = Hasher::hash(data);
         if computed != *hash {
             return Err(ObjectError::ChecksumMismatch {
                 expected: hash.to_hex(),
@@ -616,7 +621,7 @@ impl ObjectStore {
             });
         }
 
-        let json = std::str::from_utf8(&data).map_err(|error| {
+        let json = std::str::from_utf8(data).map_err(|error| {
             ObjectError::SerializationError(format!("Manifest is not valid UTF-8 JSON: {error}"))
         })?;
         let manifest = Manifest::from_json(json).map_err(ObjectError::Json)?;
@@ -644,7 +649,12 @@ impl ObjectStore {
     /// Load a commit by hash.
     pub fn load_commit(&self, hash: &Hash) -> Result<Commit, ObjectError> {
         let data = self.data(ObjectType::Commit, hash)?;
-        let commit: Commit = serde_json::from_slice(&data)?;
+        Self::decode_commit(hash, &data)
+    }
+
+    pub(super) fn decode_commit(hash: &Hash, data: &[u8]) -> Result<Commit, ObjectError> {
+        ObjectType::Commit.check_size(data.len())?;
+        let commit: Commit = serde_json::from_slice(data)?;
         if commit.hash != *hash {
             return Err(ObjectError::ChecksumMismatch {
                 expected: hash.to_hex(),
@@ -659,6 +669,73 @@ impl ObjectStore {
         }
 
         Ok(commit)
+    }
+
+    /// Transport uses plaintext chunks and the original JSON bytes. Never
+    /// expose arbitrary filesystem paths or copy an embedded Git database.
+    pub(super) fn export(&self, kind: ObjectType, id: &Hash) -> Result<Vec<u8>, ObjectError> {
+        match kind {
+            ObjectType::Chunk => Ok(self.load_chunk(id)?.data),
+            ObjectType::Blob => self.load_blob(id),
+            _ => {
+                let data = self.data(kind, id)?;
+                Self::validate_payload(kind, id, &data)?;
+                Ok(data)
+            },
+        }
+    }
+
+    pub(super) fn validate_payload(
+        kind: ObjectType,
+        id: &Hash,
+        data: &[u8],
+    ) -> Result<(), ObjectError> {
+        kind.check_size(data.len())?;
+        match kind {
+            ObjectType::Commit => {
+                Self::decode_commit(id, data)?;
+            },
+            ObjectType::Manifest => {
+                let tree = Self::decode_manifest(id, data)?;
+                if let Some(path) = tree.file_used_as_directory() {
+                    return Err(ObjectError::InvalidManifest(format!(
+                        "file used as a directory: {path}"
+                    )));
+                }
+                if let Some((path, _)) = tree
+                    .iter()
+                    .find(|(p, _)| crate::util::metadata_component(p).is_some())
+                {
+                    return Err(ObjectError::InvalidManifest(format!("metadata path: {path}")));
+                };
+            },
+            _ => {
+                let actual = Hasher::hash(data);
+                if *id != actual {
+                    return Err(ObjectError::ChecksumMismatch {
+                        expected: id.to_hex(),
+                        actual:   actual.to_hex(),
+                    });
+                }
+            },
+        }
+        Ok(())
+    }
+
+    /// A received object becomes visible only after its complete identity is
+    /// proven. Preserve manifest bytes so legacy identities survive a transfer.
+    pub(super) fn import(
+        &self,
+        kind: ObjectType,
+        id: &Hash,
+        data: &[u8],
+    ) -> Result<bool, ObjectError> {
+        Self::validate_payload(kind, id, data)?;
+        let path = self.object_path(kind, id);
+        if kind == ObjectType::Chunk && self.encryption_enabled() {
+            return self.store_chunk(&Chunk::with_hash(*id, data.to_vec()));
+        }
+        Ok(self.write_deferred(&path, data)?)
     }
 
     // ========== Stats ==========
