@@ -35,6 +35,9 @@ pub struct EditArgs {
     /// Commit message
     #[arg(short, long)]
     message:    Option<String>,
+    /// Authenticate a local change with a prebuilt verification index
+    #[arg(long)]
+    indexed:    bool,
     /// Select a byte range before applying the edit
     #[arg(long, default_value_t = 0)]
     start:      u64,
@@ -197,7 +200,16 @@ pub fn edit(args: EditArgs) -> Result<()> {
         edit.patches.push(Patch { at, remove: args.remove, data });
     }
     let message = args.message.unwrap_or_else(|| format!("Edit {path}"));
-    let (commit, entry) = repo.commit_edit(parent, &args.branch, edit, &message)?;
+    let (commit, entry) = if args.indexed {
+        let count = dits_core::range_index::Plan::new(source.size, &edit)
+            .map_err(anyhow::Error::msg)?
+            .touched();
+        let result = repo.commit_indexed_edit(parent, &args.branch, edit, &message)?;
+        println!("Authenticated {count} affected 4 MiB block(s) against the original file ID.");
+        result
+    } else {
+        repo.commit_edit(parent, &args.branch, edit, &message)?
+    };
     println!("Created {} at {}", args.branch, commit.hash);
     println!(
         "{} logical bytes, {} recipe bytes, verified BLAKE3 {}",
@@ -226,6 +238,10 @@ pub struct CatArgs {
     /// Verify the full recorded file and print only its BLAKE3 hash and length
     #[arg(long,conflicts_with_all=["output","offset","length"])]
     verify_only: bool,
+    /// Cache a local BLAKE3 tree during full verification for subsequent
+    /// --indexed edits
+    #[arg(long, requires = "verify_only")]
+    build_index: bool,
 }
 
 pub fn cat(args: CatArgs) -> Result<()> {
@@ -237,7 +253,12 @@ pub fn cat(args: CatArgs) -> Result<()> {
         .remove(&path)
         .ok_or_else(|| anyhow!("file '{path}' is absent from {}", args.source))?;
     if args.verify_only {
-        repo.materialize(&entry, &mut VerifyOnly)?;
+        if args.build_index {
+            let bytes = repo.build_verification_index(&entry)?;
+            eprintln!("Verified and cached {bytes} bytes in the local verification index.");
+        } else {
+            repo.materialize(&entry, &mut VerifyOnly)?;
+        }
         println!("{} {}", entry.content_hash, entry.size);
         return Ok(());
     }

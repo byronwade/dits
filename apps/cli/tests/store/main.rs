@@ -3,6 +3,7 @@
 //! Every test runs on real files in a temporary directory. Tests that make sure
 //! something is *refused* also check that nothing changed.
 
+mod indexed;
 mod ingest;
 mod mp4;
 mod operations;

@@ -26,11 +26,12 @@ recipe. Never infer this representation by sniffing an ordinary chunk.
 An edit pins a source **manifest and path**. This breaks the dependency on the
 mutable workspace and avoids a reference to the commit being created. Follow
 those trees and all block references during reachability walks, including
-stages, stashes and conflicts. Committing an authored edit requires full
-replay and a second pass against the persisted representation. An inferred
+stages, stashes and conflicts. The default authored edit uses full
+replay and a second pass against the persisted representation. [ADR 0008](0008-local-verification-trees.md)
+allows two authenticated range replays for an explicitly indexed local change. An inferred
 edit must first reproduce a separately hashed input. A verified add still
 has to pass the pre-commit check. Random reads validate object identities,
-boundaries and lengths. Only gap-free full verification proves the output hash.
+boundaries and lengths. A partial read by itself does not prove the output hash.
 
 ### Recipe v1 binary grammar
 

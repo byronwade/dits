@@ -136,6 +136,48 @@ impl Layer {
         period.is_multiple_of(align).then_some(period)
     }
 
+    pub(super) fn template_period(&self) -> Option<u64> {
+        let edit = &self.edit;
+        if edit.patches.iter().any(|p| p.remove != p.data.len() as u64) {
+            return None;
+        }
+        let period = if edit.repeat == 1 && edit.start == 0 && edit.length == self.base.size() {
+            self.base.template_period()?
+        } else {
+            self.base
+                .period()
+                .filter(|p| edit.length.is_multiple_of(*p))
+                .or_else(|| (edit.repeat > 1).then_some(edit.length))?
+        };
+        let alignment = match &edit.transform {
+            Transform::Region { .. } | Transform::Identity => 1,
+            Transform::Add { period, .. } => *period,
+            Transform::Gain(_) => 2,
+            Transform::Tables(t) => t.len() as u64,
+        };
+        period.is_multiple_of(alignment).then_some(period)
+    }
+
+    pub(super) fn matches_template(&self, offset: u64, end: u64) -> bool {
+        let edit = &self.edit;
+        if let Transform::Region { begin, length, .. } = edit.transform {
+            if offset < begin + length && begin < end {
+                return false;
+            }
+        }
+        let first = edit.patches.partition_point(|p| p.at + p.remove <= offset);
+        if edit.patches.get(first).is_some_and(|p| p.at < end) {
+            return false;
+        }
+        if edit.repeat == 1 && edit.start == 0 && edit.length == self.base.size() {
+            self.base.matches_template(offset, end)
+        } else {
+            // The template is a strict repetition of the entire selected
+            // range, or a known exact period of its base.
+            true
+        }
+    }
+
     fn raw(
         &self,
         objects: &ObjectStore,
@@ -247,22 +289,30 @@ impl ContentMap {
             return Ok(hash);
         }
         let mut hasher = Hasher::new();
-        let period = self.period().filter(|p| *p <= 32 << 20);
+        let period = self.template_period().filter(|p| *p <= 32 << 20);
         let len = match period {
             Some(p) => (WINDOW as u64 / p).max(1) * p,
             None => WINDOW as u64,
         };
         let mut buf = vec![0; len.min(self.size()) as usize];
+        let mut template = None::<Vec<u8>>;
         let mut offset = 0;
         while offset < self.size() {
             let n = (self.size() - offset).min(buf.len() as u64) as usize;
-            if (offset == 0 || period.is_none())
-                && self.read_at(objects, offset, &mut buf[..n])? != n
-            {
-                return Err(invalid("short recipe replay"));
-            }
-            hasher.update(&buf[..n]);
-            sink.append(&buf[..n])?;
+            let clean = period.is_some() && self.matches_template(offset, offset + n as u64);
+            let data = if let Some(cached) = template.as_deref().filter(|_| clean) {
+                &cached[..n]
+            } else {
+                if self.read_at(objects, offset, &mut buf[..n])? != n {
+                    return Err(invalid("short recipe replay"));
+                }
+                if clean && n == buf.len() && offset + (n as u64) < self.size() {
+                    template = Some(buf.clone());
+                }
+                &buf[..n]
+            };
+            hasher.update(data);
+            sink.append(data)?;
             offset += n as u64;
         }
         Ok(hasher.finalize())
@@ -279,6 +329,29 @@ impl Repository {
         branch: &str,
         edit: Edit,
         message: &str,
+    ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
+        self.record_edit(parent, branch, edit, message, false)
+    }
+
+    /// Verify a position-preserving edit using a previously checked local
+    /// index. The affected byte ranges are authenticated before reuse.
+    pub fn commit_indexed_edit(
+        &self,
+        parent: Hash,
+        branch: &str,
+        edit: Edit,
+        message: &str,
+    ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
+        self.record_edit(parent, branch, edit, message, true)
+    }
+
+    fn record_edit(
+        &self,
+        parent: Hash,
+        branch: &str,
+        edit: Edit,
+        message: &str,
+        indexed: bool,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
         super::validate_new_ref_name(branch)?;
         if message.trim().is_empty() {
@@ -301,9 +374,15 @@ impl Repository {
             .get(&path)
             .ok_or_else(|| RepoError::FileNotFound(path.clone()))?;
         self.check_restorable(source)?;
+        let proof = indexed
+            .then(|| super::range_index::Proof::open(self, source, &edit))
+            .transpose()?;
         let recipe = Recipe::Edit(edit);
         let map = self.resolve_recipe(recipe.clone(), 0)?;
-        let hash = map.replay(self.objects(), &mut super::VerifyOnly)?;
+        let hash = match &proof {
+            Some(proof) => proof.compute(self, &map)?.hash,
+            None => map.replay(self.objects(), &mut super::VerifyOnly)?,
+        };
         if hash == source.content_hash && map.size() == source.size {
             return Err(RepoError::NothingToCommit);
         }
@@ -312,7 +391,10 @@ impl Repository {
         entry.mode = source.mode;
         // Replay the persisted program as a reader would, before installing a
         // ref.
-        self.materialize(&entry, &mut super::VerifyOnly)?;
+        match proof {
+            Some(proof) => proof.verify_and_cache(self, &entry)?,
+            None => self.materialize(&entry, &mut super::VerifyOnly)?,
+        }
         tree.add(entry.clone());
         let _guard = self.lock()?;
         check_branch()?;

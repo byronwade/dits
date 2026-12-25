@@ -15,6 +15,7 @@
 pub mod chunk;
 pub mod hash;
 pub mod predict;
+pub mod range_index;
 pub mod recipe;
 
 pub use chunk::{

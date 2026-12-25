@@ -38,6 +38,7 @@ pub struct ContentMap {
 #[derive(Debug)]
 struct Repeated {
     hash: Hash,
+    unit: u64,
     data: OnceLock<Arc<[u8]>>,
 }
 
@@ -60,7 +61,9 @@ impl ContentMap {
             .iter()
             .filter(|b| b.count > 1)
             .max_by_key(|b| u64::from(b.size) * u64::from(b.count))
-            .map(|b| Arc::new(Repeated { hash: b.hash, data: OnceLock::new() }));
+            .map(|b| {
+                Arc::new(Repeated { hash: b.hash, unit: u64::from(b.size), data: OnceLock::new() })
+            });
         let mut map = Self { repeated, ..Self::default() };
         for b in blocks {
             map.push(
@@ -83,6 +86,33 @@ impl ContentMap {
             return (*unit < *size).then_some(*unit);
         }
         None
+    }
+
+    /// A repeated template can also exist underneath a small set of
+    /// local corrections. Only matches_template windows may reuse it.
+    pub(super) fn template_period(&self) -> Option<u64> {
+        if let Some(layer) = &self.layer {
+            return layer.template_period();
+        }
+        if let Some(repeated) = &self.repeated {
+            return Some(repeated.unit);
+        }
+        self.period()
+    }
+
+    pub(super) fn matches_template(&self, offset: u64, end: u64) -> bool {
+        if let Some(layer) = &self.layer {
+            return layer.matches_template(offset, end);
+        }
+        if let Some(repeated) = &self.repeated {
+            let Some(part) = self.part_at(offset) else {
+                return false;
+            };
+            return end <= part.start + part.size
+                && matches!(part.source, Source::Chunk(hash,unit)
+                if hash==repeated.hash && part.start.is_multiple_of(unit) && unit==repeated.unit);
+        }
+        self.period().is_some()
     }
 
     pub(super) fn check_available(&self, objects: &ObjectStore) -> Result<(), RepoError> {

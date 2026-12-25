@@ -21,6 +21,7 @@ mod mp4_layout;
 mod objects;
 mod operation;
 mod peer;
+mod range_index;
 mod reachability;
 mod reader;
 mod receive;
