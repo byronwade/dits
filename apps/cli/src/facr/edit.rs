@@ -48,7 +48,8 @@ mod tests {
 
         // The trim keeps 20 frames...
         assert_eq!(trimmed.frames.len(), 20);
-        // ...which are exactly the original's frames 10..30 (same content hashes)...
+        // ...which are exactly the original's frames 10..30 (same content
+        // hashes)...
         for (i, f) in trimmed.frames.iter().enumerate() {
             assert_eq!(f.hash, original.frames[10 + i].hash);
         }

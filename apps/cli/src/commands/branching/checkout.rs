@@ -39,7 +39,8 @@ pub fn checkout(target: &str, mode: CheckoutMode) -> Result<()> {
 
     let previous = repo.head()?;
 
-    // Resolve the symbolic HEAD ref to the current commit (git's `checkout HEAD`).
+    // Resolve the symbolic HEAD ref to the current commit (git's `checkout
+    // HEAD`).
     if target == "HEAD" || target == "@" {
         if let Some(hash) = repo.head()? {
             let result = repo.checkout(&hash)?;

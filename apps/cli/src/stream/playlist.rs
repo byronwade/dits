@@ -156,7 +156,8 @@ mod tests {
         // Media segments are .m4s.
         assert!(m3u8.contains(&format!("/seg/{}.m4s", h(b"a").to_hex())));
         assert!(m3u8.contains("#EXTINF:1.500,"));
-        // Continuous timeline (bMDT patched per index) -> no discontinuity markers.
+        // Continuous timeline (bMDT patched per index) -> no discontinuity
+        // markers.
         assert_eq!(m3u8.matches("#EXT-X-DISCONTINUITY").count(), 0);
         assert!(m3u8.trim_end().ends_with("#EXT-X-ENDLIST"));
     }

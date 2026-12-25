@@ -275,7 +275,8 @@ impl ObjectStore {
 
         let plaintext_data = if let Some(config) = &self.encryption {
             // Fail closed: when encryption is enabled, refuse opaque plaintext
-            // fallback so a corrupt or swapped object cannot be treated as data.
+            // fallback so a corrupt or swapped object cannot be treated as
+            // data.
             let encrypted_chunk = crate::util::deserialize_bincode_with_limit::<EncryptedChunk>(
                 &stored_data,
                 MAX_STORED_CHUNK_SIZE,

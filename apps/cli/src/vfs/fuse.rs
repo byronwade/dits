@@ -234,7 +234,8 @@ impl DitsFS {
             if let Some(moov_hash) = &meta.moov_hash {
                 if let Ok(moov_data) = self.object_store.load_blob(moov_hash) {
                     // Clone and patch the moov data to denormalize offsets
-                    // The mdat data starts right after: ftyp + moov + mdat_header(8)
+                    // The mdat data starts right after: ftyp + moov +
+                    // mdat_header(8)
                     let mdat_data_start = ftyp_size + meta.moov_size + 8;
                     let mut patched_moov = moov_data.clone();
                     patch_moov_offsets(&mut patched_moov, meta, mdat_data_start);
@@ -263,15 +264,18 @@ impl DitsFS {
             }
         }
 
-        // Region 3: mdat header (moov_end..moov_end+8 or moov_end+16 for extended size)
+        // Region 3: mdat header (moov_end..moov_end+8 or moov_end+16 for
+        // extended size)
         if current_offset < mdat_header_end && remaining > 0 {
             let mdat_total_size = meta.mdat_size + 8;
 
             // For files > 4GB, use extended size (64-bit) header
             let mdat_header: Vec<u8> = if mdat_total_size > u32::MAX as u64 {
-                // Extended size: size=1 (4 bytes) + "mdat" (4 bytes) + actual_size (8 bytes)
+                // Extended size: size=1 (4 bytes) + "mdat" (4 bytes) +
+                // actual_size (8 bytes)
                 let mut header = Vec::with_capacity(16);
-                header.extend_from_slice(&1u32.to_be_bytes()); // size = 1 means extended
+                header.extend_from_slice(&1u32.to_be_bytes()); // size = 1 means
+                                                               // extended
                 header.extend_from_slice(b"mdat");
                 header.extend_from_slice(&(mdat_total_size + 8).to_be_bytes()); // +8 for extended header
                 header

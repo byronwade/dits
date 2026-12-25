@@ -260,8 +260,9 @@ fn stash_push(repo: &Repository, stash_path: &Path, message: Option<&str>) -> Re
         fs::write(&index_path, new_index.to_json())?;
 
         // Reset working tree files that had changes. Use the strategy-aware
-        // reconstruction so GitText files are read from the git engine rather than
-        // (incorrectly) reassembled from empty chunk lists, which blanked them.
+        // reconstruction so GitText files are read from the git engine rather
+        // than (incorrectly) reassembled from empty chunk lists, which blanked
+        // them.
         for path in &worktree_changes {
             if let Some(entry) = manifest.entries.get(path) {
                 let full_path = repo.resolve_worktree_path(path)?;

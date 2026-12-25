@@ -1018,8 +1018,8 @@ impl Repository {
                 crate::util::validate_repo_relative_path(&rel_path)
                     .map_err(|reason| RepoError::InvalidPath { path: rel_path.clone(), reason })?;
 
-                // Symlink versioning is not supported yet. Skip them, but count them so
-                // the user is warned rather than silently losing links.
+                // Symlink versioning is not supported yet. Skip them, but count
+                // them so the user is warned rather than silently losing links.
                 if entry.file_type().is_symlink() {
                     result.symlinks_skipped += 1;
                     continue;
@@ -1262,9 +1262,10 @@ impl Repository {
         // Store in Git object store if available
         let git_oid = if let Some(ref engine) = self.git_engine {
             let oid = engine.store_blob(data)?;
-            // Check if this was a new blob (simple heuristic: try to read it back)
-            // In a real implementation, libgit2 doesn't tell us if it was deduped,
-            // but we can infer from the fact that Git is content-addressable
+            // Check if this was a new blob (simple heuristic: try to read it
+            // back) In a real implementation, libgit2 doesn't tell us if it was
+            // deduped, but we can infer from the fact that Git is
+            // content-addressable
             result.new_bytes += data.len() as u64;
             Some(oid.to_string())
         } else {
@@ -1550,7 +1551,8 @@ impl Repository {
         let mut stored_other_atoms = Vec::new();
         for (atom_type, atom_data) in &deconstructed.other_atoms {
             let atom_type_str = atom_type.as_fourcc();
-            // For small atoms (< 64 bytes), store inline; otherwise store as blob
+            // For small atoms (< 64 bytes), store inline; otherwise store as
+            // blob
             if atom_data.len() < 64 {
                 stored_other_atoms.push(StoredAtom {
                     atom_type:   atom_type_str.to_string(),
@@ -1614,11 +1616,12 @@ impl Repository {
         let _reconstructed_size = (deconstructed.ftyp_data.len() as u64)
             .saturating_add(other_atoms_size)
             .saturating_add(deconstructed.moov_data.len() as u64)
-            .saturating_add(8)  // mdat header
+            .saturating_add(8) // mdat header
             .saturating_add(deconstructed.mdat_data_size);
 
         // Build MP4 metadata
-        // We always normalize offsets, so we always need to denormalize on checkout
+        // We always normalize offsets, so we always need to denormalize on
+        // checkout
         let has_offset_tables =
             !structure.stco_locations.is_empty() || !structure.co64_locations.is_empty();
         let mp4_metadata = Mp4Metadata {
@@ -1791,7 +1794,8 @@ impl Repository {
             }
         }
 
-        // Build set of working directory files early (needed for rename detection)
+        // Build set of working directory files early (needed for rename
+        // detection)
         let mut working_file_paths = std::collections::HashSet::new();
         let mut working_files = Vec::new();
         for entry in WalkDir::new(&self.work_dir)
@@ -1816,7 +1820,8 @@ impl Repository {
                     .strip_prefix(&self.work_dir)
                     .unwrap()
                     .to_string_lossy(),
-            ); // Normalize path separators (no-op on Unix; preserves literal '\' in names)
+            ); // Normalize path separators (no-op on Unix; preserves literal
+               // '\' in names)
 
             // Skip ignored files (includes .dits directory)
             if self.ignore.is_ignored_str(&rel_path) {
@@ -1880,7 +1885,8 @@ impl Repository {
             let mut potential_rename_paths = Vec::new();
             let mut head_files_in_working = std::collections::HashSet::new();
 
-            // First pass: identify modified, type-changed files and collect working files
+            // First pass: identify modified, type-changed files and collect
+            // working files
             for (rel_path, full_path) in &working_files {
                 head_files_in_working.insert(rel_path.clone());
 
@@ -1911,12 +1917,14 @@ impl Repository {
                         // Check for content changes
                         let content_changed = manifest_entry.content_hash != hash;
 
-                        // Check for type changes (only for files that exist in both)
+                        // Check for type changes (only for files that exist in
+                        // both)
                         let type_changed = manifest_entry.mp4_metadata.is_none()
                             && (current_file_type != FileType::Regular
                                 || manifest_entry.file_type != current_file_type);
 
-                        // Check for mode changes - convert FileMode to comparable u32
+                        // Check for mode changes - convert FileMode to
+                        // comparable u32
                         let manifest_mode_u32 = match manifest_entry.mode {
                             FileMode::Executable => 0o755,
                             FileMode::Symlink => 0o777, // symlinks typically have this mode
@@ -2159,9 +2167,9 @@ impl Repository {
 
     /// Checkout a commit, restoring all files.
     pub fn checkout(&self, hash: &Hash) -> Result<CheckoutResult, RepoError> {
-        // Capture the current HEAD manifest (if any) so we can remove files that no
-        // longer exist in the target commit (branch switches should not leave
-        // tracked leftovers behind).
+        // Capture the current HEAD manifest (if any) so we can remove files
+        // that no longer exist in the target commit (branch switches should not
+        // leave tracked leftovers behind).
         let previous_manifest = match self.head()? {
             Some(prev_hash) => {
                 let prev_commit = self.objects.load_commit(&prev_hash)?;
@@ -2187,8 +2195,8 @@ impl Repository {
 
         let mut result = CheckoutResult::default();
 
-        // Remove files that were tracked in the previous commit but do not exist in the
-        // target.
+        // Remove files that were tracked in the previous commit but do not
+        // exist in the target.
         if let Some(prev_manifest) = previous_manifest {
             for (old_path, old_entry) in prev_manifest.iter() {
                 if manifest.contains(old_path) {
@@ -2200,8 +2208,8 @@ impl Repository {
                     continue;
                 }
 
-                // Best-effort safety: only remove if the working tree matches the previous
-                // commit (otherwise leave it in place).
+                // Best-effort safety: only remove if the working tree matches
+                // the previous commit (otherwise leave it in place).
                 let should_remove = match old_entry.file_type {
                     FileType::Symlink => fs::read_link(&full_old_path)
                         .ok()
@@ -2215,8 +2223,8 @@ impl Repository {
                 };
 
                 if should_remove {
-                    // If this was a file or symlink, remove it. (We don't expect directories in
-                    // manifests.)
+                    // If this was a file or symlink, remove it. (We don't
+                    // expect directories in manifests.)
                     let _ = fs::remove_file(&full_old_path);
                 }
             }
@@ -2272,9 +2280,9 @@ impl Repository {
                 (0o644, FileType::Regular, String::new())
             };
 
-            // Recreate index entries from the manifest. These are tracked files, so mark
-            // them unchanged (not staged), and preserve storage strategy
-            // metadata.
+            // Recreate index entries from the manifest. These are tracked
+            // files, so mark them unchanged (not staged), and preserve storage
+            // strategy metadata.
             let mut idx_entry = if let Some(ref mp4_meta) = entry.mp4_metadata {
                 IndexEntry::new_mp4(
                     path.clone(),
@@ -2375,8 +2383,8 @@ impl Repository {
         let mdat_header = crate::mp4::create_mdat_header(mdat_size);
 
         // Determine atom order and calculate positions
-        // If we have a saved atom_order, use it; otherwise use default: ftyp, moov,
-        // mdat
+        // If we have a saved atom_order, use it; otherwise use default: ftyp,
+        // moov, mdat
         let atom_order = if mp4_meta.atom_order.is_empty() {
             vec!["ftyp".to_string(), "moov".to_string(), "mdat".to_string()]
         } else {
@@ -2406,7 +2414,8 @@ impl Repository {
             }
         }
 
-        // Denormalize moov offsets (convert from 0-based to actual mdat_data_start)
+        // Denormalize moov offsets (convert from 0-based to actual
+        // mdat_data_start)
         if mp4_meta.needs_offset_patching {
             Self::denormalize_moov_offsets(
                 &mut moov_data,
@@ -2608,7 +2617,8 @@ impl Repository {
                 Ok(())
             },
             None => {
-                // No commits yet - can still create branch, it just won't point anywhere
+                // No commits yet - can still create branch, it just won't point
+                // anywhere
                 Err(RepoError::NothingToCommit)
             },
         }
@@ -2723,8 +2733,8 @@ impl Repository {
         } else {
             1.0
         };
-        // Use saturating_sub to avoid underflow panic if physical > logical (shouldn't
-        // happen but be safe)
+        // Use saturating_sub to avoid underflow panic if physical > logical
+        // (shouldn't happen but be safe)
         let savings_percentage = if logical_size > 0 {
             (saved_bytes as f64 / logical_size as f64) * 100.0
         } else {
@@ -3461,7 +3471,8 @@ mod tests {
 
         assert_eq!(stats.file_count, 2);
         assert_eq!(stats.logical_size, 200_000); // 2 * 100KB
-                                                 // Physical size should be ~100KB due to dedup
+                                                 // Physical size should be
+                                                 // ~100KB due to dedup
         assert!(stats.physical_size < stats.logical_size);
         assert!(stats.savings_percentage > 40.0); // Should save at least 40%
         assert!(stats.dedup_ratio < 0.6); // Ratio should be less than 0.6

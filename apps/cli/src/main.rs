@@ -1076,7 +1076,8 @@ enum Commands {
         #[arg(short, long, default_value = "8080")]
         port:     u16,
         /// Address to bind (default: loopback). Non-loopback binds expose
-        /// repository bytes with no authentication — trusted/isolated networks only.
+        /// repository bytes with no authentication — trusted/isolated networks
+        /// only.
         #[arg(long, default_value = "127.0.0.1")]
         bind:     String,
         /// Base directory containing repositories

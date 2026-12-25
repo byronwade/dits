@@ -259,9 +259,10 @@ pub fn ingest_video(
     // reconstruction.
     if source_has_audio(path) {
         let audio_path = work.join("audio.mka");
-        // `-fflags +bitexact` / `-map_metadata -1` make the muxed output deterministic
-        // (no encoder strings, timestamps, or random muxing IDs) so identical audio
-        // content-addresses to the same hash and dedups across versions.
+        // `-fflags +bitexact` / `-map_metadata -1` make the muxed output
+        // deterministic (no encoder strings, timestamps, or random muxing IDs)
+        // so identical audio content-addresses to the same hash and dedups
+        // across versions.
         let a = Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-i"])
             .arg(path)
@@ -318,7 +319,8 @@ pub fn reconstruct_video(
             .context("write frame for reconstruction")?;
     }
 
-    // Materialize the stored audio track, if any, to mux back alongside the frames.
+    // Materialize the stored audio track, if any, to mux back alongside the
+    // frames.
     let audio_file = if let Some(audio) = &manifest.audio {
         let bytes = store
             .load_frame(&audio.hash)
@@ -339,9 +341,9 @@ pub fn reconstruct_video(
     }
     cmd.args(out_codec.video_args());
     if audio_file.is_some() {
-        // Stream-copy the audio (lossless) and map both streams; -shortest guards
-        // against tiny duration mismatches between the re-encoded video and the
-        // copied audio.
+        // Stream-copy the audio (lossless) and map both streams; -shortest
+        // guards against tiny duration mismatches between the re-encoded video
+        // and the copied audio.
         cmd.args(["-c:a", "copy", "-map", "0:v:0", "-map", "1:a:0", "-shortest"]);
     }
     let out = cmd.arg(output).output().context("running ffmpeg encode")?;
@@ -392,7 +394,8 @@ mod tests {
         let after_first = store.count().unwrap();
         assert_eq!(after_first, m1.frames.len(), "each distinct frame stored once");
 
-        // Re-ingesting identical content adds nothing (content-addressed dedup).
+        // Re-ingesting identical content adds nothing (content-addressed
+        // dedup).
         let m2 = ingest_video(&video, &store, FrameImageCodec::Png).unwrap();
         assert_eq!(store.count().unwrap(), after_first, "re-ingest deduped completely");
         assert_eq!(m1.frames, m2.frames, "same video -> identical manifest");
@@ -414,7 +417,8 @@ mod tests {
         let out = dir.path().join("rebuilt.mp4");
         reconstruct_video(&manifest, &store, &out, OutputCodec::H264).unwrap();
 
-        // The reconstructed file exists and probes as a video with the same resolution.
+        // The reconstructed file exists and probes as a video with the same
+        // resolution.
         let info = probe_video(&out).unwrap();
         assert_eq!(info.width, 160);
         assert_eq!(info.height, 120);

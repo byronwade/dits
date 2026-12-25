@@ -204,7 +204,8 @@ mod chunk_tests {
     #[test]
     fn test_cdc_behavior() {
         // Test that CDC produces consistent, deterministic results
-        // The key property is that identical data always produces identical chunks
+        // The key property is that identical data always produces identical
+        // chunks
         let config = ChunkerConfig::default();
         let original = test_data(500_000, 1);
 
@@ -219,8 +220,9 @@ mod chunk_tests {
 
         // CDC produces variable-size chunks within configured bounds
         for chunk in &chunks1 {
-            // Chunks might be below min_size only for the last/only chunk of small files
-            // For larger files with multiple chunks, most should respect bounds
+            // Chunks might be below min_size only for the last/only chunk of
+            // small files For larger files with multiple chunks, most should
+            // respect bounds
             assert!(
                 chunk.data.len() <= config.max_size as usize,
                 "Chunk should not exceed max_size"
@@ -773,8 +775,8 @@ mod performance_tests {
         let elapsed = start.elapsed();
 
         // BLAKE3 is fast, but debug builds are slower
-        // Allow generous time - actual performance testing should be done in release
-        // mode
+        // Allow generous time - actual performance testing should be done in
+        // release mode
         assert!(
             elapsed.as_secs() < 2,
             "Hashing 10MB should complete in under 2 seconds even in debug mode"

@@ -44,11 +44,7 @@ impl IgnoreMatcher {
             }
         }
 
-        Self {
-            rules,
-            has_negations,
-            root: root.to_path_buf(),
-        }
+        Self { rules, has_negations, root: root.to_path_buf() }
     }
 
     /// Parse ignore file content into rules while preserving source order.

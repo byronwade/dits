@@ -209,14 +209,14 @@ impl ChunkCache {
             fs::create_dir_all(parent).await?;
         }
 
-        // Serialize the existence check, capacity decision, write, and accounting.
-        // Without this guard concurrent misses can both observe free capacity and
-        // overfill (or double-count) the cache.
+        // Serialize the existence check, capacity decision, write, and
+        // accounting. Without this guard concurrent misses can both observe
+        // free capacity and overfill (or double-count) the cache.
         let data_size = data.len() as u64;
         let mut current_size = self.l2_size.write().await;
 
-        // A content-addressed entry is immutable. If another read already cached it,
-        // do not rewrite or count it twice.
+        // A content-addressed entry is immutable. If another read already
+        // cached it, do not rewrite or count it twice.
         if fs::metadata(&path)
             .await
             .map(|m| m.is_file())
@@ -226,7 +226,8 @@ impl ChunkCache {
         }
 
         if current_size.saturating_add(data_size) > self.config.l2_max_bytes {
-            // L2 cache is full, skip caching (LRU eviction would be more complex).
+            // L2 cache is full, skip caching (LRU eviction would be more
+            // complex).
             return Ok(());
         }
 
@@ -282,8 +283,8 @@ impl ChunkCache {
     /// Clear all caches.
     pub async fn clear(&self) -> std::io::Result<()> {
         self.l1.invalidate_all();
-        // Synchronize with put_l2 so clearing cannot race a cache publication and
-        // leave byte accounting out of sync with disk.
+        // Synchronize with put_l2 so clearing cannot race a cache publication
+        // and leave byte accounting out of sync with disk.
         let mut l2_size = self.l2_size.write().await;
         if self.l2_path.exists() {
             fs::remove_dir_all(&self.l2_path).await?;

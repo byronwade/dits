@@ -7,11 +7,12 @@
 //! They benchmark the SAME chunking + hashing + repository paths the real
 //! binary uses, so website numbers stay tied to measurable code.
 
-use std::io::Cursor;
-use std::time::Instant;
+use std::{io::Cursor, time::Instant};
 
-use dits::core::{chunk_data, stream_chunk_reader, ChunkerConfig, Hasher};
-use dits::Repository;
+use dits::{
+    core::{chunk_data, stream_chunk_reader, ChunkerConfig, Hasher},
+    Repository,
+};
 use tempfile::tempdir;
 
 const MIB: usize = 1024 * 1024;
@@ -62,13 +63,7 @@ fn bench_fastcdc_chunk_32mib() {
         std::hint::black_box(&chunks);
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    emit_mb_per_s(
-        "rust.dits-engine",
-        "FastCDC chunk (32 MiB)",
-        32 * MIB,
-        iters,
-        ms,
-    );
+    emit_mb_per_s("rust.dits-engine", "FastCDC chunk (32 MiB)", 32 * MIB, iters, ms);
 }
 
 #[test]
@@ -88,13 +83,7 @@ fn bench_fastcdc_stream_32mib() {
         std::hint::black_box(&summary);
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    emit_mb_per_s(
-        "rust.dits-engine",
-        "FastCDC stream (32 MiB)",
-        32 * MIB,
-        iters,
-        ms,
-    );
+    emit_mb_per_s("rust.dits-engine", "FastCDC stream (32 MiB)", 32 * MIB, iters, ms);
 }
 
 #[test]
@@ -169,41 +158,11 @@ fn bench_repo_add_commit_checkout_32mib() {
 
     let total_ms = add_ms + commit_ms + checkout_ms;
 
-    emit_wall_ms(
-        "rust.dits-repo",
-        "add 32 MiB binary (streaming)",
-        iters,
-        add_ms,
-        Some(size),
-    );
-    emit_wall_ms(
-        "rust.dits-repo",
-        "commit after 32 MiB add",
-        iters,
-        commit_ms,
-        Some(size),
-    );
-    emit_wall_ms(
-        "rust.dits-repo",
-        "checkout 32 MiB binary",
-        iters,
-        checkout_ms,
-        Some(size),
-    );
-    emit_wall_ms(
-        "rust.dits-repo",
-        "add+commit+checkout 32 MiB",
-        iters,
-        total_ms,
-        Some(size),
-    );
-    emit_mb_per_s(
-        "rust.dits-repo",
-        "add 32 MiB binary throughput",
-        size,
-        iters,
-        add_ms,
-    );
+    emit_wall_ms("rust.dits-repo", "add 32 MiB binary (streaming)", iters, add_ms, Some(size));
+    emit_wall_ms("rust.dits-repo", "commit after 32 MiB add", iters, commit_ms, Some(size));
+    emit_wall_ms("rust.dits-repo", "checkout 32 MiB binary", iters, checkout_ms, Some(size));
+    emit_wall_ms("rust.dits-repo", "add+commit+checkout 32 MiB", iters, total_ms, Some(size));
+    emit_mb_per_s("rust.dits-repo", "add 32 MiB binary throughput", size, iters, add_ms);
 }
 
 /// Second-version append-style edit: stage a 32 MiB file, then re-stage a
@@ -215,7 +174,9 @@ fn bench_repo_dedup_append_edit() {
     let base = make_bytes(32 * MIB);
     let mut edited = base.clone();
     edited.extend_from_slice(&make_bytes(MIB)); // append 1 MiB
-    // Flip a middle byte so CDC still has a local change plus the append.
+                                                // Flip a middle byte so CDC
+                                                // still has a local change plus
+                                                // the append.
     if let Some(b) = edited.get_mut(16 * MIB) {
         *b = b.wrapping_add(1);
     }
@@ -240,13 +201,7 @@ fn bench_repo_dedup_append_edit() {
         add.dedup_chunks
     );
 
-    emit_wall_ms(
-        "rust.dits-repo",
-        "re-add append-ish 33 MiB edit",
-        1,
-        ms,
-        Some(edited.len()),
-    );
+    emit_wall_ms("rust.dits-repo", "re-add append-ish 33 MiB edit", 1, ms, Some(edited.len()));
     println!(
         r#"DITS_BENCH: {{"suite":"rust.dits-repo","name":"append-ish edit new chunks","metric":"count","unit":"chunks","value":{},"iterations":1,"elapsed_ms_total":{ms}}}"#,
         add.new_chunks

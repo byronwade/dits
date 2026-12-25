@@ -197,8 +197,8 @@ mod tests {
             eprintln!("skipping: no ffmpeg");
             return;
         }
-        // A flat color clip is trivially compressible -> the optimizer can use a higher
-        // CRF (smaller) than detailed content at the same VMAF target.
+        // A flat color clip is trivially compressible -> the optimizer can use
+        // a higher CRF (smaller) than detailed content at the same VMAF target.
         let simple = make_png_frames("color=c=gray:size=320x240:rate=10", 10);
         let complex = make_png_frames("mandelbrot=size=320x240:rate=10", 10);
         let (crf_simple, _) = optimize_crf(&simple, "10/1", "png", 92.0).unwrap();

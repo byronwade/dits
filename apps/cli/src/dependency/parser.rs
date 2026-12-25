@@ -604,7 +604,8 @@ impl ProjectParser for AfterEffectsParser {
 fn parse_aep_binary(data: &[u8], project_dir: &Path) -> Result<Vec<MediaReference>, ParseError> {
     let mut references = HashSet::new();
 
-    // Convert to string for regex matching (lossy, but AE paths are usually ASCII)
+    // Convert to string for regex matching (lossy, but AE paths are usually
+    // ASCII)
     let text = String::from_utf8_lossy(data);
 
     // Patterns for various path formats that might appear in AE files

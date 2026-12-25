@@ -71,11 +71,13 @@ pub struct ImportClip {
 /// video track.
 pub fn parse_otio(json: &str) -> Result<Vec<ImportClip>> {
     let tl: Timeline = serde_json::from_str(json).context("parse OTIO json")?;
-    // Use the first track that actually contains clips (the primary video track).
+    // Use the first track that actually contains clips (the primary video
+    // track).
     for track in &tl.tracks.children {
         let mut clips = Vec::new();
         for item in &track.children {
-            // Skip gaps / non-clip items (no media reference or no source range).
+            // Skip gaps / non-clip items (no media reference or no source
+            // range).
             let (Some(mref), Some(range)) = (&item.media_reference, &item.source_range) else {
                 continue;
             };

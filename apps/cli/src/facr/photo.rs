@@ -144,7 +144,8 @@ fn build_filter_chain(edits: &[PhotoEdit]) -> Option<String> {
                 parts.push(format!("eq=saturation={amount}"));
             },
             PhotoEdit::WhiteBalance { kelvin } => {
-                // colortemperature expects Kelvin; clamp to the filter's supported range.
+                // colortemperature expects Kelvin; clamp to the filter's
+                // supported range.
                 let k = kelvin.clamp(1000.0, 40000.0);
                 parts.push(format!("colortemperature=temperature={k}"));
             },
@@ -213,8 +214,8 @@ mod tests {
         let v4 = v3.with_edit(PhotoEdit::Saturation { amount: 0.8 });
         let v5 = v4.with_edit(PhotoEdit::Rotate { degrees: 90 });
 
-        // Editing is non-destructive and stores NOTHING new: 5 versions, 1 stored
-        // image.
+        // Editing is non-destructive and stores NOTHING new: 5 versions, 1
+        // stored image.
         assert_eq!(store.count().unwrap(), 1, "all versions share one stored source");
         assert_eq!(v0.edits.len(), 0);
         assert_eq!(v5.edits.len(), 5);

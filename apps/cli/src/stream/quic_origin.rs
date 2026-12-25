@@ -147,7 +147,8 @@ async fn handle_connection(
                 }
             },
             _ if !authed => {
-                // Unauthenticated segment request: refuse and close the connection.
+                // Unauthenticated segment request: refuse and close the
+                // connection.
                 break;
             },
             SegMessage::Have(h) => SegMessage::HaveResp(backing.has(&h)),
@@ -182,7 +183,8 @@ impl QuicOriginClient {
             .await
             .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
         let client = Self { conn };
-        // Authenticate before any segment request (the server rejects otherwise).
+        // Authenticate before any segment request (the server rejects
+        // otherwise).
         match client.request(SegMessage::Auth(token.to_string())).await? {
             SegMessage::AuthOk => Ok(client),
             _ => bail!("origin rejected auth token"),

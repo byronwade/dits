@@ -144,7 +144,8 @@ fn reset_to_commit(repo: &Repository, target: Option<&str>, mode: ResetMode) -> 
                 repo.refs().set_head_detached(&target_hash)?;
             }
 
-            // Checkout the target commit (this resets both index and working tree)
+            // Checkout the target commit (this resets both index and working
+            // tree)
             let result = repo.checkout(&target_hash)?;
 
             println!(

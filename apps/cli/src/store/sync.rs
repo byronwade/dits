@@ -44,8 +44,8 @@ pub fn transfer_objects(src_dits: &Path, dst_dits: &Path) -> io::Result<Transfer
     }
 
     let mut stats = TransferStats::default();
-    // WalkDir does not follow symlinks by default (`follow_links` is false), so a
-    // symlink inside the source object store is yielded as a symlink entry —
+    // WalkDir does not follow symlinks by default (`follow_links` is false), so
+    // a symlink inside the source object store is yielded as a symlink entry —
     // `is_file()` is false for it and it is skipped here, never copied or
     // dereferenced. That keeps the walk from escaping `src_objects` via a
     // symlink, and every `rel` below is a real relative path
@@ -71,8 +71,8 @@ pub fn transfer_objects(src_dits: &Path, dst_dits: &Path) -> io::Result<Transfer
         if let Some(parent) = dst_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // Copy to a temp file then rename so a concurrent reader never sees a partial
-        // object.
+        // Copy to a temp file then rename so a concurrent reader never sees a
+        // partial object.
         let tmp = dst_path.with_extension("tmp-incoming");
         std::fs::copy(entry.path(), &tmp)?;
         std::fs::rename(&tmp, &dst_path)?;
@@ -110,18 +110,19 @@ fn validate_remote_object_path(rel: &str) -> anyhow::Result<PathBuf> {
     if entry.is_empty() {
         bail!("remote object-list contained an empty entry");
     }
-    // A NUL byte can truncate a path mid-syscall, hiding a different real target.
+    // A NUL byte can truncate a path mid-syscall, hiding a different real
+    // target.
     if entry.contains('\0') {
         bail!("remote object path contains a NUL byte");
     }
-    // Backslash is a separator on Windows but not Unix. The remote protocol allows
-    // only `/`, so reject `\` entirely — this also kills `C:\…`, `\\?\…`, and
-    // `\\server\share` forms.
+    // Backslash is a separator on Windows but not Unix. The remote protocol
+    // allows only `/`, so reject `\` entirely — this also kills `C:\…`,
+    // `\\?\…`, and `\\server\share` forms.
     if entry.contains('\\') {
         bail!("remote object path contains a backslash: {entry:?}");
     }
-    // A leading `/` is an absolute path (and, with `\` already excluded, the only
-    // absolute form).
+    // A leading `/` is an absolute path (and, with `\` already excluded, the
+    // only absolute form).
     if entry.starts_with('/') {
         bail!("remote object path is absolute: {entry:?}");
     }
@@ -129,7 +130,8 @@ fn validate_remote_object_path(rel: &str) -> anyhow::Result<PathBuf> {
     let mut safe = PathBuf::new();
     for seg in entry.split('/') {
         if seg.is_empty() {
-            // Empty segment ⇒ a leading/trailing/double slash like `a//b` or `a/`.
+            // Empty segment ⇒ a leading/trailing/double slash like `a//b` or
+            // `a/`.
             bail!("remote object path has an empty segment: {entry:?}");
         }
         if seg == "." || seg == ".." {
@@ -139,11 +141,11 @@ fn validate_remote_object_path(rel: &str) -> anyhow::Result<PathBuf> {
         if seg.contains(':') {
             bail!("remote object path segment looks like a drive/scheme prefix: {entry:?}");
         }
-        // Windows interprets reserved device names (CON, NUL, COM1, …) as devices even
-        // when they appear inside a directory, and it strips trailing
-        // dots/spaces from a component. Neither is a directory-escape, but both
-        // make a write land somewhere other than the intended store file — so
-        // reject them to keep object paths interpreted identically on
+        // Windows interprets reserved device names (CON, NUL, COM1, …) as
+        // devices even when they appear inside a directory, and it strips
+        // trailing dots/spaces from a component. Neither is a directory-escape,
+        // but both make a write land somewhere other than the intended store
+        // file — so reject them to keep object paths interpreted identically on
         // every platform. Valid object paths (hex shards +
         // `chunks`/`manifests`/`commits`) never collide with these.
         if seg.ends_with('.') || seg.ends_with(' ') {
@@ -157,10 +159,10 @@ fn validate_remote_object_path(rel: &str) -> anyhow::Result<PathBuf> {
         if WINDOWS_RESERVED.contains(&stem.as_str()) {
             bail!("remote object path segment is a reserved device name: {entry:?}");
         }
-        // Defense in depth: confirm the OS itself sees this segment as exactly one
-        // *normal* path component (catches any platform-specific form we didn't
-        // anticipate, e.g. a Windows `Prefix`/`RootDir` component sneaking
-        // through).
+        // Defense in depth: confirm the OS itself sees this segment as exactly
+        // one *normal* path component (catches any platform-specific form we
+        // didn't anticipate, e.g. a Windows `Prefix`/`RootDir` component
+        // sneaking through).
         let mut comps = Path::new(seg).components();
         match (comps.next(), comps.next()) {
             (Some(Component::Normal(c)), None) if c == std::ffi::OsStr::new(seg) => {},
@@ -218,9 +220,9 @@ pub async fn transfer_objects_http(
 
     let mut stats = TransferStats::default();
     for line in list.lines() {
-        // Blank lines are formatting, not entries — skip them (matches prior behavior).
-        // Any non-empty line, however, must pass validation or the whole fetch
-        // fails.
+        // Blank lines are formatting, not entries — skip them (matches prior
+        // behavior). Any non-empty line, however, must pass validation or the
+        // whole fetch fails.
         if line.trim().is_empty() {
             continue;
         }
@@ -269,17 +271,18 @@ pub async fn transfer_objects_http(
             .bytes()
             .await?;
 
-        // The destination parent is derived only from validated, normal components, so
-        // it is lexically inside `dst_objects`. As defense in depth against a
-        // *pre-existing* symlink in the store pointing elsewhere, we enforce
-        // containment both BEFORE and after creating directories — so
-        // `create_dir_all` can never materialize a directory outside the object
-        // root, even via a symlinked ancestor. It only ever runs on validated paths.
+        // The destination parent is derived only from validated, normal
+        // components, so it is lexically inside `dst_objects`. As defense in
+        // depth against a *pre-existing* symlink in the store pointing
+        // elsewhere, we enforce containment both BEFORE and after creating
+        // directories — so `create_dir_all` can never materialize a directory
+        // outside the object root, even via a symlinked ancestor. It only ever
+        // runs on validated paths.
         if let Some(parent) = dst_path.parent() {
-            // Before creating anything: canonicalize the deepest *existing* ancestor of the
-            // parent and require it to resolve inside the object root. If an existing
-            // ancestor is a symlink out of the store, this bails before any
-            // directory is created.
+            // Before creating anything: canonicalize the deepest *existing*
+            // ancestor of the parent and require it to resolve inside the
+            // object root. If an existing ancestor is a symlink out of the
+            // store, this bails before any directory is created.
             let mut existing = parent;
             while !existing.exists() {
                 match existing.parent() {
@@ -295,7 +298,8 @@ pub async fn transfer_objects_http(
 
             std::fs::create_dir_all(parent).context("creating object parent directory")?;
 
-            // After creating: re-verify the now-existing parent resolves inside the root.
+            // After creating: re-verify the now-existing parent resolves inside
+            // the root.
             let resolved_parent =
                 std::fs::canonicalize(parent).context("resolving object parent directory")?;
             if !resolved_parent.starts_with(&object_root) {
@@ -337,14 +341,15 @@ mod tests {
         // Destination already has one of them.
         fake_store(dst.path(), &["aabb01"]);
 
-        // First sync: copies the two the destination lacks, skips the one it has.
+        // First sync: copies the two the destination lacks, skips the one it
+        // has.
         let s1 = transfer_objects(src.path(), dst.path()).unwrap();
         assert_eq!(s1.copied, 2, "two missing objects copied");
         assert_eq!(s1.skipped, 1, "one already-present object skipped");
         assert!(s1.bytes > 0);
 
-        // Re-sync transfers nothing (everything is now present) — the dedup/resume
-        // property.
+        // Re-sync transfers nothing (everything is now present) — the
+        // dedup/resume property.
         let s2 = transfer_objects(src.path(), dst.path()).unwrap();
         assert_eq!(s2.copied, 0, "re-sync copies nothing");
         assert_eq!(s2.skipped, 3);
@@ -370,13 +375,13 @@ mod tests {
         fs::write(&p, "EXISTING").unwrap();
 
         transfer_objects(src.path(), dst.path()).unwrap();
-        // Existing object is left untouched (content-addressed ⇒ same path means same
-        // bytes).
+        // Existing object is left untouched (content-addressed ⇒ same path
+        // means same bytes).
         assert_eq!(fs::read_to_string(&p).unwrap(), "EXISTING");
     }
 
-    // --- Path validation: the security boundary for untrusted remote object-list
-    // entries. ---
+    // --- Path validation: the security boundary for untrusted remote
+    // object-list entries. ---
 
     #[test]
     fn validate_accepts_normal_object_paths() {
@@ -391,9 +396,9 @@ mod tests {
 
     #[test]
     fn validate_rejects_traversal_and_unsafe_paths() {
-        // Each of these is a way a hostile remote could try to escape `.dits/objects`.
-        // They must ALL be rejected, on every platform — note the Windows forms
-        // are rejected here on Unix.
+        // Each of these is a way a hostile remote could try to escape
+        // `.dits/objects`. They must ALL be rejected, on every platform — note
+        // the Windows forms are rejected here on Unix.
         let bad = [
             "",                                       // empty
             "   ",                                    // whitespace-only
@@ -444,7 +449,8 @@ mod tests {
 
     #[tokio::test]
     async fn http_rejects_malicious_object_list_entry_and_creates_nothing_outside_store() {
-        // Repo root with a `.dits` dir; the object store lives at `.dits/objects`.
+        // Repo root with a `.dits` dir; the object store lives at
+        // `.dits/objects`.
         let repo = TempDir::new().unwrap();
         let dits = repo.path().join(".dits");
         fs::create_dir_all(&dits).unwrap();
@@ -455,9 +461,9 @@ mod tests {
         // The fetch must fail outright — not silently skip the entry.
         assert!(result.is_err(), "malicious object-list entry must fail the fetch");
 
-        // `.dits/objects/../../poc.txt` would have landed in the repo root — and one
-        // level up, outside the repo entirely. Neither must exist, and no stray
-        // parent dirs either.
+        // `.dits/objects/../../poc.txt` would have landed in the repo root —
+        // and one level up, outside the repo entirely. Neither must exist, and
+        // no stray parent dirs either.
         assert!(
             !repo
                 .path()
@@ -471,8 +477,8 @@ mod tests {
             .unwrap()
             .join("poc-created-from-object-list.txt");
         assert!(!outside.exists(), "no file may be created outside the repo");
-        // Only the object store (which we pre-create) should exist under `.dits`; the
-        // traversal must not have produced any escaping directory.
+        // Only the object store (which we pre-create) should exist under
+        // `.dits`; the traversal must not have produced any escaping directory.
         assert!(!dits.join("objects").join("tmp-incoming").exists());
     }
 
@@ -493,8 +499,9 @@ mod tests {
         let dits = repo.path().join(".dits");
         fs::create_dir_all(&dits).unwrap();
 
-        // Backslash separators / drive prefixes must be rejected even though `\` is not
-        // a separator on Unix — the remote protocol forbids them entirely.
+        // Backslash separators / drive prefixes must be rejected even though
+        // `\` is not a separator on Unix — the remote protocol forbids them
+        // entirely.
         let base = spawn_fake_remote("..\\..\\poc.txt\n", b"pwned").await;
         assert!(transfer_objects_http(&base, &dits).await.is_err());
         assert!(!repo.path().join("poc.txt").exists());
@@ -503,10 +510,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn http_rejects_symlinked_ancestor_escaping_the_store() {
-        // A *pre-existing* symlink inside the object store that points outside it must
-        // not let a remote object land outside the store, and must not cause
-        // directories to be created through the symlink. (Not remote-plantable,
-        // but defense in depth for requirement 6.)
+        // A *pre-existing* symlink inside the object store that points outside
+        // it must not let a remote object land outside the store, and must not
+        // cause directories to be created through the symlink. (Not
+        // remote-plantable, but defense in depth for requirement 6.)
         let repo = TempDir::new().unwrap();
         let escape = TempDir::new().unwrap();
         let dits = repo.path().join(".dits");

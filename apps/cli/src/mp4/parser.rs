@@ -199,7 +199,8 @@ impl Mp4Parser {
         // Find all stco atoms
         let stco_atoms = moov.find_all(AtomType::Stco);
         for stco in stco_atoms {
-            // stco format: version(1) + flags(3) + entry_count(4) + entries(4*n)
+            // stco format: version(1) + flags(3) + entry_count(4) +
+            // entries(4*n)
             file.seek(SeekFrom::Start(stco.data_start))?;
             let _version = file.read_u8()?;
             let mut flags = [0u8; 3];
@@ -215,7 +216,8 @@ impl Mp4Parser {
         // Find all co64 atoms
         let co64_atoms = moov.find_all(AtomType::Co64);
         for co64 in co64_atoms {
-            // co64 format: version(1) + flags(3) + entry_count(4) + entries(8*n)
+            // co64 format: version(1) + flags(3) + entry_count(4) +
+            // entries(8*n)
             file.seek(SeekFrom::Start(co64.data_start))?;
             let _version = file.read_u8()?;
             let mut flags = [0u8; 3];

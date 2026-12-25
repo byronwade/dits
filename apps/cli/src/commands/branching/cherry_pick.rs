@@ -83,7 +83,8 @@ fn cherry_pick_single(repo: &Repository, commit_ref: &str, no_commit: bool) -> R
                             // HEAD has the same as parent - we can apply
                             // cleanly
                         } else {
-                            // Both HEAD and commit changed from parent - conflict
+                            // Both HEAD and commit changed from parent -
+                            // conflict
                             conflict_files.push(path.clone());
                             continue;
                         }
@@ -99,7 +100,8 @@ fn cherry_pick_single(repo: &Repository, commit_ref: &str, no_commit: bool) -> R
                 fs::create_dir_all(parent)?;
             }
 
-            // Restore file (strategy-aware: GitText -> git engine, else chunks).
+            // Restore file (strategy-aware: GitText -> git engine, else
+            // chunks).
             let data = repo.reconstruct_entry_bytes(entry)?;
             fs::write(&full_path, &data)?;
 

@@ -87,7 +87,8 @@ pub fn describe(options: &DescribeOptions) -> Result<DescribeResult> {
         }
     }
 
-    // No tag reachable: fall back to the abbreviated commit hash (git errors here).
+    // No tag reachable: fall back to the abbreviated commit hash (git errors
+    // here).
     let mut description = found.unwrap_or_else(|| short(&start));
 
     if options.dirty {

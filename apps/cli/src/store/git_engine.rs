@@ -222,7 +222,8 @@ impl GitTextEngine {
         let mut result = String::new();
         let mut conflicts = 0;
 
-        // Simple merge: if both sides change differently from base, it's a conflict
+        // Simple merge: if both sides change differently from base, it's a
+        // conflict
         let max_len = base_lines
             .len()
             .max(ours_lines.len())

@@ -101,8 +101,8 @@ async fn segment(
     State(s): State<Arc<ServeState>>,
     AxPath(name): AxPath<String>,
 ) -> impl IntoResponse {
-    // Content-addressed: hash is the part before the extension (.mp4 init or .m4s
-    // media).
+    // Content-addressed: hash is the part before the extension (.mp4 init or
+    // .m4s media).
     let hex = name.split('.').next().unwrap_or("");
     let hash = match crate::core::Hash::from_hex(hex) {
         Ok(h) => h,
@@ -115,8 +115,8 @@ async fn segment(
 }
 
 async fn stats(State(s): State<Arc<ServeState>>) -> impl IntoResponse {
-    // Aggregate reuse across every rung: a v2 rung segment is reused if its hash
-    // appears in the matching v1 rung.
+    // Aggregate reuse across every rung: a v2 rung segment is reused if its
+    // hash appears in the matching v1 rung.
     let mut total = 0usize;
     let mut reused = 0usize;
     for (r2, sv2) in &s.v2 {

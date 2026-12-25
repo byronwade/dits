@@ -92,7 +92,8 @@ mod tests {
         let e1 = codec.encode_frame(&frame).unwrap();
         let e2 = codec.encode_frame(&frame).unwrap();
 
-        // Deterministic: identical pixels -> identical bytes (required for addressing).
+        // Deterministic: identical pixels -> identical bytes (required for
+        // addressing).
         assert_eq!(e1, e2);
 
         // Independently decodable back to the exact pixels (lossless).

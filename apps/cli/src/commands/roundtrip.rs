@@ -90,8 +90,8 @@ pub fn roundtrip(input: &str, output: &str) -> Result<()> {
         },
     }
 
-    // Report byte-level fidelity honestly: the deconstructor normalizes `moov`, so
-    // the reconstruction is structurally faithful but not necessarily a
+    // Report byte-level fidelity honestly: the deconstructor normalizes `moov`,
+    // so the reconstruction is structurally faithful but not necessarily a
     // byte-for-byte copy. (Normal `dits` storage keeps media byte-exact via
     // chunking; this is the structure-aware path.)
     println!();

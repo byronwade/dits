@@ -275,8 +275,8 @@ pub fn proxy_delete(files: &[String], all: bool) -> Result<()> {
         bail!("No files specified. Use --all to delete all proxies.");
     } else {
         // Delete proxies for specific files
-        // We need to find the content hash of the original file to match with proxy
-        // parent_hash
+        // We need to find the content hash of the original file to match with
+        // proxy parent_hash
         let mut deleted_count = 0;
 
         for file_path in files {

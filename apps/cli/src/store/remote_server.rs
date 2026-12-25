@@ -116,7 +116,8 @@ impl RepoServer {
         let prefix = &hash[..2];
         let rest = &hash[2..];
 
-        // Match ObjectStore::object_path layout: <type>/<2 hex>/<remaining hex>.
+        // Match ObjectStore::object_path layout: <type>/<2 hex>/<remaining
+        // hex>.
         for obj_type in ["chunks", "manifests", "commits", "blobs"] {
             let object_path = objects_dir.join(obj_type).join(prefix).join(rest);
             ensure_path_under(&object_path, &objects_dir)?;
@@ -274,9 +275,9 @@ pub async fn start_server(base_dir: PathBuf, bind: &str, port: u16) -> anyhow::R
     let addr = format!("{bind}:{port}");
     if !is_loopback_bind(bind) {
         eprintln!(
-            "WARNING: dits serve has no authentication and will expose repository refs and \
-             object bytes on {addr}. Use only on a trusted or isolated network. Prefer \
-             --bind 127.0.0.1 for local use."
+            "WARNING: dits serve has no authentication and will expose repository refs and object \
+             bytes on {addr}. Use only on a trusted or isolated network. Prefer --bind 127.0.0.1 \
+             for local use."
         );
     }
     println!("Starting Dits remote server on {addr} (no auth, CORS disabled)");
@@ -334,11 +335,7 @@ mod tests {
         seed_repo(tmp.path(), "demo");
         let app = Arc::new(RepoServer::new(tmp.path().to_path_buf())).router();
 
-        for uri in [
-            "/repos/../demo/refs",
-            "/repos/%2e%2e/demo/refs",
-            "/repos/%2Ftmp/refs",
-        ] {
+        for uri in ["/repos/../demo/refs", "/repos/%2e%2e/demo/refs", "/repos/%2Ftmp/refs"] {
             let (status, _) = call(app.clone(), uri).await;
             assert!(
                 status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND,
@@ -358,10 +355,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, b"object-bytes");
 
-        // `:hash` is a single path segment; multi-segment escapes never reach the
-        // handler (router 404). Percent-encoded dots in one segment are rejected
-        // by the hex/length validator.
-        let (status, _) = call(app.clone(), "/repos/demo/objects/abcd../../../../../../etc/passwd").await;
+        // `:hash` is a single path segment; multi-segment escapes never reach
+        // the handler (router 404). Percent-encoded dots in one segment are
+        // rejected by the hex/length validator.
+        let (status, _) =
+            call(app.clone(), "/repos/demo/objects/abcd../../../../../../etc/passwd").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
         let sneaky = format!("ab{}{}", "cd".repeat(30), "%2e%2e");
@@ -386,7 +384,9 @@ mod tests {
         let hash = "ab".to_string() + &"cd".repeat(31);
         let (status, body) = call(app, &format!("/repos/demo/objects/{hash}")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(!body.windows(b"should-not-leak".len()).any(|w| w == b"should-not-leak"));
+        assert!(!body
+            .windows(b"should-not-leak".len())
+            .any(|w| w == b"should-not-leak"));
     }
 
     #[tokio::test]

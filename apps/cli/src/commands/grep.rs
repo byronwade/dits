@@ -48,7 +48,8 @@ pub fn grep(options: &GrepOptions) -> Result<GrepResult> {
     let repo = Repository::open(Path::new("."))
         .context("Not a Dits repository (or any parent directory)")?;
 
-    // Build the matcher. Literal patterns are escaped; word matching wraps in \b.
+    // Build the matcher. Literal patterns are escaped; word matching wraps in
+    // \b.
     let mut pattern = if options.fixed_strings {
         regex::escape(&options.pattern)
     } else {

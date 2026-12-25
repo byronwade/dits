@@ -45,7 +45,8 @@ pub fn shortlog(options: &ShortlogOptions) -> Result<Vec<ShortlogEntry>> {
     };
     let commits = repo.log(limit)?;
 
-    // Group by author name (and email when requested) preserving first-seen order.
+    // Group by author name (and email when requested) preserving first-seen
+    // order.
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut entries: Vec<ShortlogEntry> = Vec::new();
 

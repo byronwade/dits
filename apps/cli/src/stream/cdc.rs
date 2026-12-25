@@ -175,8 +175,8 @@ mod tests {
         let ids1: std::collections::HashSet<_> = s1.iter().map(|s| s.content_id).collect();
         let shared = s2.iter().filter(|s| ids1.contains(&s.content_id)).count();
 
-        // CDC re-synchronises: most segments survive the insert (vs ~0 for fixed
-        // boundaries, which would shift every segment after index 30).
+        // CDC re-synchronises: most segments survive the insert (vs ~0 for
+        // fixed boundaries, which would shift every segment after index 30).
         assert!(
             shared as f64 >= s2.len() as f64 * 0.5,
             "expected majority reuse after insert, got {shared}/{} segments",
@@ -193,8 +193,8 @@ mod tests {
 
     #[test]
     fn fixed_boundaries_would_lose_reuse_after_an_insert() {
-        // Contrast: with FIXED boundaries (chunk of 8), an insert at 30 shifts every
-        // later chunk.
+        // Contrast: with FIXED boundaries (chunk of 8), an insert at 30 shifts
+        // every later chunk.
         let l = labels(60);
         let mut v2: Vec<String> = l.clone();
         for k in 0..5 {
@@ -218,7 +218,8 @@ mod tests {
         let f2 = fixed_ids(&v2);
         let set1: std::collections::HashSet<_> = f1.iter().collect();
         let shared = f2.iter().filter(|x| set1.contains(x)).count();
-        // Only the chunks fully before index 30 survive (~3 of 8); the rest shift.
+        // Only the chunks fully before index 30 survive (~3 of 8); the rest
+        // shift.
         assert!(
             shared <= 4,
             "fixed boundaries should lose most reuse after an insert, kept {shared}"

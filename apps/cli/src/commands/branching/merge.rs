@@ -90,8 +90,8 @@ pub fn merge(branch: &str, message: Option<&str>) -> Result<()> {
     let conflicts = detect_conflicts(&repo, merge_base.as_ref(), &our_hash, &their_hash)?;
 
     if !conflicts.is_empty() {
-        // Write git-style conflict markers into the working tree for text files so the
-        // user can actually resolve them, then report.
+        // Write git-style conflict markers into the working tree for text files
+        // so the user can actually resolve them, then report.
         let marked = write_conflict_markers(
             &repo,
             merge_base.as_ref(),
@@ -508,7 +508,8 @@ fn merge_manifests(
             (Some(b), Some(o), None) if o.content_hash == b.content_hash => None,
             (Some(b), None, Some(t)) if t.content_hash == b.content_hash => None,
 
-            // File deleted on one side, modified on other - keep modified (conflict)
+            // File deleted on one side, modified on other - keep modified
+            // (conflict)
             (Some(_), Some(o), None) => Some(o),
             (Some(_), None, Some(t)) => Some(t),
 
@@ -516,7 +517,8 @@ fn merge_manifests(
             (None, Some(o), None) => Some(o),
             (None, None, Some(t)) => Some(t),
 
-            // Same file added on both sides - use ours if same, otherwise conflict
+            // Same file added on both sides - use ours if same, otherwise
+            // conflict
             (None, Some(o), Some(_)) => Some(o),
 
             // File only in base (both deleted) - don't include

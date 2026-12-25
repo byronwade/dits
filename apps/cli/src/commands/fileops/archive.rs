@@ -120,9 +120,9 @@ pub fn archive(options: &ArchiveOptions) -> Result<PathBuf> {
     // Validate names before creating or truncating the output file.
     let archive_paths = ArchivePaths::from_options(options)?;
 
-    // Resolve the tree-ish to a commit (handles HEAD, HEAD~N, branches, tags, and
-    // full/short hashes — resolve_ref alone does not understand the HEAD symbolic
-    // ref).
+    // Resolve the tree-ish to a commit (handles HEAD, HEAD~N, branches, tags,
+    // and full/short hashes — resolve_ref alone does not understand the HEAD
+    // symbolic ref).
     let commit_hash = repo
         .resolve_ref_or_prefix(&options.tree_ish)?
         .with_context(|| format!("Cannot resolve '{}' to a commit", options.tree_ish))?;

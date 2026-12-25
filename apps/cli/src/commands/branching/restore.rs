@@ -174,7 +174,8 @@ fn restore_worktree_files(
                 // Restore MP4 file
                 restore_mp4_file(repo, &full_path, entry, mp4_meta)?;
             } else {
-                // Restore regular file (strategy-aware: GitText -> git engine, else chunks).
+                // Restore regular file (strategy-aware: GitText -> git engine,
+                // else chunks).
                 let data = repo.reconstruct_entry_bytes(entry)?;
                 publish_restored_file(&full_path, &data)?;
             }

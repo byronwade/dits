@@ -10,9 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     encryption::{decrypt_with_key, encrypt_with_key},
-    keys::{
-        derive_keys, generate_salt, Argon2Params, KeyBundle, SerializableKeyBundle,
-    },
+    keys::{derive_keys, generate_salt, Argon2Params, KeyBundle, SerializableKeyBundle},
 };
 
 /// Cached encryption keys for session use.
@@ -137,8 +135,8 @@ impl KeyStore {
         let plaintext = serde_json::to_vec(&bundle_data)
             .map_err(|e| KeyStoreError::Serialization(e.to_string()))?;
 
-        // Derive encryption key from root key (using the salt again with different
-        // info)
+        // Derive encryption key from root key (using the salt again with
+        // different info)
         let mut enc_key = [0u8; 32];
         let argon2 = argon2::Argon2::new(
             argon2::Algorithm::Argon2id,
