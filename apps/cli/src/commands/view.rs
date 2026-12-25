@@ -1,0 +1,268 @@
+//! A seekable, read-only localhost view over one pinned file. Never serve
+//! directory listings, repository objects, other revisions or received code.
+
+use std::{
+    io::{self, Write},
+    sync::Arc,
+};
+
+use anyhow::{Context, Result};
+use axum::{
+    body::Body,
+    extract::State,
+    http::{header, HeaderMap, Response, StatusCode},
+    routing::get,
+    Router,
+};
+use clap::Args;
+use futures_util::stream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::{
+    commands::workspace::Workspace,
+    core::{Hash, Hasher},
+    store::{ContentMap, Repository},
+};
+
+#[derive(Debug, Args)]
+pub struct ViewArgs {
+    /// File in the selected revision
+    file:   String,
+    /// Source branch, commit or tag
+    #[arg(short, long, default_value = "HEAD")]
+    source: String,
+    /// Local TCP port. The default asks the OS for a free port
+    #[arg(short, long, default_value_t = 0)]
+    port:   u16,
+}
+
+struct FileView {
+    repo:     Repository,
+    map:      ContentMap,
+    expected: Hash,
+    kind:     &'static str,
+    permits:  Arc<Semaphore>,
+}
+
+/// Inclusive HTTP ranges become a half-open interval. Serve one contiguous
+/// range per request, including suffixes and end-of-file clamping.
+fn interval(range: &str, size: u64) -> Option<(u64, u64)> {
+    let (start, end) = range.strip_prefix("bytes=")?.split_once('-')?;
+    let number = |text: &str| -> Option<u64> {
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    };
+    if size == 0 {
+        return None;
+    }
+    if start.is_empty() {
+        let suffix = number(end)?;
+        return (suffix > 0).then_some((size.saturating_sub(suffix), size));
+    }
+    let start = number(start)?;
+    let end = if end.is_empty() {
+        size
+    } else {
+        number(end)?.saturating_add(1).min(size)
+    };
+    (start < end).then_some((start, end))
+}
+
+fn content_type(path: &str) -> &'static str {
+    match path
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+struct Cursor {
+    view:     Arc<FileView>,
+    position: u64,
+    end:      u64,
+    digest:   Option<Hasher>,
+    _permit:  OwnedSemaphorePermit,
+}
+
+impl Cursor {
+    fn next(mut self) -> io::Result<(Vec<u8>, Self)> {
+        let n = (self.end - self.position).min(1 << 20) as usize;
+        let mut bytes = vec![0; n];
+        if self
+            .view
+            .map
+            .read_at(self.view.repo.objects(), self.position, &mut bytes)
+            .map_err(io::Error::other)?
+            != n
+        {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
+        }
+        self.position += n as u64;
+        if let Some(digest) = &mut self.digest {
+            digest.update(&bytes);
+        }
+        if self.position == self.end
+            && self
+                .digest
+                .take()
+                .is_some_and(|d| d.finalize() != self.view.expected)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "recorded content digest mismatch",
+            ));
+        }
+        Ok((bytes, self))
+    }
+}
+
+async fn get_file(
+    State(view): State<Arc<FileView>>,
+    headers: HeaderMap,
+) -> Result<Response<Body>, StatusCode> {
+    let size = view.map.size();
+    let tag = format!("\"{}\"", view.expected);
+    let mut response = Response::builder()
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, &tag)
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .header(header::CONTENT_TYPE, view.kind)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cross-Origin-Resource-Policy", "same-origin");
+    let selected = headers.get(header::RANGE).filter(|_| {
+        headers
+            .get(header::IF_RANGE)
+            .is_none_or(|h| h.as_bytes() == tag.as_bytes())
+    });
+    let (position, end) = if let Some(value) = selected {
+        let range = value
+            .to_str()
+            .ok()
+            .and_then(|value| interval(value, size))
+            .filter(|_| headers.get_all(header::RANGE).iter().count() == 1);
+        let Some((a, b)) = range else {
+            return response
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+                .body(Body::empty())
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        response = response
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_RANGE, format!("bytes {a}-{}/{size}", b - 1));
+        (a, b)
+    } else {
+        (0, size)
+    };
+    let permit = view
+        .permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let cursor = Cursor {
+        view,
+        position,
+        end,
+        digest: (position == 0 && end == size).then(Hasher::new),
+        _permit: permit,
+    };
+    let stream = stream::try_unfold(cursor, |cursor| async move {
+        if cursor.position == cursor.end {
+            return Ok::<_, io::Error>(None);
+        }
+        let item = tokio::task::spawn_blocking(move || cursor.next())
+            .await
+            .map_err(io::Error::other)??;
+        Ok(Some(item))
+    });
+    response
+        .header(header::CONTENT_LENGTH, end - position)
+        .body(Body::from_stream(stream))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub async fn view(args: ViewArgs) -> Result<()> {
+    let workspace = Workspace::open_read_only()?;
+    let path = workspace.path(&args.file)?;
+    let repo = workspace.repo;
+    let commit = repo.find_revision(&args.source)?;
+    let entry = repo
+        .manifest_of(&commit)?
+        .remove(&path)
+        .context("file not found in selected revision")?;
+    let map = repo.content_map(&entry)?;
+    if map.size() == 0 && entry.content_hash != Hasher::hash(&[]) {
+        anyhow::bail!("invalid empty file");
+    }
+    let view = Arc::new(FileView {
+        repo,
+        map,
+        expected: entry.content_hash,
+        kind: content_type(&path),
+        permits: Arc::new(Semaphore::new(8)),
+    });
+    // A new unguessable path per invocation. Only a safe extension is echoed
+    // in the URL so readers can determine the format without leaking names.
+    let extension = path
+        .rsplit_once('.')
+        .map(|(_, suffix)| suffix)
+        .filter(|ext| {
+            !ext.is_empty() && ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .unwrap_or("bin");
+    let route = format!("/{}/media.{extension}", uuid::Uuid::new_v4().simple());
+    let router = Router::new().route(&route, get(get_file)).with_state(view);
+    let socket = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await?;
+    println!("http://{}{}", socket.local_addr()?, route);
+    io::stdout().flush()?;
+    eprintln!(
+        "Read-only view of {commit}, {} bytes. Keep this URL private. Stop with Ctrl+C.",
+        entry.size
+    );
+    axum::serve(socket, router).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interval;
+
+    #[test]
+    fn valid_http_ranges_include_suffixes_and_large_offsets() {
+        let size = 1_000_000_000_000;
+        assert_eq!(interval("bytes=0-0", size), Some((0, 1)));
+        assert_eq!(interval("bytes=999999999990-", size), Some((size - 10, size)));
+        assert_eq!(interval("bytes=-17", size), Some((size - 17, size)));
+        assert_eq!(interval("bytes=-17", 8), Some((0, 8)));
+        assert_eq!(interval("bytes=5-18446744073709551615", 8), Some((5, 8)));
+        for bad in [
+            "bytes=109-",
+            "bytes=-0",
+            "bytes=-",
+            "bytes=4-3",
+            "bytes=1-2,4-5",
+            "bytes=+1-",
+            "bytes=a-",
+            "items=1-2",
+        ] {
+            assert_eq!(interval(bad, 100), None);
+        }
+        assert_eq!(interval("bytes=0-", 0), None);
+    }
+}

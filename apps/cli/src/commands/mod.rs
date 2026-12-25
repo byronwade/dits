@@ -25,6 +25,7 @@ pub mod media_edit;
 pub mod roundtrip;
 pub mod shortlog;
 pub mod stream_demo;
+pub mod view;
 
 // Re-export all command functions
 pub use core::*;

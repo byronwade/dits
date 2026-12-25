@@ -49,6 +49,9 @@ enum Commands {
     /// Stream a recorded file or byte range without checking it out
     Cat(commands::media_edit::CatArgs),
 
+    /// Serve one seekable file from a pinned revision on loopback
+    View(commands::view::ViewArgs),
+
     /// Add files to the staging area
     Add {
         /// Files or directories to add
@@ -1133,6 +1136,7 @@ async fn main() {
         Commands::Add { .. } => "add",
         Commands::Edit(_) => "edit",
         Commands::Cat(_) => "cat",
+        Commands::View(_) => "view",
         Commands::Status => "status",
         Commands::Commit { .. } => "commit",
         Commands::Log { .. } => "log",
@@ -1236,6 +1240,7 @@ async fn main() {
         Commands::Add { files } => commands::add(&files),
         Commands::Edit(args) => commands::media_edit::edit(args),
         Commands::Cat(args) => commands::media_edit::cat(args),
+        Commands::View(args) => commands::view::view(args).await,
         Commands::Status => commands::status(),
         Commands::Commit { message } => commands::commit(message.as_deref()),
         Commands::Log(args) => commands::log(&args),

@@ -22,6 +22,13 @@ from common import ROOT, hardware, increase, objects, run, save
 
 class Meter(BaseRequestHandler):
     def handle(self):
+        try:
+            self.forward()
+        except (BrokenPipeError, ConnectionResetError):
+            # Readers can stop a stream after the desired frame.
+            pass
+
+    def forward(self):
         with socket.create_connection(self.server.backend, timeout=5) as backend:
             backend.settimeout(None)
             sockets = [self.request, backend]

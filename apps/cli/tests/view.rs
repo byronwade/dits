@@ -1,0 +1,110 @@
+//! Exercise the public localhost reader against a recorded edit.
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+use dits::store::Repository;
+use dits_core::recipe::{Edit, Transform};
+use reqwest::{header, StatusCode};
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn reads_only_the_pinned_revision_and_validates_ranges_and_etags() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = Repository::init(root).unwrap();
+    let file = "camera.raw";
+    let master = (0..4096u32).map(|n| (n % 256) as u8).collect::<Vec<_>>();
+    fs::write(root.join(file), &master).unwrap();
+    repo.add(file).unwrap();
+    let base = repo.commit("master").unwrap();
+    let mut edit = Edit::source(base.manifest, file.into(), master.len() as u64);
+    edit.transform = Transform::Add { delta: 8, period: 4, active: 3 };
+    let (_, entry) = repo.commit_edit(base.hash, "grade", edit, "look").unwrap();
+    let expected = master
+        .iter()
+        .enumerate()
+        .map(|(i, b)| if i % 4 == 3 { *b } else { b.saturating_add(8) })
+        .collect::<Vec<_>>();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_dits"))
+            .current_dir(root)
+            .args(["view", file, "-s", "grade"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let pipe = server.0.stdout.take().unwrap();
+    let output = tokio::task::spawn_blocking(move || BufReader::new(pipe).lines().next());
+    let url = tokio::time::timeout(Duration::from_secs(12), output)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"));
+    assert!(!url.contains("camera"));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let resp = client.head(&url).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[header::CONTENT_LENGTH], "4096");
+    assert_eq!(resp.headers()[header::ACCEPT_RANGES], "bytes");
+    let tag = format!("\"{}\"", entry.content_hash);
+    assert_eq!(resp.headers()[header::ETAG], tag);
+    assert!(resp.bytes().await.unwrap().is_empty());
+    let resp = client
+        .get(&url)
+        .header(header::RANGE, "bytes=7-15")
+        .header(header::IF_RANGE, tag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp.headers()[header::CONTENT_RANGE], "bytes 7-15/4096");
+    assert_eq!(resp.bytes().await.unwrap()[..], expected[7..16]);
+    let resp = client
+        .get(&url)
+        .header(header::RANGE, "bytes=4096-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(resp.headers()[header::CONTENT_RANGE], "bytes */4096");
+    let resp = client
+        .get(&url)
+        .header(header::RANGE, "bytes=-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.bytes().await.unwrap()[..], expected[4087..]);
+    let resp = client
+        .get(&url)
+        .header(header::RANGE, "bytes=-9")
+        .header(header::IF_RANGE, "\"stale\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.bytes().await.unwrap()[..], expected);
+    let other = reqwest::Url::parse(&url)
+        .unwrap()
+        .join("/.dits/HEAD")
+        .unwrap();
+    assert_eq!(client.get(other).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(fs::read(root.join(file)).unwrap(), master);
+}
