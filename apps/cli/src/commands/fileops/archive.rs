@@ -1,12 +1,11 @@
 //! Archive command - Create archives from repository content.
 
 use std::{
-    fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::{
     store::Repository,
@@ -109,157 +108,102 @@ impl ArchivePaths {
         validate_repo_relative_path(&member).map_err(|reason| {
             anyhow::anyhow!("Unsafe archive member path '{}': {}", member, reason)
         })?;
+        anyhow::ensure!(
+            crate::util::metadata_component(&member).is_none(),
+            "unsafe archive path: {member}"
+        );
         Ok(member)
     }
 }
 
-/// Create an archive from repository content
+/// Stream a recorded snapshot. The output is never a source, and no partial
+/// or unverified archive becomes visible under the requested name.
 pub fn archive(options: &ArchiveOptions) -> Result<PathBuf> {
-    let repo = Repository::open(Path::new(".")).context("Not in a dits repository")?;
-
-    // Validate names before creating or truncating the output file.
-    let archive_paths = ArchivePaths::from_options(options)?;
-
-    // Resolve the tree-ish to a commit (handles HEAD, HEAD~N, branches, tags,
-    // and full/short hashes — resolve_ref alone does not understand the HEAD
-    // symbolic ref).
-    let commit_hash = repo
-        .resolve_revision(&options.tree_ish)?
-        .with_context(|| format!("Cannot resolve '{}' to a commit", options.tree_ish))?;
-
-    let commit = repo.load_commit(&commit_hash)?;
-    let manifest = repo.load_manifest(&commit.manifest)?;
-
-    // Resolve every selected source and member name before touching the output
-    // file. Besides clearer errors, this prevents a late symlink escape from
-    // leaving behind a partially written archive.
-    for (path, _) in manifest.iter() {
-        if archive_paths.includes(path) {
-            archive_paths.member_path(path)?;
-            repo.resolve_worktree_path(path)?;
-        }
+    let workspace = crate::commands::workspace::Workspace::open_read_only()?;
+    let repo = &workspace.repo;
+    let mut selected = ArchivePaths::from_options(options)?;
+    selected.selectors = workspace.paths(&options.paths)?;
+    let tree = repo.manifest_of(&repo.find_revision(&options.tree_ish)?)?;
+    let output = options.output.clone().unwrap_or_else(|| {
+        PathBuf::from(format!(
+            "{}{}",
+            options.tree_ish.replace('/', "-"),
+            options.format.extension()
+        ))
+    });
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    anyhow::ensure!(
+        !parent.starts_with(repo.dits_dir()),
+        "cannot create an archive inside repository metadata"
+    );
+    anyhow::ensure!(output.symlink_metadata().is_err(), "refusing to replace {}", output.display());
+    for selector in &selected.selectors {
+        anyhow::ensure!(
+            tree.paths()
+                .any(|p| crate::util::path_is_within(p, selector)),
+            "no recorded files match '{selector}'"
+        );
     }
-
-    // Determine output path
-    let output_path = match &options.output {
-        Some(p) => p.clone(),
-        None => {
-            let name =
-                format!("{}{}", options.tree_ish.replace('/', "-"), options.format.extension());
-            PathBuf::from(name)
-        },
-    };
-
-    // Create archive
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = BufWriter::new(temp.as_file_mut());
     match options.format {
-        ArchiveFormat::Zip => create_zip_archive(&repo, &manifest, &archive_paths, &output_path)?,
-        ArchiveFormat::Tar => {
-            create_tar_archive(&repo, &manifest, &archive_paths, &output_path, false)?
+        ArchiveFormat::Zip => {
+            use zip::{write::SimpleFileOptions, ZipWriter};
+            let mut zip = ZipWriter::new(&mut file);
+            for (path, entry) in tree.iter().filter(|(p, _)| selected.includes(p)) {
+                let options = SimpleFileOptions::default()
+                    .large_file(entry.size >= u32::MAX as u64)
+                    .unix_permissions(mode(entry));
+                zip.start_file(selected.member_path(path)?, options)?;
+                let mut reader = repo.open_entry(entry)?;
+                std::io::copy(&mut reader, &mut zip)?;
+                reader.verify_to_end()?;
+            }
+            zip.finish()?;
         },
+        ArchiveFormat::Tar => write_tar(repo, &tree, &selected, &mut file)?,
         ArchiveFormat::TarGz => {
-            create_tar_archive(&repo, &manifest, &archive_paths, &output_path, true)?
+            let mut encoder =
+                flate2::write::GzEncoder::new(&mut file, flate2::Compression::default());
+            write_tar(repo, &tree, &selected, &mut encoder)?;
+            encoder.finish()?;
         },
     }
-
-    println!("Created archive: {}", output_path.display());
-    Ok(output_path)
+    file.flush()?;
+    drop(file);
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(&output).map_err(|e| e.error)?;
+    println!("Created archive: {}", output.display());
+    Ok(output)
 }
 
-fn create_zip_archive(
-    repo: &Repository,
-    manifest: &crate::core::Manifest,
-    archive_paths: &ArchivePaths,
-    output_path: &Path,
-) -> Result<()> {
-    use zip::{write::SimpleFileOptions, ZipWriter};
-
-    let file = File::create(output_path)?;
-    let mut zip = ZipWriter::new(BufWriter::new(file));
-
-    let zip_options =
-        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
-    for (path, _entry) in manifest.iter() {
-        if !archive_paths.includes(path) {
-            continue;
-        }
-
-        let archive_path = archive_paths.member_path(path)?;
-
-        // Read file content from disk
-        let file_path = repo.resolve_worktree_path(path)?;
-        if !file_path.exists() {
-            continue; // Skip files not in working tree
-        }
-        let content = fs::read(&file_path)?;
-
-        // Add to zip
-        zip.start_file(&archive_path, zip_options)?;
-        zip.write_all(&content)?;
-    }
-
-    zip.finish()?;
-    Ok(())
-}
-
-fn create_tar_archive(
-    repo: &Repository,
-    manifest: &crate::core::Manifest,
-    archive_paths: &ArchivePaths,
-    output_path: &Path,
-    compress: bool,
-) -> Result<()> {
-    let file = File::create(output_path)?;
-
-    if compress {
-        let encoder =
-            flate2::write::GzEncoder::new(BufWriter::new(file), flate2::Compression::default());
-        write_tar(repo, manifest, archive_paths, encoder)?;
+fn mode(entry: &crate::core::ManifestEntry) -> u32 {
+    if entry.mode == crate::core::FileMode::Executable {
+        0o755
     } else {
-        write_tar(repo, manifest, archive_paths, BufWriter::new(file))?;
+        0o644
     }
-
-    Ok(())
 }
 
 fn write_tar<W: Write>(
     repo: &Repository,
-    manifest: &crate::core::Manifest,
-    archive_paths: &ArchivePaths,
+    tree: &crate::core::Manifest,
+    selected: &ArchivePaths,
     writer: W,
 ) -> Result<()> {
     let mut tar = tar::Builder::new(writer);
-
-    for (path, entry) in manifest.iter() {
-        if !archive_paths.includes(path) {
-            continue;
-        }
-
-        let archive_path = archive_paths.member_path(path)?;
-
-        // Read file content from disk
-        let file_path = repo.resolve_worktree_path(path)?;
-        if !file_path.exists() {
-            continue; // Skip files not in working tree
-        }
-        let content = fs::read(&file_path)?;
-
-        // Create header
+    for (path, entry) in tree.iter().filter(|(p, _)| selected.includes(p)) {
         let mut header = tar::Header::new_gnu();
-        header.set_path(&archive_path)?;
-        header.set_size(content.len() as u64);
-        let mode = match entry.mode {
-            crate::core::FileMode::Regular => 0o644,
-            crate::core::FileMode::Executable => 0o755,
-            crate::core::FileMode::Symlink => 0o777,
-        };
-        header.set_mode(mode);
-        header.set_cksum();
-
-        // Add to tar
-        tar.append(&header, content.as_slice())?;
+        header.set_size(entry.size);
+        header.set_mode(mode(entry));
+        let mut reader = repo.open_entry(entry)?;
+        tar.append_data(&mut header, selected.member_path(path)?, &mut reader)?;
+        reader.verify_to_end()?;
     }
-
     tar.finish()?;
     Ok(())
 }

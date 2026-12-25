@@ -157,3 +157,76 @@ fn proxy_checkout_exports_a_verified_isolated_view_without_switching() {
     assert_eq!(p.head(), head);
     assert_eq!(p.read(".dits/index"), index);
 }
+
+#[test]
+fn sparse_changes_preserve_local_work_and_rehydrate_from_the_index() {
+    let p = Project::new();
+    p.commit_file("a/cut.txt", "v1", "text");
+    p.commit_file("b/master.mov", "recorded", "media");
+    p.write("b/master.mov", "edit");
+    p.fails(&["sparse-checkout", "set", "--cone", "a"]);
+    assert_eq!(p.read("b/master.mov"), "edit");
+    assert!(!p.exists(".dits/info/sparse-checkout"));
+    p.ok(&["add", "b"]);
+    p.fails(&["sparse-checkout", "set", "--cone", "a"]);
+    p.ok(&["commit", "-m", "edited"]);
+    p.ok(&["sparse-checkout", "set", "--cone", "a"]);
+    p.assert_clean();
+    assert!(p.exists("a/cut.txt") && !p.exists("b/master.mov"));
+    p.fails(&["sparse-checkout", "set", "["]);
+    p.write("a/cut.txt", "v2");
+    p.ok(&["add", "."]);
+    p.ok(&["commit", "-m", "only text"]);
+    p.ok(&["sparse-checkout", "add", "--cone", "b"]);
+    assert_eq!(p.read("b/master.mov"), "edit");
+    p.ok(&["sparse-checkout", "set", "*.mov"]);
+    assert!(!p.exists("a/cut.txt"));
+    p.ok(&["sparse-checkout", "disable"]);
+    assert_eq!(p.read("a/cut.txt"), "v2");
+    p.assert_clean();
+}
+
+#[test]
+fn archives_are_complete_verified_snapshots_and_never_overwrite() {
+    use std::io::{Cursor, Read};
+    let p = Project::new();
+    p.commit_file("a/cut.txt", "v1", "text");
+    p.commit_file("b/master.mov", "recorded", "media");
+    p.commit_file("a/cut.txt", "v2", "new");
+    p.write("a/cut.txt", "unsaved");
+    fs::remove_file(p.path("b/master.mov")).unwrap();
+    for kind in ["tar", "tar.gz", "zip"] {
+        p.ok(&["archive", "HEAD~1", "--format", kind, "-o", kind]);
+        p.fails(&["archive", "--format", kind, "-o", "a/cut.txt"]);
+        assert_eq!(p.read("a/cut.txt"), "unsaved");
+        let data = fs::read(p.path(kind)).unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        if kind == "zip" {
+            let mut zip = zip::ZipArchive::new(Cursor::new(data)).unwrap();
+            for i in 0..zip.len() {
+                let mut item = zip.by_index(i).unwrap();
+                let mut text = String::new();
+                item.read_to_string(&mut text).unwrap();
+                files.insert(item.name().to_string(), text);
+            }
+        } else {
+            let raw: Box<dyn Read> = if kind == "tar" {
+                Box::new(Cursor::new(data))
+            } else {
+                Box::new(flate2::read::GzDecoder::new(Cursor::new(data)))
+            };
+            for item in tar::Archive::new(raw).entries().unwrap() {
+                let mut item = item.unwrap();
+                let mut text = String::new();
+                item.read_to_string(&mut text).unwrap();
+                files.insert(item.path().unwrap().to_string_lossy().into_owned(), text);
+            }
+        }
+        assert_eq!(files["a/cut.txt"], "v1");
+        assert_eq!(files["b/master.mov"], "recorded");
+    }
+    let hash = Hasher::hash(b"recorded");
+    fs::write(p.path(".dits/objects/chunks").join(hash.object_path()), b"corrupt!").unwrap();
+    p.fails(&["archive", "-o", "bad.tgz"]);
+    assert!(!p.exists("bad.tgz"));
+}

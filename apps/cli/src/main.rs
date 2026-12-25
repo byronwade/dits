@@ -1491,7 +1491,7 @@ async fn main() {
         Commands::SparseCheckout { action, patterns, cone } => match action.as_str() {
             "init" => commands::sparse_checkout::init(cone),
             "set" => commands::sparse_checkout::set(&patterns, cone),
-            "add" => commands::sparse_checkout::add(&patterns),
+            "add" => commands::sparse_checkout::add(&patterns, cone),
             "list" => commands::sparse_checkout::list().map(|patterns| {
                 for p in patterns {
                     println!("{}", p);

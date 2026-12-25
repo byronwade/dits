@@ -251,30 +251,30 @@ impl std::fmt::Display for IndexDecodeError {
 /// A Dits repository.
 pub struct Repository {
     /// Working directory (where files are).
-    work_dir:        PathBuf,
+    work_dir:          PathBuf,
     /// .dits directory, shared by all working trees.
-    dits_dir:        PathBuf,
+    dits_dir:          PathBuf,
     /// Where this working tree keeps its own `HEAD`, index, and unfinished
     /// operation. The same as `dits_dir` for the main working tree.
-    state_dir:       PathBuf,
+    state_dir:         PathBuf,
     /// Object store (for binary/chunked files).
-    objects:         ObjectStore,
+    objects:           ObjectStore,
     /// Reference store.
-    refs:            RefStore,
+    refs:              RefStore,
     /// Ignore pattern matcher.
-    ignore:          IgnoreMatcher,
+    ignore:            IgnoreMatcher,
     /// Repository configuration.
-    config:          Config,
+    config:            Config,
     /// Git text engine for text files (Phase 3.6), or why it is unavailable.
-    git_engine:      Result<GitTextEngine, String>,
+    git_engine:        Result<GitTextEngine, String>,
     /// File classifier for storage strategy selection (Phase 3.6).
-    file_classifier: FileClassifier,
+    file_classifier:   FileClassifier,
     /// Cached index for performance (Phase 6 optimization).
-    index_cache:     Mutex<Option<CachedIndex>>,
+    index_cache:       Mutex<Option<CachedIndex>>,
     /// Exclusive access for operations that change the repository.
-    lock_slot:       LockSlot,
+    lock_slot:         LockSlot,
     /// Tracked files that belong in the working tree, if restricted.
-    sparse:          Option<SparseSelection>,
+    pub(super) sparse: Option<SparseSelection>,
 }
 
 impl Repository {

@@ -85,6 +85,17 @@ impl IgnoreMatcher {
         Ok(matcher)
     }
 
+    pub(crate) fn checked_patterns(patterns: &str) -> io::Result<Self> {
+        let (matcher, problems) = Self::parse(patterns, Path::new(""));
+        if !problems.is_empty() {
+            return Err(io::Error::other(format!(
+                "invalid sparse patterns: {}",
+                problems.join(", ")
+            )));
+        }
+        Ok(matcher)
+    }
+
     /// Create a matcher from pattern text that does not come from
     /// `.ditsignore`. Paths are interpreted relative to the repository root.
     pub(crate) fn from_patterns(patterns: &str) -> Self {
