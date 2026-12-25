@@ -10,6 +10,7 @@
 
 mod atomic;
 mod clean;
+mod delta;
 mod git_engine;
 mod ingest;
 pub mod locks;
@@ -19,6 +20,7 @@ mod objects;
 mod operation;
 mod reachability;
 mod reader;
+mod recipe;
 pub mod reflog;
 mod refs;
 pub mod remote;

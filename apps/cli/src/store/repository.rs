@@ -769,7 +769,7 @@ impl Repository {
         // the originals are still in the working tree.
         for entry in index.entries.values() {
             if !matches!(entry.status, FileStatus::Unchanged | FileStatus::Deleted) {
-                self.check_restorable(&entry.to_manifest_entry())?;
+                self.materialize(&entry.to_manifest_entry(), &mut super::VerifyOnly)?;
             }
         }
         let manifest = staged_tree(&index);
@@ -1274,6 +1274,8 @@ pub struct AddFailure {
 #[derive(Debug, Default)]
 pub struct AddResult {
     pub files_staged:     usize,
+    pub recipe_files:     usize,
+    pub recipe_bytes:     u64,
     /// Tracked files whose deletion was staged.
     pub files_deleted:    usize,
     /// Newly staged files removed from the index after disappearing before a
@@ -1297,6 +1299,8 @@ impl AddResult {
     /// Add the counts of another result.
     pub fn include(&mut self, other: &Self) {
         self.files_staged += other.files_staged;
+        self.recipe_files += other.recipe_files;
+        self.recipe_bytes += other.recipe_bytes;
         self.files_deleted += other.files_deleted;
         self.files_unstaged += other.files_unstaged;
         self.files_ignored += other.files_ignored;

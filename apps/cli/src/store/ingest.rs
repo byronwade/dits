@@ -66,6 +66,7 @@ enum Change {
 struct Staging<'a> {
     index:   &'a Index,
     head:    &'a Manifest,
+    head_id: Option<Hash>,
     changes: BTreeMap<String, Change>,
 }
 
@@ -158,6 +159,16 @@ impl Repository {
         Ok(outcomes)
     }
 
+    fn delta_base(&self) -> Result<(Option<Hash>, Manifest), RepoError> {
+        match self.head()? {
+            Some(hash) => {
+                let id = self.load_commit(&hash)?.manifest;
+                Ok((Some(id), self.load_manifest(&id)?))
+            },
+            None => Ok((None, Manifest::new())),
+        }
+    }
+
     /// Read and store the content of what is to be added, without changing the
     /// index.
     #[allow(clippy::type_complexity)]
@@ -166,7 +177,7 @@ impl Repository {
         prepared: Vec<Result<(String, PathBuf), RepoError>>,
     ) -> Result<(Vec<Added>, Vec<Result<AddResult, RepoError>>), RepoError> {
         let index = self.load_index()?;
-        let head = self.head_tree()?;
+        let (head_id, head) = self.delta_base()?;
         let mut cache = StatCache::load(self.state_dir());
         let mut added = Vec::new();
         let mut outcomes = Vec::with_capacity(prepared.len());
@@ -174,7 +185,7 @@ impl Repository {
             let outcome = prepared.and_then(|(path, full_path)| {
                 let mut result = AddResult::default();
                 let mut staging =
-                    Staging { index: &index, head: &head, changes: BTreeMap::new() };
+                    Staging { index: &index, head: &head, head_id, changes: BTreeMap::new() };
                 self.stage_path(&mut staging, &path, &full_path, &mut cache, &mut result)?;
                 added.push(Added {
                     scope:    path,
@@ -245,10 +256,10 @@ impl Repository {
     /// staged.
     pub(crate) fn snapshot_tracked(&self) -> Result<Manifest, RepoError> {
         let index = self.load_index()?;
-        let head = self.head_tree()?;
+        let (head_id, head) = self.delta_base()?;
         let mut cache = StatCache::load(self.state_dir());
         let mut result = AddResult::default();
-        let mut staging = Staging { index: &index, head: &head, changes: BTreeMap::new() };
+        let mut staging = Staging { index: &index, head: &head, head_id, changes: BTreeMap::new() };
         for path in staging.paths_in_scope(".") {
             if staging.get(&path).is_none() || self.is_left_out(&path)? {
                 continue;
@@ -513,7 +524,24 @@ impl Repository {
             }
         }
 
-        let stored = self.store_content(path, full_path, &before, result)?;
+        let mut compact = match (staging.head_id, staging.head.get(path)) {
+            (Some(id), Some(base)) => self.try_delta(id, base, full_path, before.len(), result)?,
+            _ => None,
+        };
+        if compact.is_none() && before.len() >= super::delta::LARGE_ORIGINAL {
+            compact = Some(self.store_large(path, full_path, before.len(), result)?);
+        }
+        let stored = match compact {
+            Some(entry) => StoredContent {
+                content_hash: entry.content_hash,
+                size:         entry.size,
+                chunks:       entry.chunks,
+                mp4_metadata: entry.mp4_metadata,
+                storage:      entry.storage,
+                git_oid:      entry.git_oid,
+            },
+            None => self.store_content(path, full_path, &before, result)?,
+        };
         let after = fs::metadata(full_path)?;
         ensure_unchanged(path, &before, &after, stored.size)?;
         cache.remember(path, &after, stored.content_hash);

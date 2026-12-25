@@ -39,6 +39,8 @@ pub enum StorageStrategy {
     ///
     /// Uses Git for XML/JSON metadata and Dits for embedded binary payload.
     Hybrid,
+    /// Exact recipe. A single chunk holds the versioned replay program.
+    RecipeV1,
 }
 
 impl StorageStrategy {
@@ -48,6 +50,7 @@ impl StorageStrategy {
             StorageStrategy::GitText => "Git (text)",
             StorageStrategy::DitsChunk => "Dits (binary)",
             StorageStrategy::Hybrid => "Hybrid (Git+Dits)",
+            StorageStrategy::RecipeV1 => "Dits (exact recipe v1)",
         }
     }
 
@@ -57,6 +60,7 @@ impl StorageStrategy {
             StorageStrategy::GitText => "text",
             StorageStrategy::DitsChunk => "binary",
             StorageStrategy::Hybrid => "hybrid",
+            StorageStrategy::RecipeV1 => "recipe-v1",
         }
     }
 

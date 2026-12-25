@@ -7,6 +7,8 @@
 
 use std::{collections::HashSet, fmt::Display, path::Path};
 
+use dits_core::recipe::Recipe;
+
 use super::{
     objects::ObjectType,
     operation::Operation,
@@ -14,7 +16,7 @@ use super::{
     refs::RefStore,
     repository::{RepoError, Repository},
 };
-use crate::core::{Hash, Manifest, ManifestEntry};
+use crate::core::{Hash, Manifest, ManifestEntry, StorageStrategy};
 
 /// Objects that something refers to, directly or indirectly.
 #[derive(Debug, Default)]
@@ -52,7 +54,24 @@ impl Reachable {
     }
 
     /// Keep everything that one recorded file consists of.
-    pub fn include_entry(&mut self, entry: &ManifestEntry) {
+    fn include_entry(&mut self, repo: &Repository, entry: &ManifestEntry, trees: &mut Vec<Hash>) {
+        if entry.storage == StorageStrategy::RecipeV1 {
+            let result = repo.recipe(entry);
+            match self
+                .note(format!("recipe for {}", entry.path), result)
+                .flatten()
+            {
+                Some(Recipe::Blocks(blocks)) => {
+                    self.chunks.extend(blocks.into_iter().map(|b| b.hash))
+                },
+                Some(Recipe::Edit(edit)) => {
+                    trees.push(edit.manifest);
+                    self.note(format!("input for {}", entry.path), repo.check_structure(entry));
+                },
+                None => {},
+            }
+        }
+
         self.chunks
             .extend(entry.chunks.iter().map(|chunk| chunk.hash));
         self.texts.extend(entry.git_oid.clone());
@@ -64,10 +83,10 @@ impl Reachable {
         }
     }
 
-    fn include_tree(&mut self, tree: &Manifest) {
+    fn include_tree(&mut self, repo: &Repository, tree: &Manifest, trees: &mut Vec<Hash>) {
         tree.entries
             .values()
-            .for_each(|entry| self.include_entry(entry));
+            .for_each(|entry| self.include_entry(repo, entry, trees));
     }
 
     fn note<T, E: Display>(&mut self, what: impl Display, result: Result<T, E>) -> Option<T> {
@@ -133,11 +152,11 @@ impl Repository {
                 }
             }
         }
-        for hash in trees {
+        while let Some(hash) = trees.pop() {
             if found.manifests.insert(hash) {
                 let tree = self.load_manifest(&hash);
                 if let Some(tree) = found.note(format!("manifest {}", hash.short()), tree) {
-                    found.include_tree(&tree);
+                    found.include_tree(self, &tree, &mut trees);
                 }
             }
         }
@@ -168,7 +187,7 @@ impl Repository {
         if let Some(index) = found.note(place("index"), index).flatten() {
             commits.extend(index.base_commit);
             for entry in index.entries.values() {
-                found.include_entry(&entry.to_manifest_entry());
+                found.include_entry(self, &entry.to_manifest_entry(), trees);
             }
         }
 
@@ -183,7 +202,7 @@ impl Repository {
             trees.push(operation.tree);
             for conflict in operation.conflicts.values() {
                 for version in conflict.ours.iter().chain(&conflict.theirs) {
-                    found.include_entry(version);
+                    found.include_entry(self, version, trees);
                 }
             }
         }

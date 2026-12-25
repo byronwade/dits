@@ -1,0 +1,437 @@
+//! Exact byte recipes, version 1. A recipe describes how to reproduce bytes.
+//! The containing manifest supplies their required length and BLAKE3 digest.
+//! No codec, floating point, filesystem or external process is part of replay.
+
+use crate::Hash;
+
+const MAGIC: &[u8] = b"DITSRCP\x01";
+pub const MAX_LOGICAL: u64 = 16 << 40;
+pub const MAX_RECIPE: usize = 48 << 20;
+pub const MAX_BLOCKS: usize = 1 << 20;
+pub const MAX_BLOCK_SIZE: u32 = 16 << 20;
+pub const MAX_PATCHES: usize = 1 << 18;
+pub const MAX_LITERAL: usize = 8 << 20;
+pub const MAX_DEPTH: usize = 12;
+const MAX_PATH: usize = 4096;
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+/// Adjacent equal full blocks occupy a single record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub hash: Hash,
+    pub size: u32,
+    pub count: u32,
+}
+
+/// A transformation applied before any literal corrections. The period and
+/// active interval are in bytes, starting at zero in the selected range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transform {
+    Identity,
+    Add {
+        delta: i16,
+        period: u64,
+        active: u64,
+    },
+    Tables(Vec<[u8; 256]>),
+    /// Signed 16-bit little-endian samples. Q16 gain, round half up, saturate.
+    Gain(i32),
+}
+
+impl Transform {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Add {
+                delta,
+                period,
+                active,
+            } if *delta == 0
+                || !(-255..=255).contains(delta)
+                || *active == 0
+                || active > period
+                || *period > MAX_LOGICAL
+                || (period == active && *period != 1) =>
+            {
+                Err("invalid brightness interval or offset")
+            }
+            Self::Tables(tables) if !(1..=4).contains(&tables.len()) => Err("invalid table count"),
+            Self::Gain(q) if !(-16 * 65536..=16 * 65536).contains(q) => Err("gain out of range"),
+            _ => Ok(()),
+        }
+    }
+
+    /// Transform a contiguous range. PCM ranges must start and end on a sample.
+    pub fn apply(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        self.validate()?;
+        match self {
+            Self::Identity => {}
+            Self::Add {
+                delta,
+                period,
+                active,
+            } => {
+                let adjust = |slice: &mut [u8]| {
+                    if *delta >= 0 {
+                        for b in slice {
+                            *b = b.saturating_add(*delta as u8);
+                        }
+                    } else {
+                        for b in slice {
+                            *b = b.saturating_sub((-delta) as u8);
+                        }
+                    }
+                };
+                if period == active {
+                    adjust(bytes);
+                } else if *period == 4 && *active == 3 {
+                    for (i, b) in bytes.iter_mut().enumerate() {
+                        if ((offset as usize & 3) + i) & 3 != 3 {
+                            *b = (i16::from(*b) + delta).clamp(0, 255) as u8;
+                        }
+                    }
+                } else {
+                    let mut pos = offset % period;
+                    let mut remaining = bytes;
+                    while !remaining.is_empty() {
+                        let n = (period - pos).min(remaining.len() as u64) as usize;
+                        let (frame, tail) = remaining.split_at_mut(n);
+                        adjust(&mut frame[..active.saturating_sub(pos).min(n as u64) as usize]);
+                        remaining = tail;
+                        pos = 0;
+                    }
+                }
+            }
+            Self::Tables(tables) => {
+                let mut lane = (offset % tables.len() as u64) as usize;
+                for b in bytes {
+                    *b = tables[lane][*b as usize];
+                    lane += 1;
+                    if lane == tables.len() {
+                        lane = 0;
+                    }
+                }
+            }
+            Self::Gain(q) => {
+                if offset & 1 != 0 || bytes.len() & 1 != 0 {
+                    return Err("unaligned PCM range");
+                }
+                for pair in bytes.chunks_exact_mut(2) {
+                    let sample = i16::from_le_bytes([pair[0], pair[1]]);
+                    let value = (i64::from(sample) * i64::from(*q) + 32768) >> 16;
+                    pair.copy_from_slice(&(value.clamp(-32768, 32767) as i16).to_le_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Coordinates refer to the predicted sequence before replacement. Ordinary
+/// corrections keep their size. A single splice can insert or remove bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Patch {
+    pub at: u64,
+    pub remove: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub manifest: Hash,
+    pub path: String,
+    pub start: u64,
+    pub length: u64,
+    pub repeat: u64,
+    pub transform: Transform,
+    pub patches: Vec<Patch>,
+}
+
+impl Edit {
+    pub fn source(manifest: Hash, path: String, length: u64) -> Self {
+        Self {
+            manifest,
+            path,
+            start: 0,
+            length,
+            repeat: 1,
+            transform: Transform::Identity,
+            patches: Vec::new(),
+        }
+    }
+
+    pub fn output_size(&self) -> Result<u64> {
+        if self.path.is_empty() || self.path.len() > MAX_PATH {
+            return Err("invalid base path length");
+        }
+        self.transform.validate()?;
+        let valid = |size: &u64| *size <= MAX_LOGICAL;
+        self.start
+            .checked_add(self.length)
+            .filter(valid)
+            .ok_or("invalid source range")?;
+        if self.length == 0 || self.repeat == 0 {
+            return Err("empty or zero-repeat source");
+        }
+        let predicted = self
+            .length
+            .checked_mul(self.repeat)
+            .filter(valid)
+            .ok_or("invalid repeat length")?;
+        if matches!(self.transform, Transform::Gain(_)) && (self.start | self.length) & 1 != 0 {
+            return Err("unaligned PCM source");
+        }
+        if self.patches.len() > MAX_PATCHES {
+            return Err("too many corrections");
+        }
+        let mut pos = 0;
+        let mut literals = 0;
+        let mut size = predicted;
+        for (i, p) in self.patches.iter().enumerate() {
+            if p.at < pos || (i > 0 && p.at == pos) || (p.remove == 0 && p.data.is_empty()) {
+                return Err("invalid or overlapping corrections");
+            }
+            pos =
+                p.at.checked_add(p.remove)
+                    .filter(|end| *end <= predicted)
+                    .ok_or("correction outside source")?;
+            literals += p.data.len();
+            if literals > MAX_LITERAL {
+                return Err("too many literal bytes");
+            }
+            if p.remove != p.data.len() as u64 {
+                if self.patches.len() != 1 {
+                    return Err("multiple length-changing splices");
+                }
+                size = predicted - p.remove + p.data.len() as u64;
+            }
+        }
+        if size > MAX_LOGICAL {
+            return Err("output is too large");
+        }
+        Ok(size)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recipe {
+    Blocks(Vec<Block>),
+    Edit(Edit),
+}
+
+impl Recipe {
+    pub fn output_size(&self) -> Result<u64> {
+        match self {
+            Self::Edit(edit) => edit.output_size(),
+            Self::Blocks(blocks) => {
+                if blocks.is_empty() || blocks.len() > MAX_BLOCKS {
+                    return Err("invalid block count");
+                }
+                let mut size = 0u64;
+                let mut previous = None;
+                for block in blocks {
+                    if block.count == 0
+                        || block.size == 0
+                        || block.size > MAX_BLOCK_SIZE
+                        || previous == Some((block.hash, block.size))
+                    {
+                        return Err("invalid or unmerged block run");
+                    }
+                    previous = Some((block.hash, block.size));
+                    size = size
+                        .checked_add(u64::from(block.count) * u64::from(block.size))
+                        .filter(|size| *size <= MAX_LOGICAL)
+                        .ok_or("block list too large")?;
+                }
+                Ok(size)
+            }
+        }
+    }
+
+    /// Integers are little endian except for the unsigned, shortest-form
+    /// LEB128 correction triples. No implicit padding or optional trailing data.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.output_size()?;
+        let mut out = MAGIC.to_vec();
+        match self {
+            Self::Blocks(blocks) => {
+                out.push(1);
+                out.extend((blocks.len() as u32).to_le_bytes());
+                for b in blocks {
+                    out.extend(b.hash.as_bytes());
+                    out.extend(b.size.to_le_bytes());
+                    out.extend(b.count.to_le_bytes());
+                }
+            }
+            Self::Edit(e) => {
+                out.push(2);
+                out.extend(e.manifest.as_bytes());
+                out.extend((e.path.len() as u16).to_le_bytes());
+                out.extend(e.path.as_bytes());
+                for n in [e.start, e.length, e.repeat] {
+                    out.extend(n.to_le_bytes());
+                }
+                match &e.transform {
+                    Transform::Identity => out.push(0),
+                    Transform::Add {
+                        delta,
+                        period,
+                        active,
+                    } => {
+                        out.push(1);
+                        out.extend(delta.to_le_bytes());
+                        out.extend(period.to_le_bytes());
+                        out.extend(active.to_le_bytes());
+                    }
+                    Transform::Tables(tables) => {
+                        out.extend([2, tables.len() as u8]);
+                        for table in tables {
+                            out.extend(table);
+                        }
+                    }
+                    Transform::Gain(q) => {
+                        out.push(3);
+                        out.extend(q.to_le_bytes());
+                    }
+                }
+                out.extend((e.patches.len() as u32).to_le_bytes());
+                let mut pos = 0;
+                for p in &e.patches {
+                    for n in [p.at - pos, p.remove, p.data.len() as u64] {
+                        put_integer(&mut out, n);
+                    }
+                    out.extend(&p.data);
+                    pos = p.at + p.remove;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        if data.len() > MAX_RECIPE {
+            return Err("oversized recipe");
+        }
+        let mut input = Input(data.strip_prefix(MAGIC).ok_or("unknown recipe version")?);
+        let recipe = match input.byte()? {
+            1 => {
+                let count = input.u32()? as usize;
+                if count > MAX_BLOCKS || input.0.len() != count * 40 {
+                    return Err("invalid block array");
+                }
+                let mut blocks = Vec::with_capacity(count);
+                for _ in 0..count {
+                    blocks.push(Block {
+                        hash: Hash::from_bytes(input.array()?),
+                        size: input.u32()?,
+                        count: input.u32()?,
+                    });
+                }
+                Self::Blocks(blocks)
+            }
+            2 => {
+                let manifest = Hash::from_bytes(input.array()?);
+                let path_len = u16::from_le_bytes(input.array()?) as usize;
+                if path_len > MAX_PATH {
+                    return Err("oversized source path");
+                }
+                let path = std::str::from_utf8(input.take(path_len)?)
+                    .map_err(|_| "invalid source path")?
+                    .to_string();
+                let (start, length, repeat) = (input.u64()?, input.u64()?, input.u64()?);
+                let transform = match input.byte()? {
+                    0 => Transform::Identity,
+                    1 => Transform::Add {
+                        delta: i16::from_le_bytes(input.array()?),
+                        period: input.u64()?,
+                        active: input.u64()?,
+                    },
+                    2 => {
+                        let lanes = input.byte()?;
+                        if !(1..=4).contains(&lanes) {
+                            return Err("invalid table count");
+                        }
+                        Transform::Tables((0..lanes).map(|_| input.array()).collect::<Result<_>>()?)
+                    }
+                    3 => Transform::Gain(i32::from_le_bytes(input.array()?)),
+                    _ => return Err("unknown transformation"),
+                };
+                let count = input.u32()? as usize;
+                if count > MAX_PATCHES || count > input.0.len() / 3 {
+                    return Err("invalid correction count");
+                }
+                let mut patches = Vec::with_capacity(count);
+                let mut pos = 0u64;
+                let mut budget = MAX_LITERAL as u64;
+                for _ in 0..count {
+                    let at = pos.checked_add(input.integer()?).ok_or("offset overflow")?;
+                    let remove = input.integer()?;
+                    let len = input.integer()?;
+                    budget = budget.checked_sub(len).ok_or("too many literal bytes")?;
+                    let data = input.take(len as usize)?.to_vec();
+                    patches.push(Patch { at, remove, data });
+                    pos = at.checked_add(remove).ok_or("range overflow")?;
+                }
+                Self::Edit(Edit {
+                    manifest,
+                    path,
+                    start,
+                    length,
+                    repeat,
+                    transform,
+                    patches,
+                })
+            }
+            _ => return Err("unknown recipe kind"),
+        };
+        if !input.0.is_empty() {
+            return Err("trailing recipe bytes");
+        }
+        recipe.output_size()?;
+        Ok(recipe)
+    }
+}
+
+fn put_integer(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 128 {
+        out.push((n as u8 & 127) | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+struct Input<'a>(&'a [u8]);
+impl<'a> Input<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n).ok_or("truncated recipe")?;
+        self.0 = rest;
+        Ok(head)
+    }
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| "truncated field")
+    }
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+    fn integer(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        // No field can exceed MAX_LOGICAL (2^44).
+        for shift in (0..=42).step_by(7) {
+            let byte = self.byte()?;
+            value |= u64::from(byte & 127) << shift;
+            if byte < 128 {
+                if (shift != 0 && byte == 0) || value > MAX_LOGICAL {
+                    return Err("non-canonical or oversized integer");
+                }
+                return Ok(value);
+            }
+        }
+        Err("unterminated integer")
+    }
+}

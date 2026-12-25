@@ -1,0 +1,269 @@
+//! Bounded exact alternatives to normal ingest. Choose a model from small
+//! samples, collect every residual and independently replay the result. The
+//! first persistent write happens only after the candidate wins.
+
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
+
+use dits_core::{
+    predict::{choose, Corrections},
+    recipe::{Block, Edit, Patch, Recipe, MAX_BLOCKS, MAX_DEPTH, MAX_LITERAL, MAX_LOGICAL},
+};
+
+use super::{
+    recipe::{invalid, WINDOW},
+    AddResult, ContentMap, RepoError, Repository, VerifyOnly,
+};
+use crate::core::{Chunk, Hash, Hasher, ManifestEntry};
+
+/// Four million default FastCDC references can exceed the JSON index cap.
+/// Use a compact binary run map for large originals instead.
+pub(super) const LARGE_ORIGINAL: u64 = 512 << 20;
+const SAMPLE: usize = 48 * 1024;
+
+impl Repository {
+    /// Try an edit against the committed version (never another working
+    /// file). A rejected predictor is an ordinary lossless fallback.
+    pub(super) fn try_delta(
+        &self,
+        manifest: Hash,
+        base: &ManifestEntry,
+        full: &Path,
+        size: u64,
+        result: &mut AddResult,
+    ) -> Result<Option<ManifestEntry>, RepoError> {
+        if base.is_git_text()
+            || base.size == 0
+            || base.size > MAX_LOGICAL
+            || !(512..=MAX_LOGICAL).contains(&size)
+        {
+            return Ok(None);
+        }
+        // A shifted mdat can already be reused by the structural MP4 path.
+        if base.size != size
+            && (base.is_mp4() || size.saturating_sub(base.size) > MAX_LITERAL as u64)
+        {
+            return Ok(None);
+        }
+        let map = match self.content_map(base) {
+            Ok(map) if map.depth() + 1 < MAX_DEPTH => map,
+            _ => return Ok(None),
+        };
+        let mut file = File::open(full)?;
+        let mut edit = Edit::source(manifest, base.path.clone(), base.size);
+        let hash = if base.size == size {
+            let Some(hash) = self.aligned_delta(&map, base, &mut file, &mut edit)? else {
+                return Ok(None);
+            };
+            hash
+        } else {
+            let Some(patch) = self.splice_delta(&map, &mut file, size)? else {
+                return Ok(None);
+            };
+            edit.patches.push(patch);
+            super::hash_file(full)?.0
+        };
+        if hash == base.content_hash && size == base.size {
+            return Ok(Some(base.clone()));
+        }
+        let recipe = Recipe::Edit(edit);
+        let bytes = recipe.encode().map_err(invalid)?.len() as u64;
+        if bytes >= size / 2 {
+            return Ok(None);
+        }
+        // Prove the exact target from the recorded base and serialized form.
+        let replay = self
+            .resolve_recipe(recipe.clone(), 0)?
+            .replay(self.objects(), &mut VerifyOnly)?;
+        if replay != hash {
+            return Err(invalid("candidate did not reproduce the input file"));
+        }
+        let (entry, fresh) = self.publish_recipe(&recipe, &base.path, hash)?;
+        result.recipe_files += 1;
+        result.recipe_bytes += bytes;
+        if fresh {
+            result.new_bytes += bytes;
+        }
+        Ok(Some(entry))
+    }
+
+    fn aligned_delta(
+        &self,
+        map: &ContentMap,
+        base: &ManifestEntry,
+        file: &mut File,
+        edit: &mut Edit,
+    ) -> Result<Option<Hash>, RepoError> {
+        let size = base.size;
+        let mut sample = Vec::new();
+        let mut target = Vec::new();
+        let len = size.min(SAMPLE as u64);
+        let positions = if size < 3 * len {
+            vec![0]
+        } else {
+            vec![0, (size - len) / 2, (size - len)]
+        };
+        for pos in positions {
+            let offset = pos - pos % 12;
+            let begin = sample.len();
+            sample.resize(begin + len as usize, 0);
+            target.resize(sample.len(), 0);
+            if map
+                .read_at(self.objects(), offset, &mut sample[begin..])
+                .ok()
+                != Some(len as usize)
+            {
+                return Ok(None);
+            }
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut target[begin..])?;
+        }
+        let Some(transform) = choose(&sample, &target, size) else {
+            return Ok(None);
+        };
+        edit.transform = transform;
+        let mut corrections = Corrections::default();
+        let mut source_hash = Hasher::new();
+        let mut target_hash = Hasher::new();
+        let mut pos = 0;
+        file.rewind()?;
+        let mut old = vec![0; size.min(WINDOW as u64) as usize];
+        let mut new = vec![0; old.len()];
+        let budget = (size / 2).min(MAX_LITERAL as u64) as usize;
+        while pos < size {
+            let n = (size - pos).min(old.len() as u64) as usize;
+            if map.read_at(self.objects(), pos, &mut old[..n]).ok() != Some(n) {
+                return Ok(None);
+            }
+            source_hash.update(&old[..n]);
+            edit.transform.apply(pos, &mut old[..n]).map_err(invalid)?;
+            file.read_exact(&mut new[..n])?;
+            target_hash.update(&new[..n]);
+            if !corrections.extend(&old[..n], &new[..n], budget) {
+                return Ok(None);
+            }
+            pos += n as u64;
+        }
+        if source_hash.finalize() != base.content_hash {
+            return Ok(None);
+        }
+        edit.patches = corrections.finish();
+        Ok(Some(target_hash.finalize()))
+    }
+
+    /// Maximal common prefix and suffix turn a trim, paste or insertion
+    /// into one splice even when every later byte has shifted.
+    fn splice_delta(
+        &self,
+        map: &ContentMap,
+        file: &mut File,
+        size: u64,
+    ) -> Result<Option<Patch>, RepoError> {
+        let overlap = map.size().min(size);
+        let mut old = vec![0; overlap.min(WINDOW as u64) as usize];
+        let mut new = vec![0; old.len()];
+        let mut prefix = 0;
+        let mut suffix = 0;
+        for reverse in [false, true] {
+            while prefix + suffix < overlap {
+                let n = (overlap - prefix - suffix).min(old.len() as u64);
+                let left = if reverse {
+                    map.size() - suffix - n
+                } else {
+                    prefix
+                };
+                let right = if reverse { size - suffix - n } else { prefix };
+                let n = n as usize;
+                if map.read_at(self.objects(), left, &mut old[..n]).ok() != Some(n) {
+                    return Ok(None);
+                }
+                file.seek(SeekFrom::Start(right))?;
+                file.read_exact(&mut new[..n])?;
+                if old[..n] == new[..n] {
+                    if reverse {
+                        suffix += n as u64;
+                    } else {
+                        prefix += n as u64;
+                    }
+                    continue;
+                }
+                let pairs = old[..n].iter().zip(&new[..n]);
+                if reverse {
+                    suffix += pairs.rev().take_while(|(a, b)| a == b).count() as u64;
+                } else {
+                    prefix += pairs.take_while(|(a, b)| a == b).count() as u64;
+                }
+                break;
+            }
+        }
+        let literal = size - prefix - suffix;
+        if literal > MAX_LITERAL as u64 || literal >= size / 2 {
+            return Ok(None);
+        }
+        let mut data = vec![0; literal as usize];
+        file.seek(SeekFrom::Start(prefix))?;
+        file.read_exact(&mut data)?;
+        Ok(Some(Patch { at: prefix, remove: map.size() - prefix - suffix, data }))
+    }
+
+    /// The block list itself is an immutable recipe. A long run of identical
+    /// frames or empty extents retains one reference, independent of duration.
+    pub(super) fn store_large(
+        &self,
+        path: &str,
+        full: &Path,
+        size: u64,
+        result: &mut AddResult,
+    ) -> Result<ManifestEntry, RepoError> {
+        if size > MAX_LOGICAL {
+            return Err(invalid("file exceeds the 16 TiB recipe limit"));
+        }
+        let mut input = File::open(full)?;
+        let mut hasher = Hasher::new();
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut remaining = size;
+        let width = if size <= WINDOW as u64 * MAX_BLOCKS as u64 {
+            WINDOW
+        } else {
+            16 << 20
+        };
+        let mut current = vec![0; width];
+        let mut previous = Vec::new();
+        while remaining > 0 {
+            current.resize(remaining.min(width as u64) as usize, 0);
+            input.read_exact(&mut current)?;
+            hasher.update(&current);
+            let n = current.len() as u64;
+            remaining -= n;
+            if current == previous {
+                blocks.last_mut().unwrap().count += 1;
+                result.dedup_bytes += n;
+                result.dedup_chunks += 1;
+                continue;
+            }
+            let chunk = Chunk::new(current);
+            if self.objects().store_chunk(&chunk)? {
+                result.new_bytes += n;
+                result.new_chunks += 1;
+            } else {
+                result.dedup_bytes += n;
+                result.dedup_chunks += 1;
+            }
+            blocks.push(Block { hash: chunk.hash, size: n as u32, count: 1 });
+            current = previous;
+            previous = chunk.data;
+        }
+        let recipe = Recipe::Blocks(blocks);
+        let (entry, fresh) = self.publish_recipe(&recipe, path, hasher.finalize())?;
+        if fresh {
+            result.new_bytes += entry.chunks[0].size;
+        }
+        result.recipe_files += 1;
+        result.recipe_bytes += entry.chunks[0].size;
+        self.materialize(&entry, &mut VerifyOnly)?;
+        Ok(entry)
+    }
+}

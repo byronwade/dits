@@ -1,0 +1,113 @@
+# ADR 0005 — Verified byte recipes
+
+**Maturity:** Experimental
+
+- **Status:** Accepted
+- **Date:** 2026-12-25
+
+## Context
+
+A gain change can touch every sample. A pasted frame can shift every subsequent
+byte. A small description sometimes exists even if the old and new files share
+no whole chunks. The original must stay independently restorable. Requiring a
+specific editor, codec, neural model, graphics driver or floating-point mode
+would make the description fragile.
+
+## Decision
+
+Keep the manifest, commit and content identities from ADRs 0003 and 0004.
+Add the explicit JSON storage value `RecipeV1` after the three legacy storage
+strategies. Its sole chunk reference has offset zero, the **encoded** program
+length and the ordinary chunk hash of those bytes. The entry records a regular
+file with no link, MP4 metadata or Git object. Its file length and BLAKE3
+digest describe the exact **output**. Executability is independent of the
+recipe. Never infer this representation by sniffing an ordinary chunk.
+
+An edit pins a source **manifest and path**. This breaks the dependency on the
+mutable workspace and avoids a reference to the commit being created. Follow
+those trees and all block references during reachability walks, including
+stages, stashes and conflicts. Committing an authored edit requires full
+replay and a second pass against the persisted representation. An inferred
+edit must first reproduce a separately hashed input. A verified add still
+has to pass the pre-commit check. Random reads validate object identities,
+boundaries and lengths. Only gap-free full verification proves the output hash.
+
+### Recipe v1 binary grammar
+
+No implicit padding. Integers are unsigned little-endian unless marked signed
+or variable. Hashes are the 32 raw BLAKE3 bytes. The prefix is the eight bytes
+`44 49 54 53 52 43 50 01` followed by a one-byte kind.
+
+| Kind | Payload in order |
+| --- | --- |
+| 1 | Run count (u32), then that many triples of chunk hash, unit length (u32), repetitions (u32) |
+| 2 | Source tree hash, path byte count (u16), UTF-8 path, start (u64), length (u64), repetitions (u64), transform, correction count (u32), corrections |
+
+Kind 1 concatenates the stated runs. Merge adjacent equal (hash, length) units.
+Use nonzero lengths up to 16 MiB, nonzero counts and 1 to 1,048,576 runs.
+The large-file writer uses 4 MiB units from 512 MiB through 4 TiB and 16 MiB
+above that, with a short final unit as needed. These sizes are writer choices.
+Smaller ordinary binary files retain the existing chunker. A decoder checks
+the recorded unit length against the loaded chunk.
+
+Kind 2 selects a nonempty interval within one recorded file and repeats it a
+positive number of times. The source path must be a canonical repository path
+outside metadata, with 1 to 4096 UTF-8 bytes. The transform starts at output
+byte zero, after selection and repetition, before corrections.
+
+| Transform byte | Payload and behavior |
+| --- | --- |
+| 0 | Identity |
+| 1 | Signed i16 offset in −255…255 excluding zero, period (u64), active length (u64). Add to the first active bytes in each period and clamp to 0…255. Require 0 < active ≤ period. Use (1,1) for a uniform offset. |
+| 2 | Lane count (u8, 1…4), then each lane's 256 bytes in input-value order. Choose lane by output byte position modulo lane count. |
+| 3 | Signed i32 multiplier q in −1048576…1048576. Read signed little-endian 16-bit x, compute floor((xq + 32768) / 65536) in 64 bits, clamp to −32768…32767 and store little-endian. Source start and length must both be even. Odd seeks include and then discard neighboring bytes. |
+
+Each correction encodes the gap after the previous removal (initial position
+zero), removal length and inserted length as shortest unsigned LEB128 values,
+then the literal bytes. Coordinates refer to the predicted stream. Reject
+zero-length no-ops, adjacent runs, overlaps and out-of-range coordinates. If
+the lengths differ the correction must be the only one. There can be at most
+262,144 corrections and 8 MiB total literals per program. A program fits in
+48 MiB. All offsets, variable integers, periods, source ends, predicted and
+output lengths are bounded by 16 TiB. Reject arithmetic overflow, unknown
+versions, malformed dimensions, invalid UTF-8, extra bytes, inconsistent
+entries and paths requiring more than 12 recipe nodes. No code or subprocess
+is supplied by a repository.
+
+The binary grammar gives one encoding for each accepted program, not a
+unique program for each possible output. Selection heuristics can change
+without changing byte identity. A flat media digest still costs a linear
+pass even when a period is reused.
+
+## Compatibility and migration
+
+Existing supported entries keep their tags and their original object IDs.
+The old reader rejects the new storage value. Do not mix writers on the same
+repository. Use the updated CLI on every peer before writing these entries.
+A peer must understand this version to import a recipe graph. Unsupported
+versions fail before publication. Export a prior or new version via `dits cat
+FILE --source REV --output NEW_FILE` or a verified archive to move bytes to
+an older tool. This is a byte export and does not migrate history. Existing
+objects above the new read ceilings (64 MiB chunks and structural blobs,
+256 MiB manifests, 16 MiB commits) require export with a compatible reader
+before upgrading. Keep an independent backup.
+
+## Consequences and alternatives
+
+Exact integer replay makes a grade portable and seekable. Storage can fall to
+a short program plus revision metadata, while rendering a new flat file still
+requires writing every differing byte. Independent lossy exports may need
+almost their entire contents. Arbitrary shell filters, approximate recovery,
+perceptual matching as identity and silently rewriting masters are excluded.
+The cost is bounded indirection and possible extra reads. If an inferred
+model misses the budget, ingest takes the ordinary exact path. An explicit
+edit with invalid parameters or excessive depth fails and leaves HEAD alone.
+
+## Enforcement
+
+The binary vectors, truncations, cross-version rejections, arithmetic checks
+and independent correction replay live in
+[`packages/dits-core/tests/recipes.rs`](../../packages/dits-core/tests/recipes.rs).
+[Store tests](../../apps/cli/tests/store/recipe.rs) cover real graphs, corrupt
+inputs, arbitrary read order, physical block dependencies, clean switching and
+the distinction between ordinary bytes and tagged programs.

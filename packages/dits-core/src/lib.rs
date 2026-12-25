@@ -14,6 +14,8 @@
 
 pub mod chunk;
 pub mod hash;
+pub mod predict;
+pub mod recipe;
 
 pub use chunk::{
     chunk_data, chunk_data_with_refs, stream_chunk_reader, Chunk, ChunkRef, ChunkStreamError,

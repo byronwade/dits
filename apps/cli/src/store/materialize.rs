@@ -22,7 +22,7 @@ use super::{
     repository::{RepoError, Repository},
     GitTextEngine,
 };
-use crate::core::{FileMode, FileType, Hash, Hasher, ManifestEntry, Mp4Metadata};
+use crate::core::{FileMode, FileType, Hash, Hasher, ManifestEntry, Mp4Metadata, StorageStrategy};
 
 /// Decoded chunk bytes held in memory at once while streaming a file.
 const LOAD_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
@@ -126,6 +126,11 @@ impl StagedFile {
             .expect("the staged file stays open until it is published")
             .into_inner()
             .map_err(|error| error.into_error())?;
+        // A trailing hole does not extend the file until its length is set.
+        let mut file = file;
+        let length = file.stream_position()?;
+        file.set_len(length)?;
+        file.sync_all()?;
         let permissions = match self.existing.take() {
             Some(existing) => existing,
             None => file.metadata()?.permissions(),
@@ -135,13 +140,23 @@ impl StagedFile {
         fs::set_permissions(&self.temporary, with_executable(permissions, executable))?;
         fs::rename(&self.temporary, &self.destination)?;
         self.published = true;
+        if let Some(parent) = self.destination.parent() {
+            super::atomic::sync_directory(parent);
+        }
         Ok(())
     }
 }
 
 impl ContentSink for StagedFile {
     fn append(&mut self, data: &[u8]) -> io::Result<()> {
-        self.writer().write_all(data)
+        // Preserve sparse extents. Never allocate terabytes just to write
+        // zeros.
+        if data.len() >= 4096 && data.iter().all(|b| *b == 0) {
+            self.writer().seek(SeekFrom::Current(data.len() as i64))?;
+            Ok(())
+        } else {
+            self.writer().write_all(data)
+        }
     }
 
     fn restart(&mut self) -> io::Result<()> {
@@ -204,14 +219,18 @@ impl Repository {
         entry: &ManifestEntry,
         sink: &mut dyn ContentSink,
     ) -> Result<(), RepoError> {
+        if entry.storage == StorageStrategy::RecipeV1 {
+            let actual = self.content_map(entry)?.replay(self.objects(), sink)?;
+            if actual != entry.content_hash {
+                return Err(unrestorable(
+                    entry,
+                    "recipe output does not match the recorded content hash",
+                ));
+            }
+            return Ok(());
+        }
         let layouts = match self.entry_body(entry)? {
             Body::Text(data) => {
-                if data.len() as u64 != entry.size || Hasher::hash(&data) != entry.content_hash {
-                    return Err(unrestorable(
-                        entry,
-                        "the stored text does not match the recorded content hash",
-                    ));
-                }
                 return Ok(sink.append(&data)?);
             },
             Body::Layouts(layouts) => layouts,
@@ -273,6 +292,9 @@ impl Repository {
     /// changed yet. It does not detect silent corruption inside a chunk;
     /// [`Repository::materialize`] does.
     pub fn check_restorable(&self, entry: &ManifestEntry) -> Result<(), RepoError> {
+        if entry.storage == StorageStrategy::RecipeV1 {
+            return self.content_map(entry)?.check_available(self.objects());
+        }
         self.check_structure(entry)?;
         if entry.is_git_text() {
             return Ok(());
@@ -295,6 +317,9 @@ impl Repository {
     /// Resolving the body loads and size-checks every structural part, which is
     /// cheap enough to run for each unchanged file.
     pub(crate) fn check_structure(&self, entry: &ManifestEntry) -> Result<(), RepoError> {
+        if entry.storage == StorageStrategy::RecipeV1 {
+            return self.content_map(entry).map(|_| ());
+        }
         self.entry_body(entry).map(|_| ())
     }
 
@@ -314,7 +339,14 @@ impl Repository {
             let engine = self
                 .git_engine()
                 .ok_or_else(|| unrestorable(entry, "the embedded Git text store is missing"))?;
-            return Ok(Body::Text(engine.read_blob(GitTextEngine::parse_oid(oid)?)?));
+            let data = engine.read_blob(GitTextEngine::parse_oid(oid)?)?;
+            if data.len() as u64 != entry.size || Hasher::hash(&data) != entry.content_hash {
+                return Err(unrestorable(
+                    entry,
+                    "the stored text does not match the recorded content hash",
+                ));
+            }
+            return Ok(Body::Text(data));
         }
 
         let chunked = chunked_length(entry)?;
@@ -477,11 +509,14 @@ impl Repository {
 
 /// Total size of an entry's chunk list.
 fn chunked_length(entry: &ManifestEntry) -> Result<u64, RepoError> {
-    entry
-        .chunks
-        .iter()
-        .try_fold(0u64, |total, chunk| total.checked_add(chunk.size))
-        .ok_or_else(|| unrestorable(entry, "its chunk sizes overflow a 64-bit integer"))
+    entry.chunks.iter().try_fold(0u64, |total, chunk| {
+        if chunk.offset != total || chunk.size > super::objects::MAX_CHUNK_DATA_SIZE {
+            return Err(unrestorable(entry, "invalid chunk position or size"));
+        }
+        total
+            .checked_add(chunk.size)
+            .ok_or_else(|| unrestorable(entry, "its chunk sizes overflow a 64-bit integer"))
+    })
 }
 
 fn unrestorable(entry: &ManifestEntry, reason: impl Into<String>) -> RepoError {

@@ -21,6 +21,7 @@ pub mod fetch_objects;
 pub mod grep;
 pub mod inspect;
 pub mod inspect_file;
+pub mod media_edit;
 pub mod roundtrip;
 pub mod shortlog;
 pub mod stream_demo;

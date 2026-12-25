@@ -10,10 +10,13 @@ use std::{
     sync::Arc,
 };
 
+use dits_core::recipe::Block;
+
 use super::{
     materialize::{Body, VerifyOnly},
     mp4_layout::Segment,
     objects::{ObjectError, ObjectStore},
+    recipe::{invalid, Layer, WINDOW},
     repository::{RepoError, Repository},
 };
 use crate::core::{Hash, Hasher, ManifestEntry};
@@ -25,6 +28,7 @@ use crate::core::{Hash, Hasher, ManifestEntry};
 #[derive(Clone, Debug, Default)]
 pub struct ContentMap {
     parts: Vec<Part>,
+    layer: Option<Arc<Layer>>,
     size:  u64,
 }
 
@@ -38,10 +42,82 @@ struct Part {
 #[derive(Clone, Debug)]
 enum Source {
     Literal(Arc<[u8]>),
-    Chunk(Hash),
+    Chunk(Hash, u64),
 }
 
 impl ContentMap {
+    pub(super) fn blocks(blocks: Vec<Block>) -> Self {
+        let mut map = Self::default();
+        for b in blocks {
+            map.push(
+                u64::from(b.size) * u64::from(b.count),
+                Source::Chunk(b.hash, u64::from(b.size)),
+            );
+        }
+        map
+    }
+
+    pub(super) fn edited(size: u64, layer: Layer) -> Self {
+        Self { parts: Vec::new(), size, layer: Some(Arc::new(layer)) }
+    }
+
+    pub(super) fn period(&self) -> Option<u64> {
+        if let Some(layer) = &self.layer {
+            return layer.period();
+        }
+        if let [Part { source: Source::Chunk(_, unit), size, .. }] = self.parts.as_slice() {
+            return (*unit < *size).then_some(*unit);
+        }
+        None
+    }
+
+    pub(super) fn check_available(&self, objects: &ObjectStore) -> Result<(), RepoError> {
+        if let Some(layer) = &self.layer {
+            return layer.base.check_available(objects);
+        }
+        for part in &self.parts {
+            if let Source::Chunk(hash, _) = part.source {
+                if !objects.has_chunk(&hash) {
+                    return Err(ObjectError::NotFound(hash.to_hex()).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn depth(&self) -> usize {
+        self.layer
+            .as_ref()
+            .map_or(0, |layer| 1 + layer.base.depth())
+    }
+
+    /// Read each physical block in a run once. Feed all repetitions to
+    /// both the logical digest and the consumer, including a short tail.
+    pub(super) fn replay_blocks(
+        &self,
+        objects: &ObjectStore,
+        sink: &mut dyn super::ContentSink,
+    ) -> Result<Option<Hash>, RepoError> {
+        if self.layer.is_some() {
+            return Ok(None);
+        }
+        let mut hash = Hasher::new();
+        for part in &self.parts {
+            let Source::Chunk(id, unit) = part.source else {
+                return Err(invalid("expected a block"));
+            };
+            let chunk = objects.load_chunk(&id)?;
+            if chunk.data.len() as u64 != unit || unit == 0 || !part.size.is_multiple_of(unit) {
+                return Err(invalid("incorrect block length"));
+            }
+            for _ in 0..part.size / unit {
+                hash.update(&chunk.data);
+                sink.append(&chunk.data)?;
+            }
+        }
+        Ok(Some(hash.finalize()))
+    }
+
     /// Size of the file in bytes.
     pub fn size(&self) -> u64 {
         self.size
@@ -70,6 +146,14 @@ impl ContentMap {
         offset: u64,
         buffer: &mut [u8],
     ) -> Result<usize, ObjectError> {
+        let available = self.size.saturating_sub(offset).min(buffer.len() as u64) as usize;
+        let buffer = &mut buffer[..available];
+        if let Some(layer) = &self.layer {
+            for (index, chunk) in buffer.chunks_mut(WINDOW).enumerate() {
+                layer.read(objects, offset + (index * WINDOW) as u64, chunk)?;
+            }
+            return Ok(available);
+        }
         let mut filled = 0;
         while filled < buffer.len() {
             let Some(bytes) = self.bytes_at(objects, offset + filled as u64)? else {
@@ -88,20 +172,30 @@ impl ContentMap {
         objects: &ObjectStore,
         offset: u64,
     ) -> Result<Option<LoadedPart>, ObjectError> {
+        if let Some(layer) = &self.layer {
+            let n = self.size.saturating_sub(offset).min(WINDOW as u64) as usize;
+            if n == 0 {
+                return Ok(None);
+            }
+            let mut data = vec![0; n];
+            layer.read(objects, offset, &mut data)?;
+            return Ok(Some(LoadedPart { start: offset, position: 0, data: data.into() }));
+        }
         let Some(part) = self.part_at(offset) else {
             return Ok(None);
         };
-        let data: Arc<[u8]> = match &part.source {
-            Source::Literal(data) => data.clone(),
-            Source::Chunk(hash) => objects.load_chunk(hash)?.data.into(),
+        let (data, unit): (Arc<[u8]>, u64) = match &part.source {
+            Source::Literal(data) => (data.clone(), part.size),
+            Source::Chunk(hash, unit) => (objects.load_chunk(hash)?.data.into(), *unit),
         };
-        if data.len() as u64 != part.size {
+        if data.len() as u64 != unit || unit == 0 {
             return Err(ObjectError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "a stored chunk does not have the recorded size",
             )));
         }
-        Ok(Some(LoadedPart { start: part.start, position: (offset - part.start) as usize, data }))
+        let position = (offset - part.start) % unit;
+        Ok(Some(LoadedPart { start: offset - position, position: position as usize, data }))
     }
 }
 
@@ -212,6 +306,17 @@ impl Seek for EntryReader<'_> {
 impl Repository {
     /// Find out where the bytes of a recorded file come from.
     pub fn content_map(&self, entry: &ManifestEntry) -> Result<ContentMap, RepoError> {
+        self.map_at_depth(entry, 0)
+    }
+
+    pub(super) fn map_at_depth(
+        &self,
+        entry: &ManifestEntry,
+        depth: usize,
+    ) -> Result<ContentMap, RepoError> {
+        if let Some(recipe) = self.recipe(entry)? {
+            return self.resolve_recipe(recipe, depth);
+        }
         let mut map = ContentMap::default();
         match self.entry_body(entry)? {
             Body::Text(data) => map.push(data.len() as u64, Source::Literal(data.into())),
@@ -230,12 +335,15 @@ impl Repository {
                         },
                         Segment::Media { .. } => {
                             for chunk in &entry.chunks {
-                                map.push(chunk.size, Source::Chunk(chunk.hash));
+                                map.push(chunk.size, Source::Chunk(chunk.hash, chunk.size));
                             }
                         },
                     }
                 }
             },
+        }
+        if map.size != entry.size {
+            return Err(invalid("recorded length and range map disagree"));
         }
         Ok(map)
     }

@@ -79,6 +79,9 @@ pub fn add(files: &[String]) -> Result<()> {
     let content_files = total.files_staged.saturating_sub(total.files_deleted);
     if content_files > 0 {
         println!("{} Staged {} file(s)", style("✓").green().bold(), content_files);
+        if total.recipe_files > 0 {
+            println!("  {} exact recipe(s), {} bytes", total.recipe_files, total.recipe_bytes);
+        }
         let chunks = total.new_chunks + total.dedup_chunks;
         if chunks > 0 {
             println!(

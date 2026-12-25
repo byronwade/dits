@@ -68,8 +68,8 @@ pub enum ObjectError {
 /// Stored chunks are normally at most 256 KiB (4 MiB for the documented video
 /// profile). A 64 MiB ceiling leaves ample compatibility headroom while
 /// bounding local-object reads and legacy encrypted-chunk allocations.
-const MAX_CHUNK_DATA_SIZE: u64 = 64 * 1024 * 1024;
-const MAX_STORED_CHUNK_SIZE: u64 = MAX_CHUNK_DATA_SIZE + 1024;
+pub(crate) const MAX_CHUNK_DATA_SIZE: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_STORED_CHUNK_SIZE: u64 = MAX_CHUNK_DATA_SIZE + 1024;
 
 /// Directories beside `objects/` that hold frozen chunks as they are.
 const PLAIN_TIERS: [&str; 2] = ["warm", "cold"];
@@ -90,6 +90,25 @@ pub enum ObjectType {
 }
 
 impl ObjectType {
+    /// Bounds apply both on disk and to decoded network payloads.
+    pub fn byte_limit(self) -> u64 {
+        match self {
+            Self::Chunk => MAX_CHUNK_DATA_SIZE,
+            Self::Blob => super::mp4_layout::MAX_STRUCTURE_BYTES,
+            Self::Commit => 16 << 20,
+            Self::Manifest => 256 << 20,
+        }
+    }
+
+    pub(crate) fn check_size(self, len: usize) -> Result<(), ObjectError> {
+        let size = len as u64;
+        let max = self.byte_limit();
+        if size > max {
+            return Err(ObjectError::ObjectTooLarge { kind: self.dir_name(), size, max });
+        }
+        Ok(())
+    }
+
     /// Get the directory name for this object type.
     pub fn dir_name(&self) -> &'static str {
         match self {
@@ -110,15 +129,52 @@ enum Durability {
     Immediate,
 }
 
+/// Never follow a substituted fan-out directory or a non-regular object.
+/// These components are relative to the repository's validated metadata dir.
+fn check_object_path(path: &Path) -> io::Result<()> {
+    for dir in path.ancestors().skip(1).take(3) {
+        match fs::symlink_metadata(dir) {
+            Ok(info) if !info.is_dir() => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid object directory"))
+            },
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {},
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(info) if !info.is_file() => {
+            Err(io::Error::new(io::ErrorKind::InvalidData, "invalid object file"))
+        },
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// A length check alone misses equal-length corruption. Compare in bounded
+/// windows so a known-good write can also repair a damaged object.
+fn matches_bytes(path: &Path, data: &[u8]) -> io::Result<bool> {
+    check_object_path(path)?;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if file.metadata()?.len() != data.len() as u64 {
+        return Ok(false);
+    }
+    let mut buf = [0u8; 16384];
+    for part in data.chunks(buf.len()) {
+        file.read_exact(&mut buf[..part.len()])?;
+        if part != &buf[..part.len()] {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut buf[..1])? == 0)
+}
+
 /// Write an immutable object without exposing a partial destination file.
-///
-/// Returns whether the object was written. An object that is already there is
-/// kept, unless its size shows that a crash or a copy cut it short. Trusting
-/// such a file would silently record a version that can never be restored.
 fn write_object(path: &Path, data: &[u8], durability: Durability) -> io::Result<bool> {
-    let is_intact =
-        |metadata: fs::Metadata| metadata.is_file() && metadata.len() == data.len() as u64;
-    if fs::symlink_metadata(path).is_ok_and(is_intact) {
+    if matches_bytes(path, data)? {
         return Ok(false);
     }
 
@@ -156,7 +212,7 @@ fn write_object(path: &Path, data: &[u8], durability: Durability) -> io::Result<
             let _ = fs::remove_file(&temporary);
             // Windows refuses to replace a file that another process is
             // reading.
-            if fs::symlink_metadata(path).is_ok_and(is_intact) {
+            if matches_bytes(path, data)? {
                 Ok(false)
             } else {
                 Err(error)
@@ -167,24 +223,24 @@ fn write_object(path: &Path, data: &[u8], durability: Durability) -> io::Result<
 
 /// Read a stored chunk, or `None` if there is no such file.
 fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, ObjectError> {
+    read_object(path, "stored chunk", MAX_STORED_CHUNK_SIZE)
+}
+
+fn read_object(path: &Path, kind: &'static str, max: u64) -> Result<Option<Vec<u8>>, ObjectError> {
+    check_object_path(path)?;
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let size = file.metadata()?.len();
-    let too_large = |size| ObjectError::ObjectTooLarge {
-        kind: "stored chunk",
-        size,
-        max: MAX_STORED_CHUNK_SIZE,
-    };
-    if size > MAX_STORED_CHUNK_SIZE {
+    let too_large = |size| ObjectError::ObjectTooLarge { kind, size, max };
+    if size > max {
         return Err(too_large(size));
     }
     let mut data = Vec::with_capacity(size as usize);
-    file.take(MAX_STORED_CHUNK_SIZE + 1)
-        .read_to_end(&mut data)?;
-    if data.len() as u64 > MAX_STORED_CHUNK_SIZE {
+    file.take(max + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > max {
         return Err(too_large(data.len() as u64));
     }
     Ok(Some(data))
@@ -274,6 +330,12 @@ impl ObjectStore {
             .join(&hex[2..])
     }
 
+    fn data(&self, kind: ObjectType, hash: &Hash) -> Result<Vec<u8>, ObjectError> {
+        let path = self.object_path(kind, hash);
+        read_object(&path, kind.dir_name(), kind.byte_limit())?
+            .ok_or_else(|| ObjectError::NotFound(hash.to_hex()))
+    }
+
     fn write_deferred(&self, path: &Path, data: &[u8]) -> io::Result<bool> {
         let written = write_object(path, data, Durability::Deferred)?;
         if written {
@@ -347,9 +409,20 @@ impl ObjectStore {
                 max:  MAX_CHUNK_DATA_SIZE,
             });
         }
+        let actual = Hasher::hash(&chunk.data);
+        if actual != chunk.hash {
+            return Err(ObjectError::ChecksumMismatch {
+                expected: chunk.hash.to_hex(),
+                actual:   actual.to_hex(),
+            });
+        }
         let path = self.object_path(ObjectType::Chunk, &chunk.hash);
 
         if let Some(config) = &self.encryption {
+            if path.try_exists()? {
+                self.load_chunk(&chunk.hash)?;
+                return Ok(false);
+            }
             let encrypted = encrypt_chunk(&chunk.data, &config.user_secret).map_err(|error| {
                 ObjectError::SerializationError(format!("Encryption failed: {error}"))
             })?;
@@ -464,6 +537,7 @@ impl ObjectStore {
 
     /// Store a generic blob. Returns the hash and whether it was newly stored.
     pub fn store_blob(&self, data: &[u8]) -> Result<(Hash, bool), ObjectError> {
+        ObjectType::Blob.check_size(data.len())?;
         let hash = Hasher::hash(data);
         let path = self.object_path(ObjectType::Blob, &hash);
         let was_new = self.write_deferred(&path, data)?;
@@ -472,13 +546,7 @@ impl ObjectStore {
 
     /// Load a blob by hash.
     pub fn load_blob(&self, hash: &Hash) -> Result<Vec<u8>, ObjectError> {
-        let path = self.object_path(ObjectType::Blob, hash);
-
-        if !path.exists() {
-            return Err(ObjectError::NotFound(format!("blob:{}", hash.to_hex())));
-        }
-
-        let data = fs::read(&path)?;
+        let data = self.data(ObjectType::Blob, hash)?;
         let computed = Hasher::hash(&data);
         if computed != *hash {
             return Err(ObjectError::ChecksumMismatch {
@@ -527,6 +595,7 @@ impl ObjectStore {
             )));
         }
         let data = manifest.to_json();
+        ObjectType::Manifest.check_size(data.len())?;
         let hash = Hasher::hash(data.as_bytes());
         let path = self.object_path(ObjectType::Manifest, &hash);
         self.write_immediate(&path, data.as_bytes())?;
@@ -538,13 +607,7 @@ impl ObjectStore {
     /// Manifests use one deterministic, human-inspectable JSON representation.
     /// The on-disk bytes are hashed and verified before parsing.
     pub fn load_manifest(&self, hash: &Hash) -> Result<Manifest, ObjectError> {
-        let path = self.object_path(ObjectType::Manifest, hash);
-
-        if !path.exists() {
-            return Err(ObjectError::NotFound(hash.to_hex()));
-        }
-
-        let data = fs::read(&path)?;
+        let data = self.data(ObjectType::Manifest, hash)?;
         let computed = Hasher::hash(&data);
         if computed != *hash {
             return Err(ObjectError::ChecksumMismatch {
@@ -573,21 +636,15 @@ impl ObjectStore {
         }
         let path = self.object_path(ObjectType::Commit, &commit.hash);
         let json = commit.to_json();
+        ObjectType::Commit.check_size(json.len())?;
         self.write_immediate(&path, json.as_bytes())?;
         Ok(())
     }
 
     /// Load a commit by hash.
     pub fn load_commit(&self, hash: &Hash) -> Result<Commit, ObjectError> {
-        let path = self.object_path(ObjectType::Commit, hash);
-
-        if !path.exists() {
-            return Err(ObjectError::NotFound(hash.to_hex()));
-        }
-
-        let json = fs::read_to_string(&path)?;
-        let commit: Commit = serde_json::from_str(&json)?;
-
+        let data = self.data(ObjectType::Commit, hash)?;
+        let commit: Commit = serde_json::from_slice(&data)?;
         if commit.hash != *hash {
             return Err(ObjectError::ChecksumMismatch {
                 expected: hash.to_hex(),
@@ -657,7 +714,7 @@ mod tests {
         store.store_chunk(&chunk).unwrap();
 
         let path = store.object_path(ObjectType::Chunk, &chunk.hash);
-        for remaining in [b"".as_slice(), b"complete"] {
+        for remaining in [b"".as_slice(), b"complete", b"damaged! content"] {
             fs::write(&path, remaining).unwrap();
             assert!(store.store_chunk(&chunk).unwrap());
             assert_eq!(store.load_chunk(&chunk.hash).unwrap().data, chunk.data);

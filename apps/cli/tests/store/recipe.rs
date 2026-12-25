@@ -1,0 +1,254 @@
+//! Exercise real commits, range reads, storage accounting and failure paths.
+use std::io::{Read, Seek, SeekFrom};
+
+use dits::{
+    core::{Chunk, ChunkRef, Hash, Hasher, ManifestEntry, StorageStrategy},
+    store::{Repository, VerifyOnly},
+};
+use dits_core::recipe::{Block, Edit, Patch, Recipe, Transform, MAX_DEPTH};
+
+use crate::support::{media, Fixture};
+
+fn source(repo: &Repository, commit: Hash) -> Edit {
+    let id = repo.load_commit(&commit).unwrap().manifest;
+    let mut tree = repo.load_manifest(&id).unwrap();
+    let entry = tree.remove("take.raw").unwrap();
+    Edit::source(id, entry.path, entry.size)
+}
+
+fn check(repo: &Repository, entry: &ManifestEntry, expected: &[u8]) {
+    assert_eq!(entry.storage, StorageStrategy::RecipeV1);
+    assert_eq!(entry.content_hash, Hasher::hash(expected));
+    let actual = repo.reconstruct_entry_bytes(entry).unwrap();
+    assert!(actual == expected, "full replay differs");
+    let mut reader = repo.open_entry(entry).unwrap();
+    let map = repo.content_map(entry).unwrap();
+    for i in 0..128usize {
+        let start = (i * 8719) % (expected.len() + 1);
+        let len = (i * 211) % 203;
+        let mut buf = vec![0; len];
+        let n = map.read_at(repo.objects(), start as u64, &mut buf).unwrap();
+        let want = &expected[start..(start + len).min(expected.len())];
+        assert_eq!(&buf[..n], want);
+        reader.seek(SeekFrom::Start(start as u64)).unwrap();
+        buf.fill(0);
+        reader.read_exact(&mut buf[..n]).unwrap();
+        assert_eq!(&buf[..n], want);
+    }
+}
+
+#[test]
+fn virtual_grade_keeps_original_index_head_and_other_branches() {
+    let f = Fixture::new();
+    let bytes = media(7, 24000);
+    let base = f.commit_file("take.raw", &bytes);
+    f.write("notes.txt", "pending");
+    f.add("notes.txt");
+    let index = f.read(".dits/index");
+    let mut repeat = source(&f.repo, base);
+    repeat.start = 42;
+    repeat.length = 2400;
+    repeat.repeat = 9;
+    let (looped, entry) = f
+        .repo
+        .commit_edit(base, "looped", repeat, "nine loops")
+        .unwrap();
+    let mut expected = bytes[42..2442].repeat(9);
+    check(&f.repo, &entry, &expected);
+    let mut grade = source(&f.repo, looped.hash);
+    grade.transform = Transform::Add { delta: 17, period: 24, active: 16 };
+    let (graded, entry) = f
+        .repo
+        .commit_edit(looped.hash, "graded", grade.clone(), "lift")
+        .unwrap();
+    assert!(entry.chunks[0].size <= 100);
+    for (i, b) in expected.iter_mut().enumerate() {
+        if i % 24 < 16 {
+            *b = b.saturating_add(17);
+        }
+    }
+    check(&f.repo, &entry, &expected);
+    assert_eq!(f.repo.find_revision("graded").unwrap(), graded.hash);
+    assert!(f
+        .repo
+        .commit_edit(looped.hash, "graded", grade, "no overwrite")
+        .is_err());
+    assert_eq!(f.read("take.raw"), bytes);
+    assert_eq!(f.head(), base);
+    assert_eq!(f.read(".dits/index"), index);
+    f.switch("graded");
+    assert!(f.read("take.raw") == expected);
+    assert_eq!(f.text("notes.txt"), "pending");
+    f.switch("main");
+    assert!(f.read("take.raw") == bytes);
+}
+
+#[test]
+fn pcm_gain_odd_seeks_and_every_kind_of_splice() {
+    let f = Fixture::new();
+    let bytes = media(11, 8192);
+    let base = f.commit_file("take.raw", &bytes);
+    for (i, (at, remove, insert)) in
+        [(0, 0, 3), (0, 31, 0), (8, 1, 19), (1, 21, 5), (701, 5, 5), (8192, 0, 73), (0, 8192, 0)]
+            .into_iter()
+            .enumerate()
+    {
+        let mut edit = source(&f.repo, base);
+        edit.transform = Transform::Gain(32768);
+        let mut expected = bytes
+            .chunks_exact(2)
+            .flat_map(|p| {
+                let sample = i16::from_le_bytes([p[0], p[1]]);
+                (((i32::from(sample) + 1) >> 1) as i16).to_le_bytes()
+            })
+            .collect::<Vec<_>>();
+        let data = media(6, insert);
+        expected.splice(at..at + remove, data.clone());
+        edit.patches
+            .push(Patch { at: at as u64, remove: remove as u64, data });
+        let (_, entry) = f
+            .repo
+            .commit_edit(base, &format!("edit{i}"), edit, "splice")
+            .unwrap();
+        check(&f.repo, &entry, &expected);
+    }
+}
+
+#[test]
+fn automatic_detection_round_trips_channels_sparse_changes_and_shifted_bytes() {
+    let f = Fixture::new();
+    let bytes = media(31, 180_000);
+    let base = f.commit_file("take.raw", &bytes);
+    let mut graded = bytes.clone();
+    for (i, b) in graded.iter_mut().enumerate() {
+        *b = match i % 3 {
+            0 => b.saturating_add(18),
+            1 => 255 - *b,
+            _ => *b / 2,
+        };
+    }
+    graded[53421..53450].fill(42);
+    f.write("take.raw", &graded);
+    let result = f.repo.add("take.raw").unwrap();
+    assert_eq!(result.recipe_files, 1);
+    assert!(result.new_bytes < 1000);
+    let first = f.repo.commit("RGB curves and a scratch").unwrap();
+    let tree = f.repo.head_tree().unwrap();
+    let entry = tree.get("take.raw").unwrap();
+    check(&f.repo, entry, &graded);
+    assert_eq!(first.parent, Some(base));
+    let mut pasted = graded.clone();
+    pasted.splice(999..1009, [12, 13, 33]);
+    f.write("take.raw", &pasted);
+    let result = f.repo.add("take.raw").unwrap();
+    assert!(result.new_bytes < 128);
+    f.repo.commit("short splice").unwrap();
+    let tree = f.repo.head_tree().unwrap();
+    check(&f.repo, tree.get("take.raw").unwrap(), &pasted);
+    let found = f.repo.reachable().unwrap();
+    assert!(found.problems.is_empty());
+    assert!(found.chunks.contains(&entry.chunks[0].hash));
+    let other = media(12, 180_000);
+    f.write("take.raw", &other);
+    assert_eq!(f.repo.add("take.raw").unwrap().recipe_files, 0);
+    f.repo.commit("independent file").unwrap();
+    let tree = f.repo.head_tree().unwrap();
+    let full = tree.get("take.raw").unwrap();
+    assert!(f.repo.recipe(full).unwrap().is_none());
+    assert!(f.repo.reconstruct_entry_bytes(full).unwrap() == other);
+}
+
+fn object_path(hash: Hash) -> String {
+    let name = hash.to_hex();
+    format!(".dits/objects/chunks/{}/{}", &name[..2], &name[2..])
+}
+
+#[test]
+fn no_reference_is_installed_if_an_input_or_staged_program_is_damaged() {
+    let f = Fixture::new();
+    let mut bytes = media(91, 22000);
+    let base = f.commit_file("take.raw", &bytes);
+    bytes[821] ^= 1;
+    f.write("take.raw", &bytes);
+    f.add("take.raw");
+    let index = f.repo.load_index().unwrap();
+    let staged = index.get("take.raw").unwrap().to_manifest_entry();
+    assert_eq!(staged.storage, StorageStrategy::RecipeV1);
+    let path = object_path(staged.chunks[0].hash);
+    let mut corrupted = f.read(&path);
+    corrupted[0] ^= 1;
+    f.write(&path, corrupted);
+    assert!(f.repo.commit("damaged program").is_err());
+    assert_eq!(f.head(), base);
+    let mut edit = source(&f.repo, base);
+    edit.repeat = 2;
+    let hash = f.repo.head_tree().unwrap().get("take.raw").unwrap().chunks[0].hash;
+    let path = object_path(hash);
+    let mut corrupt = f.read(&path);
+    corrupt[3] ^= 1;
+    f.write(&path, corrupt);
+    assert!(f.repo.commit_edit(base, "bad", edit, "error").is_err());
+    assert!(!f.repo.branch_exists("bad").unwrap());
+    assert!(f.read("take.raw") == bytes);
+    assert_eq!(f.head(), base);
+}
+
+#[test]
+fn repeated_blocks_are_reachable_and_their_logical_length_is_checked() {
+    let f = Fixture::new();
+    let data = b"DITSRCP\x01\x02is just a normal binary file";
+    let ordinary = f.stored("take.raw", data);
+    assert!(f.repo.recipe(&ordinary).unwrap().is_none());
+    let part = ordinary.chunks[0].hash;
+    let root = Chunk::new(
+        Recipe::Blocks(vec![Block { hash: part, size: data.len() as u32, count: 50 }])
+            .encode()
+            .unwrap(),
+    );
+    f.repo.objects().store_chunk(&root).unwrap();
+    let bytes = data.repeat(50);
+    let mut entry = ManifestEntry::new(
+        "take.raw".into(),
+        bytes.len() as u64,
+        Hasher::hash(&bytes),
+        vec![ChunkRef::new(root.hash, 0, root.size() as u64)],
+    );
+    entry.storage = StorageStrategy::RecipeV1;
+    let id = f.craft_commit([entry.clone()]);
+    f.repo.create_branch_at("run", &id).unwrap();
+    let found = f.repo.reachable().unwrap();
+    assert!(found.chunks.contains(&part));
+    check(&f.repo, &entry, &bytes);
+    entry.size += 1;
+    assert!(f.repo.materialize(&entry, &mut VerifyOnly).is_err());
+    entry.size -= 1;
+    entry.content_hash = Hash::ZERO;
+    assert!(f.repo.materialize(&entry, &mut VerifyOnly).is_err());
+}
+
+#[test]
+fn excessive_or_inconsistent_chains_fail_before_publication() {
+    let f = Fixture::new();
+    let mut prior = f.commit_file("take.raw", media(3, 600));
+    let mut bad = source(&f.repo, prior);
+    bad.length += 1;
+    assert!(f.repo.commit_edit(prior, "too-long", bad, "error").is_err());
+    for i in 0..MAX_DEPTH {
+        let mut edit = source(&f.repo, prior);
+        edit.patches
+            .push(Patch { at: i as u64, remove: 1, data: vec![i as u8] });
+        prior = f
+            .repo
+            .commit_edit(prior, &format!("revision{i}"), edit, "step")
+            .unwrap()
+            .0
+            .hash;
+    }
+    let mut edit = source(&f.repo, prior);
+    edit.repeat = 2;
+    assert!(f
+        .repo
+        .commit_edit(prior, "too-deep", edit, "error")
+        .is_err());
+    assert!(!f.repo.branch_exists("too-deep").unwrap());
+}

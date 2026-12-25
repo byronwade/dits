@@ -24,3 +24,4 @@ Current records:
 - [`0002-exact-cas-semantic-media-graph.md`](0002-exact-cas-semantic-media-graph.md)
 - [`0003-pre-1.0-repository-compatibility.md`](0003-pre-1.0-repository-compatibility.md)
 - [`0004-versioned-commit-identity.md`](0004-versioned-commit-identity.md)
+- [`0005-verified-byte-recipes.md`](0005-verified-byte-recipes.md)
