@@ -129,7 +129,7 @@ impl Repository {
         let mut source_hash = Hasher::new();
         let mut target_hash = Hasher::new();
         let mut pos = 0;
-        file.rewind()?;
+        let mut input = super::extents::Extents::new(file)?;
         let mut old = vec![0; size.min(WINDOW as u64) as usize];
         let mut new = vec![0; old.len()];
         let budget = (size / 2).min(MAX_LITERAL as u64) as usize;
@@ -140,7 +140,7 @@ impl Repository {
             }
             source_hash.update(&old[..n]);
             edit.transform.apply(pos, &mut old[..n]).map_err(invalid)?;
-            file.read_exact(&mut new[..n])?;
+            input.read_exact(&mut new[..n])?;
             target_hash.update(&new[..n]);
             if !corrections.extend(&old[..n], &new[..n], budget) {
                 return Ok(None);
@@ -221,7 +221,8 @@ impl Repository {
         if size > MAX_LOGICAL {
             return Err(invalid("file exceeds the 16 TiB recipe limit"));
         }
-        let mut input = File::open(full)?;
+        let mut file = File::open(full)?;
+        let mut input = super::extents::Extents::new(&mut file)?;
         let mut hasher = Hasher::new();
         let mut blocks: Vec<Block> = Vec::new();
         let mut remaining = size;

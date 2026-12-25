@@ -11,6 +11,7 @@
 mod atomic;
 mod clean;
 mod delta;
+mod extents;
 mod git_engine;
 mod ingest;
 mod inplace;

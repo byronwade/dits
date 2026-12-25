@@ -295,7 +295,7 @@ mod native {
         /// before rollback. Never erase an unrelated edit made after a crash.
         fn preflight_undo(&self, file: &mut File, full: &Path) -> Result<(), RepoError> {
             let stamp = self.identify(file, full)?;
-            file.rewind()?;
+            let mut input = crate::store::extents::Extents::new(file)?;
             let mut hash = Hasher::new();
             let mut after = Hasher::new();
             let mut buf = vec![0; self.size.min(WINDOW as u64) as usize];
@@ -303,13 +303,13 @@ mod native {
             for run in &self.runs {
                 while position < run.offset {
                     let n = (run.offset - position).min(buf.len() as u64) as usize;
-                    file.read_exact(&mut buf[..n])?;
+                    input.read_exact(&mut buf[..n])?;
                     hash.update(&buf[..n]);
                     after.update(&buf[..n]);
                     position += n as u64;
                 }
                 let mut current = vec![0; run.old.len()];
-                file.read_exact(&mut current)?;
+                input.read_exact(&mut current)?;
                 for ((b, old), new) in current.iter().zip(&run.old).zip(&run.new) {
                     if b != old && b != new {
                         return Err(invalid("a changed range has been edited since interruption"));
@@ -321,7 +321,7 @@ mod native {
             }
             while position < self.size {
                 let n = (self.size - position).min(buf.len() as u64) as usize;
-                file.read_exact(&mut buf[..n])?;
+                input.read_exact(&mut buf[..n])?;
                 hash.update(&buf[..n]);
                 after.update(&buf[..n]);
                 position += n as u64;
@@ -353,13 +353,13 @@ mod native {
             }
             file.sync_all()?;
             let stamp = self.identify(file, full)?;
-            file.rewind()?;
+            let mut input = crate::store::extents::Extents::new(file)?;
             let mut buf = vec![0; self.size.min(WINDOW as u64) as usize];
             let mut hash = Hasher::new();
             let mut remaining = self.size;
             while remaining > 0 {
                 let n = remaining.min(buf.len() as u64) as usize;
-                file.read_exact(&mut buf[..n])?;
+                input.read_exact(&mut buf[..n])?;
                 hash.update(&buf[..n]);
                 remaining -= n as u64;
             }
@@ -436,6 +436,7 @@ mod native {
                 return Err(invalid("working file changed before comparison"));
             }
             let mut target = self.open_entry(entry)?;
+            let mut input = crate::store::extents::Extents::new(&mut file)?;
             let mut before = Hasher::new();
             let mut old = vec![0; entry.size.min(WINDOW as u64) as usize];
             let mut new = vec![0; old.len()];
@@ -444,7 +445,7 @@ mod native {
             let budget = (MAX_CHANGED as u64).min(entry.size / 4);
             while offset < entry.size {
                 let n = (entry.size - offset).min(old.len() as u64) as usize;
-                file.read_exact(&mut old[..n])?;
+                input.read_exact(&mut old[..n])?;
                 target.read_exact(&mut new[..n])?;
                 before.update(&old[..n]);
                 if old[..n] != new[..n] {

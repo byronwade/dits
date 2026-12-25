@@ -22,7 +22,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata},
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -245,18 +245,18 @@ pub fn hash_file(path: &Path) -> io::Result<(Hash, u64)> {
     let length = file.metadata()?.len();
     let mut buffer = vec![0u8; length.clamp(1, HASH_BUFFER_BYTES as u64) as usize];
     let mut hasher = Hasher::new();
-    let mut total = 0u64;
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => return Ok((hasher.finalize(), total)),
-            Ok(count) => {
-                hasher.update(&buffer[..count]);
-                total += count as u64;
-            },
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-            Err(error) => return Err(error),
-        }
+    let mut total = 0;
+    let mut input = super::extents::Extents::new(&mut file)?;
+    while total < length {
+        let len = (length - total).min(buffer.len() as u64) as usize;
+        input.read_exact(&mut buffer[..len])?;
+        hasher.update(&buffer[..len]);
+        total += len as u64;
     }
+    if file.metadata()?.len() != length {
+        return Err(io::Error::other("file changed size while being read"));
+    }
+    Ok((hasher.finalize(), total))
 }
 
 #[cfg(test)]
