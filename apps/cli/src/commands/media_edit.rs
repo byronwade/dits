@@ -47,6 +47,9 @@ pub struct EditArgs {
     /// Saturating code-value offset for raw frames only (-255 to 255)
     #[arg(long,allow_negative_numbers=true,requires="layout",conflicts_with_all=["gain_q16","curves"])]
     brightness: Option<i16>,
+    /// Only grade this byte interval (OFFSET:LENGTH), preserving the rest
+    #[arg(long, requires = "brightness", value_name = "OFFSET:LENGTH")]
+    within:     Option<String>,
     /// Raw layout, no container header. Planar YUV also needs width and height
     #[arg(long, value_enum, requires = "brightness")]
     layout:     Option<Layout>,
@@ -84,6 +87,17 @@ fn bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
 fn brightness(args: &EditArgs, length: u64) -> Result<Transform> {
     let delta = args.brightness.context("missing brightness offset")?;
     let layout = args.layout.context("missing raw layout")?;
+    let interval = args
+        .within
+        .as_deref()
+        .map(|v| -> Result<_> {
+            let (begin, bytes) = v
+                .split_once(':')
+                .context("--within needs OFFSET:LENGTH in bytes")?;
+            Ok((begin.parse::<u64>()?, bytes.parse::<u64>()?))
+        })
+        .transpose()?;
+    let (begin, length) = interval.unwrap_or((0, length));
     let dims = args.width.zip(args.height);
     let (period, active) = match layout {
         Layout::Gray8 | Layout::Rgb24 | Layout::Rgba => {
@@ -98,7 +112,10 @@ fn brightness(args: &EditArgs, length: u64) -> Result<Transform> {
                     .context("frame size overflow")?,
                 None => stride,
             };
-            ensure!(frame > 0 && length.is_multiple_of(frame), "incomplete packed frame or pixel");
+            ensure!(
+                frame > 0 && begin.is_multiple_of(frame) && length.is_multiple_of(frame),
+                "incomplete packed frame or pixel"
+            );
             if stride == 4 {
                 (4, 3)
             } else {
@@ -123,11 +140,18 @@ fn brightness(args: &EditArgs, length: u64) -> Result<Transform> {
                 .checked_mul(2)
                 .and_then(|c| c.checked_add(y))
                 .context("frame size overflow")?;
-            ensure!(length.is_multiple_of(frame), "incomplete planar frame");
+            ensure!(
+                begin.is_multiple_of(frame) && length.is_multiple_of(frame),
+                "incomplete planar frame"
+            );
             (frame, y)
         },
     };
-    Ok(Transform::Add { delta, period, active })
+    Ok(if interval.is_some() {
+        Transform::Region { delta, begin, length, period, active }
+    } else {
+        Transform::Add { delta, period, active }
+    })
 }
 
 pub fn edit(args: EditArgs) -> Result<()> {

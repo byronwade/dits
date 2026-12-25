@@ -1,7 +1,7 @@
 //! Portable wire and arithmetic checks. Expected bytes are assembled without
 //! calling the production encoder. These are required in both feature builds.
 use dits_core::{
-    predict::{choose, Corrections},
+    predict::{choose, Corrections, OffsetFit},
     recipe::{Block, Edit, Patch, Recipe, Transform, MAX_BLOCK_SIZE, MAX_LOGICAL},
     Hash,
 };
@@ -245,4 +245,86 @@ fn independent_replay_of_streamed_sparse_runs() {
         assert!(actual == dest);
     }
     assert!(!Corrections::default().extend(&source, &dest, 32));
+}
+
+#[test]
+fn region_is_a_bounded_transform_with_absolute_seeks() {
+    let mut edit = sample();
+    edit.transform = Transform::Region {
+        delta: -13,
+        begin: 12,
+        length: 480,
+        period: 6,
+        active: 4,
+    };
+    let encoded = Recipe::Edit(edit.clone()).encode().unwrap();
+    let wire=hex::decode(format!("444954535243500102{}01007800000000000000000002000000000000010000000000000004f3ff0c00000000000000e0010000000000000600000000000000040000000000000000000000","00".repeat(32))).unwrap();
+    assert_eq!(encoded, wire);
+    assert_eq!(Recipe::decode(&wire).unwrap(), Recipe::Edit(edit.clone()));
+    for i in 0..512 {
+        let mut buf = vec![25; 71];
+        edit.transform.apply(i, &mut buf).unwrap();
+        for (offset, &x) in (i..).zip(&buf) {
+            assert_eq!(
+                x,
+                if (12..492).contains(&offset) && (offset - 12) % 6 < 4 {
+                    12
+                } else {
+                    25
+                }
+            );
+        }
+    }
+    for (begin, length, period) in [
+        (0, 0, 1),
+        (0, 512, 1),
+        (1, 512, 1),
+        (0, 101, 4),
+        (u64::MAX, 1, 1),
+        (0, 256, 0),
+    ] {
+        edit.transform = Transform::Region {
+            delta: 1,
+            begin,
+            length,
+            period,
+            active: 1,
+        };
+        assert!(edit.output_size().is_err());
+    }
+}
+
+#[test]
+fn streaming_offset_inference_covers_clipping_boundaries_and_planar_layouts() {
+    for (p, a) in [(12, 8), (8, 4), (12, 4), (4, 3), (1, 1)] {
+        for delta in [-92i16, 19, 244] {
+            let mut base = vec![0; 2304];
+            for (i, x) in base.iter_mut().enumerate() {
+                *x = (i * 97 % 256) as u8;
+            }
+            base[0] = 123;
+            let (begin, end) = if p == 1 { (125, 2030) } else { (0, base.len()) };
+            let mut target = base.clone();
+            for i in begin..end {
+                if i % p < a {
+                    target[i] = (i16::from(base[i]) + delta).clamp(0, 255) as u8;
+                }
+            }
+            assert!(OffsetFit::plausible(&base, &target));
+            for n in [1, 3, 7, 64, 2304] {
+                let mut fit = OffsetFit::new(base.len() as u64);
+                for (old, new) in base.chunks(n).zip(target.chunks(n)) {
+                    assert!(fit.extend(old, new), "{p},{a},{delta},{n}");
+                }
+                let mut output = base.clone();
+                fit.finish().unwrap().apply(0, &mut output).unwrap();
+                assert!(output == target);
+            }
+        }
+    }
+    assert!(!OffsetFit::plausible(&[1, 2], &[3, 1]));
+    let mut fit = OffsetFit::new(8);
+    assert!(fit.extend(&[3, 3, 4, 3], &[3, 4, 4, 3]));
+    assert!(!fit.extend(&[3, 3, 4, 3], &[3, 4, 4, 3]));
+    assert!(OffsetFit::new(5).finish().is_none());
 }

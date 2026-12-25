@@ -254,3 +254,44 @@ fn excessive_or_inconsistent_chains_fail_before_publication() {
         .is_err());
     assert!(!f.repo.branch_exists("too-deep").unwrap());
 }
+
+#[test]
+fn infer_one_exposure_change_across_large_or_interleaved_ranges() {
+    for planar in [true, false] {
+        let f = Fixture::new();
+        let mut bytes = media(77, 12 * 1024 * 1024);
+        bytes[0] = 17;
+        f.commit_file("take.raw", &bytes);
+        let mut changed = bytes.clone();
+        for (i, b) in changed.iter_mut().enumerate() {
+            if if planar {
+                i % 98_304 < 65_536
+            } else {
+                (119_000..9_480_400).contains(&i)
+            } {
+                *b = b.saturating_add(21);
+            }
+        }
+        f.write("take.raw", &changed);
+        let result = f.repo.add("take.raw").unwrap();
+        assert_eq!(result.recipe_files, 1);
+        assert!(result.new_bytes < 120);
+        f.repo.commit("partial offset").unwrap();
+        let tree = f.repo.head_tree().unwrap();
+        let entry = tree.get("take.raw").unwrap();
+        assert_eq!(entry.content_hash, Hasher::hash(&changed));
+        assert!(f.repo.reconstruct_entry_bytes(entry).unwrap() == changed);
+        let Some(Recipe::Edit(edit)) = f.repo.recipe(entry).unwrap() else {
+            panic!("expected edit")
+        };
+        assert!(edit.patches.is_empty());
+        if planar {
+            assert!(matches!(
+                edit.transform,
+                Transform::Add { delta: 21, period: 98_304, active: 65_536 }
+            ));
+        } else {
+            assert!(matches!(edit.transform, Transform::Region { delta: 21, .. }));
+        }
+    }
+}

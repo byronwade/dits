@@ -34,6 +34,15 @@ pub enum Transform {
         period: u64,
         active: u64,
     },
+    /// Apply the offset only within this byte range, keeping the rest
+    /// of the movie intact. The period starts at the start of the range.
+    Region {
+        delta: i16,
+        begin: u64,
+        length: u64,
+        period: u64,
+        active: u64,
+    },
     Tables(Vec<[u8; 256]>),
     /// Signed 16-bit little-endian samples. Q16 gain, round half up, saturate.
     Gain(i32),
@@ -54,6 +63,29 @@ impl Transform {
                 || (period == active && *period != 1) =>
             {
                 Err("invalid brightness interval or offset")
+            }
+            Self::Region {
+                delta,
+                begin,
+                length,
+                period,
+                active,
+            } => {
+                Self::Add {
+                    delta: *delta,
+                    period: *period,
+                    active: *active,
+                }
+                .validate()?;
+                if *length == 0
+                    || !length.is_multiple_of(*period)
+                    || begin
+                        .checked_add(*length)
+                        .is_none_or(|end| end > MAX_LOGICAL)
+                {
+                    return Err("invalid brightness region");
+                }
+                Ok(())
             }
             Self::Tables(tables) if !(1..=4).contains(&tables.len()) => Err("invalid table count"),
             Self::Gain(q) if !(-16 * 65536..=16 * 65536).contains(q) => Err("gain out of range"),
@@ -100,6 +132,29 @@ impl Transform {
                         remaining = tail;
                         pos = 0;
                     }
+                }
+            }
+            Self::Region {
+                delta,
+                begin,
+                length,
+                period,
+                active,
+            } => {
+                let start = offset.max(*begin);
+                let end = offset
+                    .saturating_add(bytes.len() as u64)
+                    .min(begin + length);
+                if start < end {
+                    Self::Add {
+                        delta: *delta,
+                        period: *period,
+                        active: *active,
+                    }
+                    .apply(
+                        start - begin,
+                        &mut bytes[(start - offset) as usize..(end - offset) as usize],
+                    )?;
                 }
             }
             Self::Tables(tables) => {
@@ -180,6 +235,11 @@ impl Edit {
             .ok_or("invalid repeat length")?;
         if matches!(self.transform, Transform::Gain(_)) && (self.start | self.length) & 1 != 0 {
             return Err("unaligned PCM source");
+        }
+        if let Transform::Region { begin, length, .. } = &self.transform {
+            if begin + length > predicted || *length == predicted {
+                return Err("brightness region must be a proper subrange of the source");
+            }
         }
         if self.patches.len() > MAX_PATCHES {
             return Err("too many corrections");
@@ -283,6 +343,19 @@ impl Recipe {
                         out.extend(period.to_le_bytes());
                         out.extend(active.to_le_bytes());
                     }
+                    Transform::Region {
+                        delta,
+                        begin,
+                        length,
+                        period,
+                        active,
+                    } => {
+                        out.push(4);
+                        out.extend(delta.to_le_bytes());
+                        for n in [begin, length, period, active] {
+                            out.extend(n.to_le_bytes());
+                        }
+                    }
                     Transform::Tables(tables) => {
                         out.extend([2, tables.len() as u8]);
                         for table in tables {
@@ -354,6 +427,13 @@ impl Recipe {
                         Transform::Tables((0..lanes).map(|_| input.array()).collect::<Result<_>>()?)
                     }
                     3 => Transform::Gain(i32::from_le_bytes(input.array()?)),
+                    4 => Transform::Region {
+                        delta: i16::from_le_bytes(input.array()?),
+                        begin: input.u64()?,
+                        length: input.u64()?,
+                        period: input.u64()?,
+                        active: input.u64()?,
+                    },
                     _ => return Err("unknown transformation"),
                 };
                 let count = input.u32()? as usize;

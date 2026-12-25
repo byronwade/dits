@@ -61,6 +61,7 @@ byte zero, after selection and repetition, before corrections.
 | 1 | Signed i16 offset in −255…255 excluding zero, period (u64), active length (u64). Add to the first active bytes in each period and clamp to 0…255. Require 0 < active ≤ period. Use (1,1) for a uniform offset. |
 | 2 | Lane count (u8, 1…4), then each lane's 256 bytes in input-value order. Choose lane by output byte position modulo lane count. |
 | 3 | Signed i32 multiplier q in −1048576…1048576. Read signed little-endian 16-bit x, compute floor((xq + 32768) / 65536) in 64 bits, clamp to −32768…32767 and store little-endian. Source start and length must both be even. Odd seeks include and then discard neighboring bytes. |
+| 4 | Signed i16 offset, begin, length, period, active (each u64 after the offset). As transform 1 within the proper nonempty subrange [begin, begin + length). Start the period at begin. Length is a multiple of period. Bytes outside the subrange are unchanged. |
 
 Each correction encodes the gap after the previous removal (initial position
 zero), removal length and inserted length as shortest unsigned LEB128 values,

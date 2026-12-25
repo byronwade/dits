@@ -131,6 +131,7 @@ impl Layer {
             Transform::Add { period, .. } => *period,
             Transform::Tables(t) => t.len() as u64,
             Transform::Gain(_) => 2,
+            Transform::Region { .. } => return None,
         };
         period.is_multiple_of(align).then_some(period)
     }

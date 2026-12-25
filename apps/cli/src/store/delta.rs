@@ -9,8 +9,10 @@ use std::{
 };
 
 use dits_core::{
-    predict::{choose, Corrections},
-    recipe::{Block, Edit, Patch, Recipe, MAX_BLOCKS, MAX_DEPTH, MAX_LITERAL, MAX_LOGICAL},
+    predict::{choose, Corrections, OffsetFit},
+    recipe::{
+        Block, Edit, Patch, Recipe, Transform, MAX_BLOCKS, MAX_DEPTH, MAX_LITERAL, MAX_LOGICAL,
+    },
 };
 
 use super::{
@@ -121,11 +123,21 @@ impl Repository {
             file.seek(SeekFrom::Start(offset))?;
             file.read_exact(&mut target[begin..])?;
         }
-        let Some(transform) = choose(&sample, &target, size) else {
-            return Ok(None);
+        let transform = choose(&sample, &target, size);
+        let mut fit = if OffsetFit::plausible(&sample, &target)
+            && !matches!(transform,Some(Transform::Add{..}) if {
+                let mut trial=sample.clone();
+                transform.as_ref().unwrap().apply(0,&mut trial).is_ok() && trial==target
+            }) {
+            Some(OffsetFit::new(size))
+        } else {
+            None
         };
-        edit.transform = transform;
-        let mut corrections = Corrections::default();
+        if transform.is_none() && fit.is_none() {
+            return Ok(None);
+        }
+        let mut corrections = transform.as_ref().map(|_| Corrections::default());
+        edit.transform = transform.unwrap_or(Transform::Identity);
         let mut source_hash = Hasher::new();
         let mut target_hash = Hasher::new();
         let mut pos = 0;
@@ -139,10 +151,21 @@ impl Repository {
                 return Ok(None);
             }
             source_hash.update(&old[..n]);
-            edit.transform.apply(pos, &mut old[..n]).map_err(invalid)?;
             input.read_exact(&mut new[..n])?;
             target_hash.update(&new[..n]);
-            if !corrections.extend(&old[..n], &new[..n], budget) {
+            if fit
+                .as_mut()
+                .is_some_and(|f| !f.extend(&old[..n], &new[..n]))
+            {
+                fit = None;
+            }
+            if let Some(residuals) = &mut corrections {
+                edit.transform.apply(pos, &mut old[..n]).map_err(invalid)?;
+                if !residuals.extend(&old[..n], &new[..n], budget) {
+                    corrections = None;
+                }
+            }
+            if corrections.is_none() && fit.is_none() {
                 return Ok(None);
             }
             pos += n as u64;
@@ -150,7 +173,20 @@ impl Repository {
         if source_hash.finalize() != base.content_hash {
             return Ok(None);
         }
-        edit.patches = corrections.finish();
+        let patches = corrections.map(Corrections::finish);
+        if let Some(transform) = fit.and_then(OffsetFit::finish) {
+            if patches
+                .as_ref()
+                .is_none_or(|p| p.iter().map(|r| 3 + r.data.len()).sum::<usize>() > 34)
+            {
+                edit.transform = transform;
+                return Ok(Some(target_hash.finalize()));
+            }
+        }
+        let Some(patches) = patches else {
+            return Ok(None);
+        };
+        edit.patches = patches;
         Ok(Some(target_hash.finalize()))
     }
 
