@@ -58,6 +58,8 @@ enum Commands {
 
     /// Set brightness or color on an experimentally prepared HEVC MP4
     Relight(commands::relight::RelightArgs),
+    /// Change output gain on an existing Ogg Opus stream without transcoding
+    OpusGain(commands::opus_gain::OpusGainArgs),
     /// Scale PCM audio or 3D coordinates, or edit a repeated binary field
     Samples(commands::samples::SampleArgs),
     /// Prepare a fresh coefficient-preserving JPEG for fixed-width shifts
@@ -1215,6 +1217,7 @@ async fn main() {
         Commands::DcShift(_) => "dc-shift",
         Commands::PrepareHevc(_) => "prepare-hevc",
         Commands::Relight(_) => "relight",
+        Commands::OpusGain(_) => "opus-gain",
         Commands::Samples(_) => "samples",
         Commands::PrepareJpeg(_) => "prepare-jpeg",
         Commands::JpegShift(_) => "jpeg-shift",
@@ -1333,6 +1336,7 @@ async fn main() {
         Commands::DcShift(args) => commands::dc_shift::record(args),
         Commands::PrepareHevc(args) => commands::prepare_hevc::run(args),
         Commands::Relight(args) => commands::relight::record(args),
+        Commands::OpusGain(args) => commands::opus_gain::record(args),
         Commands::Samples(args) => commands::samples::record(args),
         Commands::PrepareJpeg(args) => commands::jpeg::prepare(args),
         Commands::JpegShift(args) => commands::jpeg::record(args),

@@ -25,6 +25,7 @@ pub mod hash;
 pub mod jpeg;
 pub mod lighting;
 pub mod look;
+pub mod opus;
 pub mod pixels;
 pub mod predict;
 pub mod prores;

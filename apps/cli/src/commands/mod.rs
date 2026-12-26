@@ -30,6 +30,7 @@ pub mod jpeg;
 pub mod look;
 pub mod matrix_scale;
 pub mod media_edit;
+pub mod opus_gain;
 pub mod prepare_hevc;
 pub mod relight;
 pub mod roundtrip;
