@@ -7,6 +7,7 @@ No measurement includes the generated originals, which both peers own.
 """
 import argparse
 from collections import Counter
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -188,6 +189,8 @@ def simulate(args):
     summary = folder / "summary.json"
     options = {"profile": args.profile, "seed": args.seed, "rounds": args.rounds, "categories": args.categories,
                "formats": args.formats, "gpu": args.gpu, "cases_per_group": args.limit}
+    if args.profile == "recorded":
+        options["stanford_research"] = args.stanford_research
     report = {"machine": hardware(binary), "options": options,
               "binary_source": args.binary_source,
               "dependencies": {"numpy": np.__version__, "pillow": PIL.__version__, "blake3": blake3.__version__,
@@ -212,6 +215,9 @@ def simulate(args):
             elif args.profile == "residuals":
                 from residuals import residual_catalog
                 groups = residual_catalog
+            elif args.profile == "recorded":
+                from recorded import recorded_catalog
+                groups = partial(recorded_catalog, folder=args.inputs.resolve(), stanford=args.stanford_research)
             elif args.profile == "lighting":
                 from lighting import lighting_catalog
                 groups = lighting_catalog
@@ -283,14 +289,18 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path, help="new directory for JSON results only")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--binary-source", help="Git commit of the tested binary when different from the harness")
-    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices", "residuals", "lighting"], default="smoke")
+    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices", "residuals", "lighting", "recorded"], default="smoke")
     parser.add_argument("--categories", nargs="+", default=["video", "photo", "audio", "3d", "opaque"])
+    parser.add_argument("--inputs", type=Path, help="verified public input directory for recorded")
+    parser.add_argument("--stanford-research", action="store_true", help="include Stanford Bunny in noncommercial research")
     parser.add_argument("--formats", nargs="+")
     parser.add_argument("--gpu", action="append", type=int, default=[], help="add NVENC trials for a local GPU index")
     parser.add_argument("--seed", type=int, default=7302)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--limit", type=int, help="maximum number of variants per group")
     args = parser.parse_args()
+    if args.profile == "recorded" and (args.inputs is None or args.rounds != 1):
+        parser.error("recorded requires --inputs and one round per input")
     if args.rounds < 1 or (args.limit is not None and args.limit < 1):
         parser.error("rounds and limit must be positive")
     os.environ.setdefault("RAYON_NUM_THREADS", "2")

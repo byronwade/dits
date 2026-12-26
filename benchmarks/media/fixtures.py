@@ -178,7 +178,7 @@ VIDEO = {
 }
 
 
-def encoded_video(seed, w, h, n, fmt, rgb, gpu=None):
+def encoded_video(seed, w, h, n, fmt, rgb, gpu=None, fps=25):
     if gpu is not None:
         ext, codec, pix, flags = "mp4", fmt, "yuv420p", ["-gpu", str(gpu), "-preset", "p2", "-cq", "21"]
     else:
@@ -189,7 +189,7 @@ def encoded_video(seed, w, h, n, fmt, rgb, gpu=None):
         def encode(data, name):
             path = folder / f"{name}.{ext}"
             ffmpeg("-f", "rawvideo", "-video_size", f"{w}x{h}", "-pix_fmt", "rgb24",
-                   "-framerate", "25", "-i", "-", "-map_metadata", "-1", "-an", "-c:v", codec,
+                   "-framerate", fps, "-i", "-", "-map_metadata", "-1", "-an", "-c:v", codec,
                    "-pix_fmt", pix, *flags, "-threads", "1", "-fflags", "+bitexact", path, data=data)
             output = path.read_bytes()
             decode(output, ext)
@@ -235,6 +235,12 @@ def image_cases(seed, w, h, fmt):
     width = w*2
     height = h*2
     image = Image.fromarray(footage(seed, width, height, 1)[0])
+    return photo_variants(seed, fmt, image)
+
+
+def photo_variants(seed, fmt, image):
+    width, height = image.size
+    w, h = width//2, height//2
     ext, options = IMAGES[fmt]
 
     def encode(im, exif=None):
@@ -278,6 +284,11 @@ def audio_cases(seed, fmt, seconds):
     source = rng.integers(-32000, 32001, size=(frames, 2), dtype=np.int32)
     source[1:] = (source[1:]*3 + source[:-1]) // 4
     source = source.astype("<i2")
+    return audio_variants(seed, fmt, source)
+
+
+def audio_variants(seed, fmt, source):
+    frames, channels = source.shape
     ext, codec = AUDIO[fmt]
 
     def encode(samples, title=None):
@@ -286,7 +297,7 @@ def audio_cases(seed, fmt, seconds):
         if fmt == "wav":
             fp = io.BytesIO()
             with wave.open(fp, "wb") as output:
-                output.setnchannels(2)
+                output.setnchannels(channels)
                 output.setsampwidth(2)
                 output.setframerate(48000)
                 output.writeframes(samples.tobytes())
@@ -297,7 +308,7 @@ def audio_cases(seed, fmt, seconds):
         with TemporaryDirectory() as td:
             path = Path(td)/f"audio.{ext}"
             options = ["-metadata", f"title={title}"] if title else []
-            ffmpeg("-f", "s16le", "-ac", "2", "-ar", "48000", "-i", "-", "-c:a", codec,
+            ffmpeg("-f", "s16le", "-ac", channels, "-ar", "48000", "-i", "-", "-c:a", codec,
                    "-fflags", "+bitexact", "-flags:a", "+bitexact", "-threads", "1", *options, path,
                    data=samples.tobytes())
             data = path.read_bytes()
@@ -326,7 +337,6 @@ MESH = ("glb", "ply", "stl", "obj")
 
 def mesh_cases(seed, fmt, subdivisions):
     original = trimesh.creation.icosphere(subdivisions=subdivisions, radius=1+seed % 23/100)
-    faces = len(original.faces)
     rng = np.random.default_rng(seed)
     xyz = original.vertices.copy()
     xyz[:, 2] += 0.03*np.sin(7*xyz[:, 0]+seed)
@@ -336,6 +346,12 @@ def mesh_cases(seed, fmt, subdivisions):
     if fmt in ("glb", "ply"):
         original.visual.vertex_colors = colors
 
+    return mesh_variants(seed, fmt, original, .85)
+
+
+def mesh_variants(seed, fmt, original, sculpt=0.0):
+    faces = len(original.faces)
+    xyz = original.vertices.copy()
     def encode(mesh, transform=None):
         obj = mesh
         if fmt == "glb":
@@ -355,20 +371,22 @@ def mesh_cases(seed, fmt, subdivisions):
         if name == "one-vertex":
             variant.vertices[seed % len(xyz), 2] += .125
         elif name == "sculpt-region":
-            variant.vertices[xyz[:, 0] > .85, 2] -= .092
+            variant.vertices[xyz[:, 0] > sculpt, 2] -= .092
         elif name == "scale-geometry":
             variant.vertices *= 1.025
         else:
             variant.faces = np.roll(original.faces, faces//3, axis=0)
         cases.append(Case(name, encode(variant)))
-    if fmt in ("glb", "ply"):
+    if fmt in ("glb", "ply") and original.visual.kind == "vertex":
+        colors = original.visual.vertex_colors
         recolored = original.copy()
         recolored.visual.vertex_colors[:, 0] = np.minimum(colors[:, 0].astype(int)+13, 255)
         cases.append(Case("recolor", encode(recolored),
                           ("--format", "ply", "--shift", 13) if fmt == "ply" else (), command="samples"))
     if fmt in ("ply", "stl"):
         if fmt == "ply":
-            at, stride, count, columns = base.index(b"end_header\n")+11, 16, len(xyz), 3
+            at = base.index(b"end_header\n")+11
+            stride, count, columns = (16 if b"property uchar red" in base[:at] else 12), len(xyz), 3
         else:
             at, stride, count, columns = 96, 50, faces, 9
         for ppm in [1025000, 500000]:
