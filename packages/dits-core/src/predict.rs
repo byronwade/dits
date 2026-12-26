@@ -305,6 +305,8 @@ pub struct OffsetFit {
     positive_start: u64,
     negative_start: u64,
     inactive_end: u64,
+    exception_bytes: usize,
+    exceptions: Vec<Patch>,
 }
 
 impl OffsetFit {
@@ -322,6 +324,8 @@ impl OffsetFit {
             positive_start: 0,
             negative_start: 0,
             inactive_end: 0,
+            exception_bytes: 0,
+            exceptions: Vec::new(),
         }
     }
 
@@ -330,47 +334,131 @@ impl OffsetFit {
             return false;
         }
         let delta = y - x;
-        if y != 0 {
-            self.low = self.low.max(delta);
+        let low = if y == 0 {
+            self.low
+        } else {
+            self.low.max(delta)
+        };
+        let high = if y == self.maximum {
+            self.high
+        } else {
+            self.high.min(delta)
+        };
+        if low > high {
+            return false;
         }
-        if y != self.maximum {
-            self.high = self.high.min(delta);
-        }
-        self.low <= self.high
+        self.low = low;
+        self.high = high;
+        true
     }
 
-    /// Also try right-aligned little-endian words. The observed peak picks
-    /// a plausible precision. Full replay remains the acceptance test.
-    pub fn words(base: &[u8], target: &[u8], size: u64) -> Option<Self> {
-        if base.len() != target.len() || !size.is_multiple_of(2) || !base.len().is_multiple_of(2) {
+    /// Select a candidate precision and screen for consistent offsets.
+    /// These samples can be disjoint. Only extend() consumes real data.
+    fn screened(
+        base: &[u8],
+        target: &[u8],
+        size: u64,
+        wide: bool,
+        tolerance: usize,
+    ) -> Option<Self> {
+        if base.len() != target.len() {
             return None;
         }
-        let left = base.as_chunks::<2>().0;
-        let right = target.as_chunks::<2>().0;
-        let peak = left
-            .iter()
-            .chain(right)
-            .map(|pair| u16::from_le_bytes(*pair))
-            .max()?;
-        let bits = (16 - peak.leading_zeros()).max(9);
-        let maximum = (1_i32 << bits) - 1;
+        let maximum = if wide {
+            if !size.is_multiple_of(2) || !base.len().is_multiple_of(2) {
+                return None;
+            }
+            let peak = base
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .chain(target.as_chunks::<2>().0)
+                .map(|pair| u16::from_le_bytes(*pair))
+                .max()?;
+            (1_i32 << (16 - peak.leading_zeros()).max(9)) - 1
+        } else {
+            255
+        };
         let mut fit = Self {
             maximum,
             low: -maximum,
             high: maximum,
-            ..Self::new(size / 2)
+            ..Self::new(size >> usize::from(wide))
         };
-        for (a, b) in left.iter().zip(right) {
-            if a != b
-                && !fit.observe(
-                    i32::from(u16::from_le_bytes(*a)),
-                    i32::from(u16::from_le_bytes(*b)),
-                )
-            {
-                return None;
+        let mut bad = 0;
+        let mut good = 0;
+        let mut check = |x: i32, y: i32| {
+            if x != y {
+                if fit.observe(x, y) {
+                    good += 1;
+                } else {
+                    bad += 1;
+                }
             }
+            bad <= tolerance
+        };
+        let plausible = if wide {
+            base.as_chunks::<2>()
+                .0
+                .iter()
+                .zip(target.as_chunks::<2>().0)
+                .all(|(&x, &y)| {
+                    check(
+                        i32::from(u16::from_le_bytes(x)),
+                        i32::from(u16::from_le_bytes(y)),
+                    )
+                })
+        } else {
+            base.iter()
+                .zip(target)
+                .all(|(&x, &y)| check(i32::from(x), i32::from(y)))
+        };
+        if !plausible {
+            return None;
+        }
+        if tolerance != 0 {
+            // One isolated changed pixel in an otherwise unchanged sample
+            // does not choose the offset for an entire unseen shot.
+            if good < 32 {
+                fit.low = -maximum;
+                fit.high = maximum;
+            }
+            fit.exception_bytes = 8192;
         }
         Some(fit)
+    }
+
+    /// Try right-aligned little-endian words. Full replay remains the
+    /// acceptance test.
+    pub fn words(base: &[u8], target: &[u8], size: u64) -> Option<Self> {
+        Self::screened(base, target, size, true, 0)
+    }
+
+    /// Ingest mode can preserve a limited number of exceptional samples
+    /// as literal replacements. Always consume it with finish_edit().
+    pub fn with_repairs(base: &[u8], target: &[u8], size: u64, words: bool) -> Option<Self> {
+        Self::screened(base, target, size, words, 128)
+    }
+
+    fn repair(&mut self, pos: u64, y: i32) -> bool {
+        let width = if self.maximum == 255 { 1 } else { 2 };
+        if self.exception_bytes < width || self.size > MAX_LOGICAL {
+            return false;
+        }
+        self.exception_bytes -= width;
+        let at = pos * width as u64;
+        let data = (y as u16).to_le_bytes();
+        if let Some(p) = self.exceptions.last_mut().filter(|p| p.at + p.remove == at) {
+            p.remove += width as u64;
+            p.data.extend_from_slice(&data[..width]);
+        } else {
+            self.exceptions.push(Patch {
+                at,
+                remove: width as u64,
+                data: data[..width].to_vec(),
+            });
+        }
+        true
     }
 
     /// Reject unrelated samples before starting an exhaustive search.
@@ -535,6 +623,9 @@ impl OffsetFit {
                 self.inactive_end = pos + 1;
             } else {
                 if !self.observe(x, y) {
+                    if self.repair(pos, y) {
+                        continue;
+                    }
                     return false;
                 }
                 self.begin.get_or_insert(pos);
@@ -555,8 +646,13 @@ impl OffsetFit {
         true
     }
 
+    pub fn finish_edit(mut self) -> Option<(Transform, Vec<Patch>)> {
+        let patches = std::mem::take(&mut self.exceptions);
+        self.finish().map(|model| (model, patches))
+    }
+
     pub fn finish(self) -> Option<Transform> {
-        if self.cursor != self.size {
+        if self.cursor != self.size || !self.exceptions.is_empty() {
             return None;
         }
         let begin = self.begin?;

@@ -243,10 +243,13 @@ impl Repository {
             let mut trial = sample.clone();
             model.apply(0, &mut trial).is_ok() && trial == target
         });
-        let mut fit = (typed.is_none() && !exact_offset && OffsetFit::plausible(&sample, &target))
-            .then(|| OffsetFit::new(size));
+        let mut fit = if typed.is_none() && !exact_offset {
+            OffsetFit::with_repairs(&sample, &target, size, false)
+        } else {
+            None
+        };
         let mut words = if typed.is_none() {
-            OffsetFit::words(&sample, &target, size)
+            OffsetFit::with_repairs(&sample, &target, size, true)
         } else {
             None
         };
@@ -307,15 +310,19 @@ impl Repository {
             return Ok(None);
         }
         let patches = corrections.map(Corrections::finish);
-        if let Some(transform) = fit
-            .and_then(OffsetFit::finish)
-            .or_else(|| words.and_then(OffsetFit::finish))
+        let cost = |repairs: &[Patch]| repairs.iter().map(|r| 3 + r.data.len()).sum::<usize>();
+        if let Some((transform, repairs)) = [fit, words]
+            .into_iter()
+            .flatten()
+            .filter_map(OffsetFit::finish_edit)
+            .min_by_key(|(_, p)| cost(p))
         {
             if patches
                 .as_ref()
-                .is_none_or(|p| p.iter().map(|r| 3 + r.data.len()).sum::<usize>() > 34)
+                .is_none_or(|p| cost(p) > 34 + cost(&repairs))
             {
                 edit.transform = transform;
+                edit.patches = repairs;
                 return Ok(Some(target_hash.finalize()));
             }
         }

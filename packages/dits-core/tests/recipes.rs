@@ -554,3 +554,53 @@ fn any_accepted_small_offset_fit_is_exact_across_arbitrary_stops() {
         }
     }
 }
+
+#[test]
+fn retain_isolated_retouches_even_outside_all_sampled_windows() {
+    for wide in [false, true] {
+        let width = if wide { 2 } else { 1 };
+        let mut base = vec![25u8; 1_000_000 * width];
+        if wide {
+            for pair in base.chunks_mut(2) {
+                pair[1] = 200;
+            }
+        }
+        let mut target = base.clone();
+        for frame in 30..60 {
+            for i in 0..7200 {
+                target[(frame * 10000 + i) * width] += 11;
+            }
+        }
+        target[327034 * width] += 17;
+        target[327035 * width] += 17;
+        let last = target.len() - 1;
+        target[last] ^= 1;
+        let create = || {
+            let mut fit = OffsetFit::with_repairs(
+                &base[last + 1 - 4096..],
+                &target[last + 1 - 4096..],
+                base.len() as u64,
+                wide,
+            )
+            .unwrap();
+            for (a, b) in base.chunks(9816).zip(target.chunks(9816)) {
+                assert!(fit.extend(a, b));
+            }
+            fit
+        };
+        assert!(
+            create().finish().is_none(),
+            "a caller must take the corrections too"
+        );
+        let (model, repairs) = create().finish_edit().unwrap();
+        assert_eq!(repairs.len(), 2);
+        assert_eq!(repairs[0].remove, 2 * width as u64);
+        let mut result = base;
+        model.apply(0, &mut result).unwrap();
+        for patch in repairs {
+            let at = patch.at as usize;
+            result[at..at + patch.data.len()].copy_from_slice(&patch.data);
+        }
+        assert!(result == target);
+    }
+}
