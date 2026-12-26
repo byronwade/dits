@@ -570,6 +570,7 @@ async fn conditional_residuals_travel_once_and_never_accept_damaged_data() {
     fs::write(&path, data).unwrap();
     assert!(dest.reconstruct_entry_bytes(&entry).is_err());
     fs::remove_file(path).unwrap();
+    assert!(!dest.reachable().unwrap().problems.is_empty());
     let repaired = dest
         .receive(&remote, "main", "main", ReceiveMode::Advance, None)
         .await

@@ -412,6 +412,13 @@ pub(super) struct Layer {
 }
 
 impl Layer {
+    pub(super) fn check_available(&self, objects: &ObjectStore) -> Result<(), RepoError> {
+        if let Some(r) = &self.residuals {
+            r.check_available(objects)?;
+        }
+        self.base.check_available(objects)
+    }
+
     /// A proof of a repeating byte sequence, used only to avoid rebuilding
     /// identical ranges. The full BLAKE3 still consumes every logical byte.
     pub(super) fn period(&self) -> Option<u64> {

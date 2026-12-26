@@ -171,7 +171,7 @@ impl ContentMap {
 
     pub(super) fn check_available(&self, objects: &ObjectStore) -> Result<(), RepoError> {
         if let Some(layer) = &self.layer {
-            return layer.base.check_available(objects);
+            return layer.check_available(objects);
         }
         if let Some(base) = &self.assembly {
             return base.check_available(objects);

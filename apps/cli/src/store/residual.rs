@@ -46,6 +46,15 @@ impl Residuals {
         Self { size, parts, last: Mutex::new(None) }
     }
 
+    pub(super) fn check_available(&self, objects: &ObjectStore) -> Result<(), ObjectError> {
+        for p in &self.parts {
+            if !objects.has_chunk(&p.hash) {
+                return Err(ObjectError::NotFound(p.hash.to_hex()));
+            }
+        }
+        Ok(())
+    }
+
     /// At most one independently authenticated error block is retained
     /// across seeks. The encoded and decoded sizes must match at every use.
     fn block(
