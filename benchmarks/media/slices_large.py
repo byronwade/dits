@@ -91,10 +91,10 @@ def make_header(seed, sizes, width, start, *, sparse=False):
     return header, slack
 
 
-def choose(data, display, size):
+def choose(data, display, size, prefix=None):
     sizes = []
     pos = 0
-    for i in range(min(math.lcm(*PERIODS), (MAX-8)//4)):
+    for i in range(prefix or min(math.lcm(*PERIODS), (MAX-8)//4)):
         n = sum(len(data[row, i % p]) for row, p in enumerate(PERIODS))
         if pos+n+len(display)+4096+28*(i+1) > size:
             break
@@ -108,14 +108,20 @@ def choose(data, display, size):
     return sizes, head
 
 
-def load_pool(folder):
-    source = json.loads((folder/"slices.json").read_text())
-    assert source["status"] == "pass"
+def load_pool(folder, source, prefix=None):
+    if prefix:
+        assert 2 <= prefix <= min(PERIODS)
+        passed = {(c["frame"], c["offset"]) for c in source["checks"] if c["blake3"] == c["expected"]}
+        assert all((i, tag) in passed for i in range(prefix) for tag in (0, STEP))
+    else:
+        assert source["status"] == "pass"
     assert source["size"] == [W, H] and source["periods"] == list(PERIODS)
     by_row = defaultdict(set)
     blocks = {}
     different = {}
     for row in source["slices"]:
+        if prefix and row["phase"] >= prefix:
+            continue
         key = row["row"], row["phase"]
         block = (folder/f"{key[0]}-{key[1]}.bin").read_bytes()
         assert digest(block) == row["nal_blake3"]
@@ -123,21 +129,24 @@ def load_pool(folder):
         blocks[key] = block
         different[key] = row["changed"]
         by_row[key[0]].add(row["luma_blake3"])
-    assert [len(by_row[i]) for i in range(4)] == list(PERIODS)
+    assert [len(by_row[i]) for i in range(4)] == ([prefix]*4 if prefix else list(PERIODS))
     display = bytes.fromhex(source["display"][0])
     assert display[9:12] == control(0)
     assert display[:9]+control(STEP)+display[12:] == bytes.fromhex(source["display"][1])
     return blocks, different, display
 
 
-def prepare(folder, pool, size, binary):
+def prepare(folder, pool, size, binary, prefix=None):
     folder.mkdir(parents=True, exist_ok=False)
     report = folder/"reference.json"
+    description = (pool/"slices.json").read_bytes()
+    if prefix:
+        (folder/"partial-pool.json").write_bytes(description)
     result = dict(machine=hardware(binary), numpy=np.__version__, blake3=blake3.__version__,
-                  slices_report=digest((pool/"slices.json").read_bytes()))
+                  slices_report=digest(description), prefix=prefix)
     try:
-        data, changed, display = load_pool(pool)
-        sizes, start = choose(data, display, size)
+        data, changed, display = load_pool(pool, json.loads(description), prefix)
+        sizes, start = choose(data, display, size, prefix)
         n = len(sizes)
         head, slack = make_header((pool/"first.mp4").read_bytes(), sizes, len(display), start)
         blocks = [head[i:i+BLOCK] for i in range(0, len(head), BLOCK)]
@@ -204,5 +213,6 @@ if __name__ == "__main__":
     parser.add_argument("--pool", required=True, type=Path)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--bytes", type=int, default=TB)
+    parser.add_argument("--prefix", type=int, help="Use just the first N checked source frames for a pilot")
     args = parser.parse_args()
-    prepare(args.directory.resolve(), args.pool.resolve(), args.bytes, args.binary.resolve())
+    prepare(args.directory.resolve(), args.pool.resolve(), args.bytes, args.binary.resolve(), args.prefix)

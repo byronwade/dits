@@ -57,8 +57,9 @@ def flat_check(root, binary, reference, pair):
     return dict(initial=initial, operations=result)
 
 
-def seek_frames(binary, work, revision, video, info, tag, frames, rows):
-    with view(work, binary, revision, NAME) as (url, meter):
+def seek_frames(binary, work, revision, video, info, tag, frames, rows, linear=False):
+    flags = ["--linear-hevc"] if linear else []
+    with view(work, binary, revision, NAME, *flags) as (url, meter):
         for i in frames:
             start = meter.values()
             try:
@@ -72,13 +73,13 @@ def seek_frames(binary, work, revision, video, info, tag, frames, rows):
                 raise RuntimeError(str(exc).replace(url, "URL")[:650]) from None
             end = meter.values()
             expected = picture(video, i, tag)
-            rows.append(dict(revision=revision, frame=i, offset=tag, blake3=digest(data),
+            rows.append(dict(revision=revision, linear=linear, frame=i, offset=tag, blake3=digest(data),
                              expected=digest(expected), request_bytes=end[0]-start[0],
                              response_bytes=end[1]-start[1], seconds=elapsed, output_bytes=len(data)))
             assert len(data) == len(expected) == FRAME and data == expected
 
 
-def verify(folder, binary, inputs, count, seeks, materialize, resume):
+def verify(folder, binary, inputs, count, seeks, materialize, resume, linear):
     independent = json.loads((folder/"reference.json").read_text())
     assert independent["status"] == "pass"
     info = independent["fixture"]
@@ -123,7 +124,7 @@ def verify(folder, binary, inputs, count, seeks, materialize, resume):
                                       objects=increase(before, inventory(sender)), output=p.stdout.decode().strip())
             save(report, result)
         assert check_tip(sender, "original", 0) == "RecipeV1/blocks"
-        assert not (sender/NAME).exists() and not (peer/NAME).exists()
+        assert (not (sender/NAME).exists() or result.get("physical")) and not (peer/NAME).exists()
         with endpoint(binary, folder) as (url, meter):
             action = "set-url" if resume and run([binary, "remote", "list"], peer)[0].strip() else "add"
             run([binary, "remote", action, "origin", url], peer)
@@ -172,31 +173,41 @@ def verify(folder, binary, inputs, count, seeks, materialize, resume):
                 assert literal == control(tag)
                 row.update(field_hex=literal.hex(), field_read_seconds=seconds)
                 result["history"].append(row)
-                save(report, result)
                 if step == 1 and "preview" not in result:
                     # Retain an immutable peer address for the +17 playback test.
                     result["preview"] = grade["commit"] if "grade" in row else (sender/".dits/refs/heads"/after).read_text().strip()
-                    save(report, result)
-        assert not (sender/NAME).exists() and not (peer/NAME).exists()
+                save(report, result)
+        assert (not (sender/NAME).exists() or result.get("physical")) and not (peer/NAME).exists()
         if "replay" not in result:
             print("Full replay from the receiver", flush=True)
             out, elapsed = run([binary, "cat", NAME, "-s", "review", "--verify-only"], peer)
             assert reference["0"] in out.decode()
             result["replay"] = dict(seconds=elapsed, blake3=reference["0"], bytes=size)
             save(report, result)
+        if "preview" not in result:
+            result["preview"] = (sender/".dits/refs/heads/set-1").read_text().strip()
+        if "edited_replay" not in result:
+            print("Full +17 replay from the receiver", flush=True)
+            out, elapsed = run([binary, "cat", NAME, "-s", result["preview"], "--verify-only"], peer)
+            assert reference[str(STEP)] in out.decode()
+            result["edited_replay"] = dict(seconds=elapsed, blake3=reference[str(STEP)], bytes=size)
+            save(report, result)
         if materialize and "physical" not in result:
+            assert size <= 2 << 30
             result["physical"] = flat_check(sender, binary, reference, ("original", "set-1"))
             save(report, result)
         rng = random.Random(85302)
         positions = sorted(set([0, 1, n//2, n-2, n-1]+[rng.randrange(n) for _ in range(seeks-5)]))
         video = cameras(inputs)
-        if len(result["views"]) < 2*len(positions):
+        if len(result["views"]) < (4 if linear else 2)*len(positions):
             if result["views"]:
                 result.setdefault("earlier_views", []).append(result["views"])
                 result["views"] = []
             for revision, tag in (("review", 0), (result["preview"], STEP)):
                 print("Player seeks at", tag, flush=True)
                 seek_frames(binary, peer, revision, video, info, tag, positions, result["views"])
+                if linear:
+                    seek_frames(binary, peer, revision, video, info, tag, positions, result["views"], linear=True)
                 save(report, result)
         result["status"] = "pass"
     except Exception as exc:
@@ -217,7 +228,8 @@ if __name__ == "__main__":
     parser.add_argument("--seeks", type=int, default=16)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--materialize", action="store_true")
+    parser.add_argument("--linear", action="store_true", help="Also check monotonically ordered virtual MP4")
     args = parser.parse_args()
     assert 5 <= args.count <= 256 and 5 <= args.seeks <= 128
     verify(args.directory.resolve(), args.binary.resolve(), args.inputs.resolve(), args.count,
-           args.seeks, args.materialize, args.resume)
+           args.seeks, args.materialize, args.resume, args.linear)
