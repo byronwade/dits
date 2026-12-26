@@ -159,10 +159,7 @@ impl Mp4Parser {
                 return Err(ParseError::InvalidAtomSize { offset: pos, size: end - pos });
             }
             // Read atom header (size + type)
-            let size = match file.read_u32::<BigEndian>() {
-                Ok(s) => s as u64,
-                Err(e) => return Err(e.into()),
-            };
+            let size = u64::from(file.read_u32::<BigEndian>()?);
 
             let mut tag = [0u8; 4];
             file.read_exact(&mut tag)?;

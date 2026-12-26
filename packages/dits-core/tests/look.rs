@@ -50,7 +50,7 @@ fn offset_clipping_contrast_lane_order_and_composition() {
             for (i, buf) in pixels.chunks_mut(13).enumerate() {
                 decoded.apply((i * 13) as u64, buf, 4).unwrap();
             }
-            for (x, pixel) in pixels.chunks_exact(4).enumerate() {
+            for (x, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
                 for lane in 0..3 {
                     let original = f64::from(rgb[256 * lane + x]);
                     let predicted = (original - 127.5) * f64::from(contrast) / 1000.0

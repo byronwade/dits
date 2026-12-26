@@ -139,7 +139,7 @@ pub fn jpeg(bytes: &[u8]) -> Result<Jpeg> {
                 if payload.is_empty() || !payload.len().is_multiple_of(65) {
                     return Err("expected complete 8-bit JPEG tables");
                 }
-                for (i, t) in payload.chunks_exact(65).enumerate() {
+                for (i, t) in payload.as_chunks::<65>().0.iter().enumerate() {
                     let slot = tables
                         .get_mut(t[0] as usize)
                         .ok_or("unsupported DQT precision or index")?;
@@ -161,7 +161,7 @@ pub fn jpeg(bytes: &[u8]) -> Result<Jpeg> {
                 {
                     return Err("expected baseline grayscale or YCbCr JPEG");
                 }
-                for (i, c) in payload[6..].chunks_exact(3).enumerate() {
+                for (i, c) in payload[6..].as_chunks::<3>().0.iter().enumerate() {
                     if usize::from(c[0]) != i + 1
                         || c[2] > 3
                         || !(1..=4).contains(&(c[1] >> 4))

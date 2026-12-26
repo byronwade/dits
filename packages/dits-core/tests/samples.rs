@@ -100,7 +100,7 @@ fn binary32_integer_replay_including_subnormals_ties_carry_and_signed_zero() {
             let mut bytes = bits.iter().flat_map(encode).collect::<Vec<_>>();
             let field = Field::packed(fmt, 0, bytes.len() as u64).unwrap();
             Samples { field, amount }.apply(0, &mut bytes).unwrap();
-            for (raw, word) in bits.iter().zip(bytes.chunks_exact(4)) {
+            for (raw, word) in bits.iter().zip(bytes.as_chunks::<4>().0.iter()) {
                 let n = f32::from_bits(*raw);
                 let reference = if n.is_finite() {
                     // Integer product has <=48 significant bits. The
@@ -110,7 +110,7 @@ fn binary32_integer_replay_including_subnormals_ties_carry_and_signed_zero() {
                 } else {
                     *raw
                 };
-                assert_eq!(word, encode(&reference), "{raw:#x} {amount}");
+                assert_eq!(*word, encode(&reference), "{raw:#x} {amount}");
             }
         }
     }
