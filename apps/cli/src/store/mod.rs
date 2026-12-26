@@ -15,6 +15,7 @@ mod extents;
 mod git_engine;
 mod ingest;
 mod inplace;
+mod linked;
 pub mod locks;
 mod materialize;
 mod mp4_layout;
@@ -51,6 +52,7 @@ pub use git_engine::{
     BlameLine, BlameResult, DiffHunk, DiffLine, DiffLineType, DiffResult, DiffStats,
     GitEngineError, GitResult, GitStoreStats, GitTextEngine, MergeResult,
 };
+pub use linked::WorkingTree;
 pub use peer::Peer;
 pub use receive::{ReceiveMode, SyncReport};
 pub use stat_cache::hash_file;

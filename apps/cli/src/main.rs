@@ -928,10 +928,12 @@ enum Commands {
         action: String,
         /// Path or argument for action
         path:   Option<String>,
-        /// Branch name (for add)
+        /// Check out an existing branch. The default creates one named for the
+        /// folder
         #[arg(short, long)]
         branch: Option<String>,
-        /// Force operation
+        /// Reuse an empty folder on add, or delete verified clean copies on
+        /// remove
         #[arg(short, long)]
         force:  bool,
     },
@@ -1485,10 +1487,9 @@ async fn main() {
                 commands::worktree::print_list(&wts, false);
             }),
             "add" => match path {
-                Some(p) => commands::worktree::add(&p, branch.as_deref(), branch.is_none(), force)
-                    .map(|wt| {
-                        println!("Created worktree at {}", wt.path.display());
-                    }),
+                Some(p) => commands::worktree::add(&p, branch.as_deref(), force).map(|wt| {
+                    println!("Created worktree at {}", wt.display());
+                }),
                 None => Err(anyhow::anyhow!("Path required for worktree add")),
             },
             "remove" | "rm" => match path {

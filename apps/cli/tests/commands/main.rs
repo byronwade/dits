@@ -10,3 +10,4 @@ mod files;
 mod history;
 mod safety;
 mod support;
+mod working_trees;

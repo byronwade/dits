@@ -272,7 +272,7 @@ pub struct Repository {
     /// Cached index for performance (Phase 6 optimization).
     index_cache:       Mutex<Option<CachedIndex>>,
     /// Exclusive access for operations that change the repository.
-    lock_slot:         LockSlot,
+    lock_slot:         Arc<LockSlot>,
     /// Tracked files that belong in the working tree, if restricted.
     pub(super) sparse: Option<SparseSelection>,
 }
@@ -322,7 +322,7 @@ impl Repository {
             git_engine: Ok(git_engine),
             file_classifier,
             index_cache: Mutex::new(None),
-            lock_slot: LockSlot::default(),
+            lock_slot: Arc::default(),
             sparse: None,
         })
     }
@@ -390,11 +390,22 @@ impl Repository {
             git_engine,
             file_classifier,
             index_cache: Mutex::new(None),
-            lock_slot: LockSlot::default(),
+            lock_slot: Arc::default(),
             sparse: SparseSelection::load(&state_dir)?,
             dits_dir,
             state_dir,
         })
+    }
+
+    /// Nested checkout during a linked-tree operation must keep the
+    /// repository-wide guard already held by the registering handle.
+    pub(super) fn linked_while_locked(&self,path:&Path)->Result<Self,RepoError>{
+        let mut linked=Self::open_read_only(path)?;
+        if linked.dits_dir()!=self.dits_dir(){
+            return Err(RepoError::BrokenWorktree{path:path.to_path_buf(),reason:"linked to another repository".into()});
+        }
+        linked.lock_slot=Arc::clone(&self.lock_slot);
+        Ok(linked)
     }
 
     /// Locate the shared metadata and this working tree's own state.
@@ -418,7 +429,7 @@ impl Repository {
             path:   work_dir.to_path_buf(),
             reason: reason.to_string(),
         };
-        let link = fs::read_to_string(&marker)?;
+        let link = super::linked::read_pointer(&marker)?;
         let state_dir = link
             .trim()
             .strip_prefix("gitdir:")
@@ -433,7 +444,7 @@ impl Repository {
             .filter(|dits_dir| dits_dir.join("objects").is_dir())
             .ok_or_else(|| broken("its .dits file does not point into a repository"))?
             .to_path_buf();
-        let registered = fs::read_to_string(state_dir.join("gitdir"))
+        let registered = super::linked::read_pointer(&state_dir.join("gitdir"))
             .ok()
             .and_then(|back| PathBuf::from(back.trim()).canonicalize().ok());
         if registered != marker.canonicalize().ok() {
@@ -1071,14 +1082,30 @@ impl Repository {
             .expect(".dits lies in the main working tree")
             .to_path_buf();
         let mut trees = vec![(main, self.dits_dir.clone())];
-        let linked = match fs::read_dir(self.dits_dir.join("worktrees")) {
+        let folder = self.dits_dir.join("worktrees");
+        match folder.symlink_metadata() {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(RepoError::BrokenWorktree {
+                    path:   folder,
+                    reason: "invalid worktrees directory".into(),
+                })
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(trees),
+            Err(e) => return Err(e.into()),
+            _ => {},
+        }
+        let linked = match fs::read_dir(&folder) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(trees),
             Err(error) => return Err(error.into()),
         };
         for entry in linked {
-            let state_dir = entry?.path();
-            if let Ok(marker) = fs::read_to_string(state_dir.join("gitdir")) {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let state_dir = entry.path();
+            if let Ok(marker) = super::linked::read_pointer(&state_dir.join("gitdir")) {
                 let path = Path::new(marker.trim())
                     .parent()
                     .unwrap_or(Path::new(""))
