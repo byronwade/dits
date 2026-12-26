@@ -91,6 +91,11 @@ impl Repository {
     }
 
     #[cfg(not(unix))]
+    pub fn restore_streaming(&self, _: &str, _: Hash, _: Hash) -> Result<(u64, u64), RepoError> {
+        Err(invalid("streaming in-place restore requires a Unix filesystem"))
+    }
+
+    #[cfg(not(unix))]
     pub(super) fn patch_file(
         &self,
         _: &str,
@@ -110,6 +115,7 @@ impl Repository {
 mod native {
     #[cfg(target_os = "linux")]
     mod sparse;
+    mod stream;
 
     use std::{
         fs::{File, Metadata, OpenOptions, TryLockError},
@@ -128,7 +134,7 @@ mod native {
     const MAX_RUNS: usize = 65536;
     const MAX_FILE: u64 = 18 << 20;
     const MAX_PATH: usize = 4096;
-    const MAGIC: &[u8] = b"DITSUND\x01";
+    const MAGIC: &[u8; 8] = b"DITSUND\x01";
 
     #[derive(Debug)]
     struct Run {
@@ -248,8 +254,8 @@ mod native {
     }
 
     impl Undo {
-        fn encode(&self) -> Vec<u8> {
-            let mut data = MAGIC.to_vec();
+        fn header(&self, magic: &[u8; 8]) -> Vec<u8> {
+            let mut data = magic.to_vec();
             data.extend((self.path.len() as u16).to_le_bytes());
             data.extend(self.path.as_bytes());
             for n in [self.device, self.inode, self.size] {
@@ -257,6 +263,11 @@ mod native {
             }
             data.extend(self.before.as_bytes());
             data.extend(self.after.as_bytes());
+            data
+        }
+
+        fn encode(&self) -> Vec<u8> {
+            let mut data = self.header(MAGIC);
             data.extend((self.runs.len() as u32).to_le_bytes());
             for run in &self.runs {
                 data.extend(run.offset.to_le_bytes());
@@ -267,11 +278,8 @@ mod native {
             data
         }
 
-        fn decode(bytes: &[u8]) -> Result<Self, RepoError> {
-            let mut data = bytes
-                .strip_prefix(MAGIC)
-                .ok_or_else(|| invalid("unknown update journal version"))?;
-            let len = u16::from_le_bytes(exact(&mut data)?) as usize;
+        fn read_header(data: &mut &[u8]) -> Result<Self, RepoError> {
+            let len = u16::from_le_bytes(exact(data)?) as usize;
             let (path, rest) = data
                 .split_at_checked(len)
                 .ok_or_else(|| invalid("truncated journal path"))?;
@@ -279,12 +287,21 @@ mod native {
                 .map_err(|_| invalid("invalid journal path"))?
                 .to_owned();
             validate_path(&path)?;
-            data = rest;
-            let device = u64::from_le_bytes(exact(&mut data)?);
-            let inode = u64::from_le_bytes(exact(&mut data)?);
-            let size = u64::from_le_bytes(exact(&mut data)?);
-            let before = Hash::from_bytes(exact(&mut data)?);
-            let after = Hash::from_bytes(exact(&mut data)?);
+            *data = rest;
+            let device = u64::from_le_bytes(exact(data)?);
+            let inode = u64::from_le_bytes(exact(data)?);
+            let size = u64::from_le_bytes(exact(data)?);
+            let before = Hash::from_bytes(exact(data)?);
+            let after = Hash::from_bytes(exact(data)?);
+            Ok(Self { path, device, inode, size, before, after, runs: Vec::new() })
+        }
+
+        fn decode(bytes: &[u8]) -> Result<Self, RepoError> {
+            let mut data = bytes
+                .strip_prefix(MAGIC)
+                .ok_or_else(|| invalid("unknown update journal version"))?;
+            let header = Self::read_header(&mut data)?;
+            let size = header.size;
             let count = u32::from_le_bytes(exact(&mut data)?) as usize;
             if count == 0 || count > MAX_RUNS || count > data.len() / 14 {
                 return Err(invalid("invalid journal range count"));
@@ -316,10 +333,14 @@ mod native {
             if !data.is_empty() {
                 return Err(invalid("trailing journal bytes"));
             }
-            Ok(Self { path, device, inode, size, before, after, runs })
+            Ok(Self { runs, ..header })
         }
 
         fn publish(&self, state: &Path) -> Result<PathBuf, RepoError> {
+            Self::persist(state, &self.encode())
+        }
+
+        fn persist(state: &Path, bytes: &[u8]) -> Result<PathBuf, RepoError> {
             let dir = state.join(DIRECTORY);
             if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&dir) {
                 if error.kind() != io::ErrorKind::AlreadyExists {
@@ -330,10 +351,9 @@ mod native {
                 return Err(invalid("invalid journal directory"));
             }
             File::open(state)?.sync_all()?;
-            let bytes = self.encode();
-            let path = dir.join(format!("{}.undo", Hasher::hash(&bytes)));
+            let path = dir.join(format!("{}.undo", Hasher::hash(bytes)));
             let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-            temp.write_all(&bytes)?;
+            temp.write_all(bytes)?;
             temp.as_file().sync_all()?;
             temp.persist_noclobber(&path).map_err(|e| e.error)?;
             File::open(dir)?.sync_all()?;
@@ -424,6 +444,15 @@ mod native {
 
         fn write(&self, file: &mut File, full: &Path, undo: bool) -> Result<(), RepoError> {
             self.write_runs(file, full, undo)?;
+            self.verify_after_write(file, full, undo)
+        }
+
+        fn verify_after_write(
+            &self,
+            file: &mut File,
+            full: &Path,
+            undo: bool,
+        ) -> Result<(), RepoError> {
             let stamp = self.identify(file, full)?;
             let mut input = crate::store::extents::Extents::new(file)?;
             let mut buf = vec![0; self.size.min(WINDOW as u64) as usize];
@@ -462,6 +491,9 @@ mod native {
             let name = format!("{}.undo", Hasher::hash(&bytes));
             if bytes.len() as u64 > MAX_FILE || path.file_name() != Some(name.as_ref()) {
                 return Err(invalid("update journal failed its checksum"));
+            }
+            if bytes.starts_with(stream::VERSION) {
+                return stream::recover(self, path, &bytes);
             }
             let update = Undo::decode(&bytes)?;
             let full = self.resolve_worktree_path(&update.path)?;

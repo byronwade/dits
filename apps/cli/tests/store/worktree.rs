@@ -464,3 +464,86 @@ fn never_patch_hard_links_and_never_replace_a_file_on_strict_restore() {
     assert!(f.repo.restore_in_place("take.raw", Some(base)).is_err());
     assert_eq!(f.text("take.raw"), "wrong length");
 }
+
+#[cfg(unix)]
+#[test]
+fn streaming_dense_restore_writes_only_changed_bytes_and_requires_the_exact_basis() {
+    use std::os::unix::fs::MetadataExt;
+
+    use assert_cmd::Command;
+    use dits_core::recipe::{Edit, Transform};
+    let f = super::support::Fixture::new();
+    let path = f.path("master.raw");
+    let mut raw = vec![42; (12 << 20) + 120];
+    raw[10..5000].fill(255);
+    let base = f.commit_file("master.raw", &raw);
+    let mut edit = Edit::source(
+        f.repo.load_commit(&base).unwrap().manifest,
+        "master.raw".into(),
+        raw.len() as u64,
+    );
+    edit.transform = Transform::Add { delta: 7, period: 120, active: 100 };
+    let (changed, _) = f
+        .repo
+        .commit_edit(base, "light", edit, "large change")
+        .unwrap();
+    let expected: Vec<u8> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            if i % 120 < 100 {
+                v.saturating_add(7)
+            } else {
+                v
+            }
+        })
+        .collect();
+    let count = expected.iter().zip(&raw).filter(|(x, y)| x != y).count() as u64;
+    assert!(count > 8 << 20);
+    let inode = path.metadata().unwrap().ino();
+    let index = f.read(".dits/index");
+    assert!(f
+        .repo
+        .restore_in_place("master.raw", Some(changed.hash))
+        .is_err());
+    let (n, journal) = f
+        .repo
+        .restore_streaming("master.raw", base, changed.hash)
+        .unwrap();
+    assert_eq!((n, journal), (count, 172));
+    assert_eq!(path.metadata().unwrap().ino(), inode);
+    assert!(f.read("master.raw") == expected);
+    assert!(f
+        .repo
+        .restore_streaming("master.raw", base, changed.hash)
+        .is_err());
+    let mut dirty = expected.clone();
+    dirty[9000] = 133;
+    f.write("master.raw", &dirty);
+    assert!(f
+        .repo
+        .restore_streaming("master.raw", changed.hash, base)
+        .is_err());
+    assert!(f.read("master.raw") == dirty);
+    f.write("master.raw", &expected);
+    Command::cargo_bin("dits")
+        .unwrap()
+        .current_dir(f.temp.path())
+        .args([
+            "restore",
+            "--stream",
+            "--basis",
+            "light",
+            "--in-place",
+            "--source",
+            "main",
+            "master.raw",
+        ])
+        .assert()
+        .success();
+    assert!(f.read("master.raw") == raw);
+    assert_eq!(f.read(".dits/index"), index);
+    assert_eq!(path.metadata().unwrap().ino(), inode);
+    assert_eq!(f.head(), base);
+    assert!(f.repo.recover_updates().unwrap().is_empty());
+}

@@ -20,7 +20,10 @@ pub struct RestoreArgs {
     /// writes
     #[arg(long,conflicts_with_all=["ours","theirs","staged"])]
     in_place: bool,
-    /// Require this preimage, an indexed edit and a sparse file (Linux)
+    /// Use verified committed data as rollback protection for dense Unix files
+    #[arg(long, requires = "basis")]
+    stream:   bool,
+    /// Require this preimage for --stream or an indexed sparse update (Linux)
     #[arg(long,requires_all=["source","in_place"])]
     basis:    Option<String>,
     /// Restore the index (unstage)
@@ -67,11 +70,17 @@ pub fn restore(args: &RestoreArgs) -> Result<()> {
         anyhow::ensure!(args.paths.len() == 1, "--in-place accepts exactly one file");
         let path = workspace.path(&args.paths[0])?;
         let bytes = if let Some(basis) = &args.basis {
-            repo.restore_with_basis(
-                &path,
-                repo.find_revision(basis)?,
-                source.ok_or_else(|| anyhow::anyhow!("--basis requires --source"))?,
-            )?
+            let prior = repo.find_revision(basis)?;
+            let target = source.ok_or_else(|| anyhow::anyhow!("--basis requires --source"))?;
+            if args.stream {
+                let (count, journal) = repo.restore_streaming(&path, prior, target)?;
+                println!(
+                    "Used a {journal}-byte recovery journal referencing both verified versions."
+                );
+                count
+            } else {
+                repo.restore_with_basis(&path, prior, target)?
+            }
         } else {
             repo.restore_in_place(&path, source)?
         };
