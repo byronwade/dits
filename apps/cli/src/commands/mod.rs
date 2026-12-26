@@ -26,6 +26,7 @@ pub mod grade;
 pub mod grep;
 pub mod inspect;
 pub mod inspect_file;
+pub mod jpeg;
 pub mod look;
 pub mod matrix_scale;
 pub mod media_edit;
@@ -58,3 +59,50 @@ pub use repo::*;
 pub use roundtrip::roundtrip;
 pub use special::*;
 pub use stream_demo::stream_demo;
+
+/// Canonicalize the destination directory only. Never follow an
+/// existing output symlink. Publication must also use no-clobber.
+fn prepared_paths(
+    source: &std::path::Path,
+    output: &std::path::Path,
+    extensions: &[&str],
+) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+    use std::path::Path;
+
+    use anyhow::{anyhow, ensure, Context};
+
+    use crate::util::metadata_component;
+    let input = source
+        .canonicalize()
+        .context("input must be a local file")?;
+    ensure!(input.is_file(), "input must be a regular file");
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    let target = parent.join(
+        output
+            .file_name()
+            .ok_or_else(|| anyhow!("missing output filename"))?,
+    );
+    ensure!(
+        target
+            .extension()
+            .is_some_and(|s| extensions.iter().any(|ext| s.eq_ignore_ascii_case(ext))),
+        "choose a new .{} output path",
+        extensions[0]
+    );
+    for path in [&input, &target] {
+        ensure!(
+            metadata_component(&path.to_string_lossy().replace('\\', "/")).is_none(),
+            "cannot use repository metadata paths"
+        );
+    }
+    ensure!(
+        !target.try_exists()? && target.symlink_metadata().is_err(),
+        "refusing to replace {}",
+        target.display()
+    );
+    Ok((input, parent, target))
+}

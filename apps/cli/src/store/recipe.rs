@@ -29,6 +29,13 @@ use crate::{
 
 pub(super) const WINDOW: usize = 4 << 20;
 
+enum Check {
+    Full,
+    Expected(Hash),
+    Indexed,
+    Fields(Box<super::FieldReader>),
+}
+
 pub(super) fn invalid(message: impl Into<String>) -> RepoError {
     io::Error::new(io::ErrorKind::InvalidData, message.into()).into()
 }
@@ -92,6 +99,7 @@ impl Repository {
         }
         let mut steps = Vec::new();
         let mut dc = false;
+        let mut escaped = false;
         let mut columns = 0;
         let mut budget = Budget::default();
         let mut cost = 0;
@@ -114,6 +122,14 @@ impl Repository {
                     source
                 },
                 Recipe::Assembly(plan) => {
+                    if plan.pieces.iter().any(|p| matches!(p, Piece::Prefix(_))) {
+                        if escaped {
+                            return Err(invalid(
+                                "cannot nest escaped bit operations, use the original",
+                            ));
+                        }
+                        escaped = true;
+                    }
                     if plan.column_layout().is_some() {
                         columns += 1;
                         if columns > 2 {
@@ -832,7 +848,7 @@ impl Repository {
         edit: Edit,
         message: &str,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
-        self.record_edit(parent, branch, Recipe::Edit(edit), message, false, None)
+        self.record_edit(parent, branch, Recipe::Edit(edit), message, Check::Full)
     }
 
     /// Verify a position-preserving edit using a previously checked local
@@ -844,7 +860,7 @@ impl Repository {
         edit: Edit,
         message: &str,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
-        self.record_edit(parent, branch, Recipe::Edit(edit), message, true, None)
+        self.record_edit(parent, branch, Recipe::Edit(edit), message, Check::Indexed)
     }
 
     /// Assemble ranges of the same recorded file on a fresh branch.
@@ -855,7 +871,7 @@ impl Repository {
         plan: Assembly,
         message: &str,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
-        self.record_edit(parent, branch, Recipe::Assembly(plan), message, false, None)
+        self.record_edit(parent, branch, Recipe::Assembly(plan), message, Check::Full)
     }
 
     /// Check an assignment using locally retained, source-authenticated
@@ -868,7 +884,26 @@ impl Repository {
         message: &str,
         reader: super::FieldReader,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
-        self.record_edit(parent, branch, Recipe::Assembly(op), message, false, Some(reader))
+        self.record_edit(
+            parent,
+            branch,
+            Recipe::Assembly(op),
+            message,
+            Check::Fields(Box::new(reader)),
+        )
+    }
+
+    /// Reject a direct edit or assembly that does not match the
+    /// independently rendered target before creating the branch.
+    pub fn commit_expected(
+        &self,
+        parent: Hash,
+        branch: &str,
+        recipe: Recipe,
+        message: &str,
+        expected: Hash,
+    ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
+        self.record_edit(parent, branch, recipe, message, Check::Expected(expected))
     }
 
     fn record_edit(
@@ -877,8 +912,7 @@ impl Repository {
         branch: &str,
         recipe: Recipe,
         message: &str,
-        indexed: bool,
-        fields: Option<super::FieldReader>,
+        check: Check,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
         super::validate_new_ref_name(branch)?;
         if message.trim().is_empty() {
@@ -907,19 +941,26 @@ impl Repository {
             .get(&path)
             .ok_or_else(|| RepoError::FileNotFound(path.clone()))?;
         self.check_restorable(source)?;
-        let proof = match (&recipe, indexed) {
-            (Recipe::Edit(edit), true) => {
-                Some(super::range_index::Proof::open(self, source, edit)?)
-            },
-            (_, false) => None,
-            _ => return Err(invalid("unsupported indexed operation")),
-        };
         let map = self.resolve_recipe(recipe.clone())?;
-        let field_indexed = fields.is_some();
-        let hash = match (&proof, fields, &recipe) {
-            (None, Some(reader), Recipe::Assembly(op)) => reader.target(source, op.clone())?,
-            (Some(proof), None, _) => proof.compute(self, &map)?.hash,
-            (None, None, _) => map.replay(self.objects(), &mut super::VerifyOnly)?,
+        let indexed = matches!(check, Check::Indexed);
+        let field_indexed = matches!(check, Check::Fields(_));
+        let mut proof = None;
+        let hash = match (check, &recipe) {
+            (Check::Fields(reader), Recipe::Assembly(op)) => reader.target(source, op.clone())?,
+            (Check::Indexed, Recipe::Edit(edit)) => {
+                let index = super::range_index::Proof::open(self, source, edit)?;
+                let hash = index.compute(self, &map)?.hash;
+                proof = Some(index);
+                hash
+            },
+            (Check::Full, _) => map.replay(self.objects(), &mut super::VerifyOnly)?,
+            (Check::Expected(id), _) => {
+                let hash = map.replay(self.objects(), &mut super::VerifyOnly)?;
+                if hash != id {
+                    return Err(invalid("edit disagrees with expected file digest"));
+                }
+                hash
+            },
             _ => return Err(invalid("unsupported indexed operation")),
         };
         if hash == source.content_hash && map.size() == source.size {

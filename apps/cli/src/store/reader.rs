@@ -193,6 +193,13 @@ impl ContentMap {
                     Piece::Copy { at, .. } => Source::Copy(at),
                     Piece::Literal(bytes) => Source::Literal(bytes.into()),
                     Piece::Fill { value, .. } => Source::Fill(value),
+                    Piece::Prefix(p) => {
+                        let mut input = vec![0; p.input as usize];
+                        if source.read_at(objects, p.at, &mut input)? != input.len() {
+                            return Err(invalid("short escaped prefix input"));
+                        }
+                        Source::Literal(p.replay(&input).map_err(invalid)?.into())
+                    },
                     Piece::Column(field) => {
                         let spec = field.layout();
                         let mut table = vec![0; spec.table_bytes()];

@@ -122,6 +122,13 @@ pub struct Jpeg {
 /// Baseline, 8-bit, single interleaved scan, with one distinct table
 /// dedicated to Y. Do not guess the meaning of shared or RGB components.
 pub fn jpeg(bytes: &[u8]) -> Result<Jpeg> {
+    jpeg_header(bytes, true)
+}
+
+// A DC edit never changes a quantizer, so a shared luma/chroma
+// quantizer is harmless there. Scaling the matrix still requires
+// independent ownership of the luma table.
+pub(crate) fn jpeg_header(bytes: &[u8], dedicated: bool) -> Result<Jpeg> {
     let bytes = &bytes[..bytes.len().min(MAX_JPEG_HEADER)];
     if !bytes.starts_with(&[0xff, 0xd8]) {
         return Err("expected JPEG SOI");
@@ -188,7 +195,9 @@ pub fn jpeg(bytes: &[u8]) -> Result<Jpeg> {
                     return Err("expected a single complete baseline scan");
                 }
                 let y = components[0];
-                if components[1..].contains(&y) || components.iter().any(|&c| tables[c].is_none()) {
+                if (dedicated && components[1..].contains(&y))
+                    || components.iter().any(|&c| tables[c].is_none())
+                {
                     return Err("missing or shared luma table");
                 }
                 return Ok(Jpeg {

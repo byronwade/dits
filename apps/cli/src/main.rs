@@ -60,6 +60,10 @@ enum Commands {
     Relight(commands::relight::RelightArgs),
     /// Scale PCM audio or 3D coordinates, or edit a repeated binary field
     Samples(commands::samples::SampleArgs),
+    /// Prepare a fresh coefficient-preserving JPEG for fixed-width shifts
+    PrepareJpeg(commands::jpeg::PrepareJpegArgs),
+    /// Shift luma in an existing or prepared baseline JPEG
+    JpegShift(commands::jpeg::JpegShiftArgs),
     /// Scale JPEG or ProRes luma matrices for a header-only contrast effect
     MatrixScale(commands::matrix_scale::MatrixScaleArgs),
     /// Commit an RGB color table alongside an unchanged master
@@ -1212,6 +1216,8 @@ async fn main() {
         Commands::PrepareHevc(_) => "prepare-hevc",
         Commands::Relight(_) => "relight",
         Commands::Samples(_) => "samples",
+        Commands::PrepareJpeg(_) => "prepare-jpeg",
+        Commands::JpegShift(_) => "jpeg-shift",
         Commands::MatrixScale(_) => "matrix-scale",
         Commands::Look(_) => "look",
         Commands::Render(_) => "render",
@@ -1328,6 +1334,8 @@ async fn main() {
         Commands::PrepareHevc(args) => commands::prepare_hevc::run(args),
         Commands::Relight(args) => commands::relight::record(args),
         Commands::Samples(args) => commands::samples::record(args),
+        Commands::PrepareJpeg(args) => commands::jpeg::prepare(args),
+        Commands::JpegShift(args) => commands::jpeg::record(args),
         Commands::MatrixScale(args) => commands::matrix_scale::record(args),
         Commands::Look(args) => commands::look::record(args),
         Commands::Render(args) => commands::look::render(args).await,

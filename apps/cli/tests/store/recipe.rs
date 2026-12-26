@@ -625,3 +625,72 @@ fn repeated_rotated_source_with_a_replaced_header_survives_arbitrary_seeks() {
         assert_eq!(bytes[..n], expected[pos..pos + n]);
     }
 }
+
+#[test]
+fn escaped_prefix_materializes_only_the_bounded_scan_and_checks_nested_input() {
+    use dits_core::{
+        assemble::{Assembly, Piece},
+        entropy::Prefix,
+    };
+    let f = Fixture::new();
+    let mut data = vec![0x45, 0x7f, 0xfb];
+    data.extend(media(433, 16000));
+    let base = f.commit_file("take.raw", &data);
+    let root = source(&f.repo, base);
+    let (mut p, bytes) = Prefix::plan(1, &data[1..3], 2, 1, 3, 7).unwrap();
+    let make = |from: Edit, spec| Assembly {
+        manifest:    from.manifest,
+        path:        from.path,
+        source_size: from.length,
+        pieces:      vec![
+            Piece::Copy { at: 0, length: 1 },
+            Piece::Prefix(spec),
+            Piece::Copy { at: 3, length: from.length - 3 },
+        ],
+    };
+    p.output += 1;
+    let err = f
+        .repo
+        .commit_assembly(base, "bad", make(root.clone(), p.clone()), "mismatch");
+    assert!(err.is_err());
+    assert!(f.repo.find_revision("bad").is_err());
+    p.output -= 1;
+    let (commit, entry) = f
+        .repo
+        .commit_assembly(base, "edited", make(root, p), "prefix")
+        .unwrap();
+    let mut expected = data.clone();
+    expected.splice(1..3, bytes);
+    check(&f.repo, &entry, &expected);
+    let (repeat, _) = Prefix::plan(1, &expected[1..3], 1, 0, 1, 0).unwrap();
+    let err = f.repo.commit_assembly(
+        commit.hash,
+        "nested",
+        make(source(&f.repo, commit.hash), repeat),
+        "cannot nest",
+    );
+    assert!(err.unwrap_err().to_string().contains("cannot nest"));
+    assert!(f.repo.find_revision("nested").is_err());
+    assert_eq!(f.read("take.raw"), data);
+    assert_eq!(f.head(), base);
+}
+
+#[test]
+fn mismatched_target_cannot_publish_a_valid_recipe() {
+    let f = Fixture::new();
+    let base = f.commit_file("take.raw", b"ABCD");
+    let mut edit = source(&f.repo, base);
+    edit.patches
+        .push(Patch { at: 2, remove: 1, data: vec![b'Q'] });
+    let plan = Recipe::Edit(edit);
+    let record = |expected| {
+        f.repo
+            .commit_expected(base, "other", plan.clone(), "proof", expected)
+    };
+    assert!(record(Hasher::hash(b"ABQS")).is_err());
+    assert!(f.repo.find_revision("other").is_err());
+    let (_, entry) = record(Hasher::hash(b"ABQD")).unwrap();
+    check(&f.repo, &entry, b"ABQD");
+    assert_eq!(f.head(), base);
+    assert_eq!(f.read("take.raw"), b"ABCD");
+}

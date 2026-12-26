@@ -44,6 +44,13 @@ pub fn inspect_file(
             {
                 "ProRes DC"
             },
+            Recipe::Assembly(a)
+                if a.pieces
+                    .iter()
+                    .any(|p| matches!(p, dits_core::assemble::Piece::Prefix(_))) =>
+            {
+                "escaped bit prefix"
+            },
             Recipe::Assembly(_) => "assembly",
             Recipe::Residual(_) => "entropy-coded residuals",
             Recipe::Reapply(_) => "reapplied edit",

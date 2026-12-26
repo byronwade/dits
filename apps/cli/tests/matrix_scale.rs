@@ -89,3 +89,69 @@ fn add_detects_many_irregular_repetitions_and_replays_them_as_one_pattern() {
     assert!(entry.chunks[0].size < 2200);
     assert_eq!(repo.reconstruct_entry_bytes(&entry).unwrap(), data);
 }
+
+#[test]
+fn jpeg_shift_refusals_dry_run_and_both_replay_kinds_leave_masters_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repository::init(tmp.path()).unwrap();
+    let path = tmp.path().join("photo.jpg");
+    let prepared = tmp.path().join("prepped.jpg");
+    let data = jpeg();
+    fs::write(&path, &data).unwrap();
+    let command = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dits"))
+            .current_dir(tmp.path())
+            .args(args)
+            .assert()
+    };
+    command(&["prepare-jpeg", "photo.jpg", "photo.jpg"]).failure();
+    command(&["prepare-jpeg", "photo.jpg", ".dits/unsafe.jpg"]).failure();
+    assert!(!tmp.path().join(".dits/unsafe.jpg").exists());
+    command(&["prepare-jpeg", "photo.jpg", "prepped.jpg", "--json"]).success();
+    let base = fs::read(&prepared).unwrap();
+    command(&["prepare-jpeg", "photo.jpg", "prepped.jpg"]).failure();
+    repo.add("photo.jpg").unwrap();
+    repo.add("prepped.jpg").unwrap();
+    repo.commit("source").unwrap();
+    let id = repo.head().unwrap();
+    let index = fs::read(tmp.path().join(".dits/index")).unwrap();
+    command(&["jpeg-shift", "photo.jpg", "--delta", "2", "--fixed", "-b", "fixed"]).failure();
+    command(&["jpeg-shift", "photo.jpg", "--delta", "3", "--exact-dc", "-b", "fail"]).failure();
+    assert!(repo.find_revision("fixed").is_err());
+    assert!(repo.find_revision("fail").is_err());
+    let dry =
+        command(&["jpeg-shift", "photo.jpg", "--delta", "2", "--json", "--dry-run"]).success();
+    let stats: serde_json::Value = serde_json::from_slice(&dry.get_output().stdout).unwrap();
+    assert_eq!(stats["quantized_dc"], 1);
+    assert_eq!(stats["codes_added"], 1);
+    assert_eq!(stats["fixed"], false);
+    assert!(stats["commit"].is_null());
+    command(&["jpeg-shift", "photo.jpg", "--delta", "2", "--exact-dc", "-b", "bit"]).success();
+    command(&["jpeg-shift", "prepped.jpg", "--delta", "-6", "--fixed", "-b", "fixed"]).success();
+    for (branch, file, bytes, fixed) in
+        [("bit", "photo.jpg", &data, false), ("fixed", "prepped.jpg", &base, true)]
+    {
+        let commit = repo.find_revision(branch).unwrap();
+        let mut tree = repo.manifest_of(&commit).unwrap();
+        let entry = tree.remove(file).unwrap();
+        let recipe = repo.recipe(&entry).unwrap().unwrap();
+        let actual = repo.reconstruct_entry_bytes(&entry).unwrap();
+        if fixed {
+            assert!(matches!(recipe, Recipe::Edit(_)));
+            assert_eq!(actual.len(), bytes.len());
+            assert!((1..=2).contains(&actual.iter().zip(bytes).filter(|(x, y)| x != y).count()));
+        } else {
+            assert!(matches!(recipe, Recipe::Assembly(_)));
+            assert_eq!(actual.len(), bytes.len() + 1);
+            assert_eq!(entry.content_hash.to_hex(), stats["expected_blake3"].as_str().unwrap());
+            assert_eq!(actual[actual.len() - 3], 0xaf);
+        }
+        command(&["cat", file, "-s", branch])
+            .success()
+            .stdout(actual);
+    }
+    assert_eq!(repo.head().unwrap(), id);
+    assert_eq!(fs::read(tmp.path().join(".dits/index")).unwrap(), index);
+    assert_eq!(fs::read(&path).unwrap(), data);
+    assert_eq!(fs::read(&prepared).unwrap(), base);
+}

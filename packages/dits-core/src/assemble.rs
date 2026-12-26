@@ -3,6 +3,7 @@
 //! previously generated output. No forward references or recursive copies.
 use crate::{
     column::Column,
+    entropy::{Prefix, MAX_BUFFER},
     prores::Run,
     recipe::{MAX_LITERAL, MAX_LOGICAL, MAX_PATH},
     Hash,
@@ -20,6 +21,7 @@ pub enum Piece {
     Fill { value: u8, length: u64 },
     ProRes(Run),
     Column(Column),
+    Prefix(Prefix),
 }
 
 impl Piece {
@@ -29,6 +31,7 @@ impl Piece {
             Self::Literal(bytes) => bytes.len() as u64,
             Self::ProRes(run) => run.output_len(),
             Self::Column(field) => field.layout().length,
+            Self::Prefix(p) => u64::from(p.output),
         }
     }
 }
@@ -126,6 +129,7 @@ impl Assembly {
         let mut copied = false;
         let mut video = false;
         let mut budget = MAX_LITERAL;
+        let (mut left_in, mut left_out) = (MAX_BUFFER, MAX_BUFFER);
         for piece in &self.pieces {
             let length = piece.size();
             if length == 0 || length > MAX_LOGICAL - total {
@@ -158,6 +162,13 @@ impl Assembly {
                     budget = budget.checked_sub(bytes.len()).ok_or("too many literals")?
                 }
                 Piece::Fill { .. } => {}
+                Piece::Prefix(p) => {
+                    p.validate(self.source_size)?;
+                    left_in = left_in.checked_sub(p.input).ok_or("escaped input limit")?;
+                    left_out = left_out
+                        .checked_sub(p.output)
+                        .ok_or("escaped output limit")?;
+                }
                 Piece::Column(_) => {
                     if video || self.column_layout().is_none() {
                         return Err("invalid column assembly");
@@ -173,6 +184,9 @@ impl Assembly {
                 }
             }
             previous = Some(piece);
+        }
+        if video && left_in != MAX_BUFFER {
+            return Err("mixed table and escaped prefix operations");
         }
         if !copied {
             return Err("an assembly must reference at least one source range");

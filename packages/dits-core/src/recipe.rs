@@ -6,6 +6,7 @@ use crate::{
     assemble::{Assembly, Piece, MAX_PIECES},
     column::{Column, Key as ColumnKey, Layout, MAX_WIDTH},
     combine::Reapply,
+    entropy::Prefix,
     lighting::{Frame, Key, Lighting, MAX_KEYS},
     prores::{Policy, Run, MAX_DRIFT},
     residual::{Part, Residual, MAX_MODEL},
@@ -504,6 +505,14 @@ impl Recipe {
                             out.extend([2, *value]);
                             put_integer(&mut out, *length);
                         }
+                        Piece::Prefix(p) => {
+                            out.push(5);
+                            put_integer(&mut out, p.at);
+                            put_integer(&mut out, u64::from(p.input));
+                            put_integer(&mut out, u64::from(p.output));
+                            out.extend([p.skip, p.pad, p.width]);
+                            put_integer(&mut out, u64::from(p.value));
+                        }
                         Piece::Column(column) => {
                             out.push(4);
                             let s = column.layout();
@@ -760,6 +769,19 @@ impl Recipe {
                             value: input.byte()?,
                             length: input.integer()?,
                         },
+                        5 => {
+                            let small =
+                                |n: u64| u32::try_from(n).map_err(|_| "escaped field too large");
+                            Piece::Prefix(Prefix {
+                                at: input.integer()?,
+                                input: small(input.integer()?)?,
+                                output: small(input.integer()?)?,
+                                skip: input.byte()?,
+                                pad: input.byte()?,
+                                width: input.byte()?,
+                                value: small(input.integer()?)?,
+                            })
+                        }
                         4 if !table_seen => {
                             table_seen = true;
                             let small =

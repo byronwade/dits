@@ -12,15 +12,13 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
 };
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
 use dits_core::{
     recipe::{MAX_BLOCKS, MAX_BLOCK_SIZE},
     weighted::{self, author, color::Channels, GOP},
 };
 use serde::Serialize;
-
-use crate::util::metadata_component;
 
 const START: [u8; 4] = [0, 0, 0, 1];
 const PROFILE: &str = concat!(
@@ -564,39 +562,7 @@ fn prepare(input: &Path, candidate: &Path, reference: &Path, plan: Plan) -> Resu
 }
 
 pub fn run(args: PrepareArgs) -> Result<()> {
-    let input = args
-        .input
-        .canonicalize()
-        .context("input must be a local file")?;
-    ensure!(input.is_file(), "input must be a regular file");
-    let parent = args
-        .output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?;
-    let target = parent.join(
-        args.output
-            .file_name()
-            .ok_or_else(|| anyhow!("missing output filename"))?,
-    );
-    ensure!(
-        target
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("mp4")),
-        "choose a new .mp4 output path"
-    );
-    for path in [&input, &target] {
-        ensure!(
-            metadata_component(&path.to_string_lossy().replace('\\', "/")).is_none(),
-            "cannot use repository metadata paths"
-        );
-    }
-    ensure!(
-        !target.try_exists()? && target.symlink_metadata().is_err(),
-        "refusing to replace {}",
-        target.display()
-    );
+    let (input, parent, target) = super::prepared_paths(&args.input, &args.output, &["mp4"])?;
     let plan = Plan::read(&input, &args)?;
     let dir = tempfile::Builder::new()
         .prefix(".dits-hevc-")
