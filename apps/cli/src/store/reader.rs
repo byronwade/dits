@@ -132,6 +132,10 @@ impl ContentMap {
         Self { size, layer: Some(Arc::new(layer)), ..Self::default() }
     }
 
+    pub(super) fn layer(&self) -> Option<&Layer> {
+        self.layer.as_deref()
+    }
+
     pub(super) fn period(&self) -> Option<u64> {
         if let Some(layer) = &self.layer {
             return layer.period();

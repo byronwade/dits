@@ -69,6 +69,7 @@ byte zero, after selection and repetition, before corrections.
 | 5 | Bits (u8, 9…16), offset (signed i32, nonzero magnitude less than 2^bits), begin, length, period, active (each u64). Apply within the specified range to unsigned right-aligned little-endian words. Clamp to 0…2^bits−1. Use even byte counts and positions, a positive length divisible by period, 0 < active ≤ period and (2,2) for a uniform offset. |
 | 6 | Mode (u8), field width and count (u32 each), one pattern, then shortest unsigned LEB128 gaps after the previous field, starting at zero. Mode 0 replaces each field with width pattern bytes (1…65,536). Mode 1 maps every field byte through a 256-byte pattern (width 1…16 MiB). Accept 1…1,048,576 disjoint in-bounds fields. |
 | 7 | Sample type (u8), amount (signed i32), start and count (u64 each), stride and active byte count (u32 each). Apply to the first active bytes of each record. Require count > 0, 0 < active ≤ stride, whole active samples and the last active byte inside the prediction. |
+| 8 | Layout (u8), width, height, rectangle left, top, width, height (u32 each), key count (u16), then each frame index (u64) and four signed i32 offsets. See the lighting rules below. |
 
 Transform 7 type 0 adds −255…255 to unsigned bytes with saturation. Types
 1…6 are signed 16, 24, 32-bit PCM, each little then big endian. Apply the
@@ -80,6 +81,42 @@ infinities and NaNs retain their bits. Gains and scales have maximum
 magnitude 16. Reject neutral amounts. A seek into a partial word reads up
 to three additional bytes at each end, computes whole samples, then crops.
 Container recognition and gain estimation are optional writer heuristics.
+
+#### Lighting rules
+
+The layout byte indexes this zero-based sequence in order.
+
+1. Codes 0…5 are `gray8`, `rgb24`, `rgba`, `yuv420p`, `yuv422p`, `yuv444p`.
+2. Codes 6…8 are `gray16le`, `rgb48le`, `rgba64le`.
+3. Codes 9…17 are planar YUV in groups of three (420, 422, 444) for
+   10, 12, then 16 bits, all right-aligned little-endian words.
+
+Require tightly packed complete frames. Each dimension must be 1…65,535.
+Round chroma plane dimensions up at odd sizes. For words, use the alignment
+rules for transform 5. Affect gray, RGB or the Y plane. Preserve alpha
+and chroma. A rectangle has positive size and is entirely within the
+frame. Require 1…4096 strictly increasing, in-bounds zero-based keys.
+Offsets are sample units in top-left, top-right, bottom-left, bottom-right
+order. Magnitudes must be less than 2^bits. At least one must be nonzero.
+Corners on a singleton axis must agree along that axis.
+
+A single key changes exactly that frame. Outside the rectangle or before
+the first or after the last key, retain the input. Inside, interpolate
+offsets linearly between neighboring frames and bilinearly between corner
+pixel centers. Use exact rational weights (zero on the right or bottom
+along a singleton axis). For the combined offset z, add floor(z + 1/2)
+to each active sample and saturate to the unsigned range of its bit
+depth. A rounded offset of zero is an identity. No color-space or gamma
+conversion occurs. All products fit in signed 128-bit integers.
+
+For repeating sources, a cache may reuse one transformed cycle only when
+the effect in every frame of the new cycle is proven identical. Within
+one segment, interpolated offsets lie inside the convex hull of the eight
+corner values at the two temporal endpoints. If all eight map to one
+rounding interval, every intermediate pixel maps to that interval too.
+The full digest still consumes every logical byte.
+
+#### Literal corrections
 
 Each correction encodes the gap after the previous removal (initial position
 zero), removal length and inserted length as shortest unsigned LEB128 values,
@@ -137,7 +174,8 @@ The old reader rejects the new storage value. Do not mix writers on the same
 repository. Use the updated CLI on every peer before writing these entries.
 The fetch handshake advertises a reader generation. Generation 1 reads the
 original kinds 1…3 and transforms through 6. Generation 2 adds kind 4,
-generation 3 adds transform 7 and generation 4 adds kind 5. A newer reader accepts older senders. An older
+generation 3 adds transform 7, generation 4 adds kind 5 and generation 5
+adds transform 8. A newer reader accepts older senders. An older
 reader rejects an unsupported generation, even on a branch without edits. Unsupported
 versions fail before publication. Export a prior or new version via `dits cat
 FILE --source REV --output NEW_FILE` or a verified archive to move bytes to

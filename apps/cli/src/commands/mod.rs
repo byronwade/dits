@@ -21,6 +21,7 @@ pub mod describe;
 pub mod facr;
 pub mod facr_demo;
 pub mod fetch_objects;
+pub mod grade;
 pub mod grep;
 pub mod inspect;
 pub mod inspect_file;

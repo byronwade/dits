@@ -5,6 +5,7 @@
 use crate::{
     assemble::{Assembly, Piece, MAX_PIECES},
     combine::Reapply,
+    lighting::{Frame, Key, Lighting, MAX_KEYS},
     residual::{Part, Residual, MAX_MODEL},
     samples::{Field, Format, Samples},
     sites::{Sites, MAX_PATTERN},
@@ -58,6 +59,7 @@ pub enum Transform {
     Tables(Vec<[u8; 256]>),
     Sites(Sites),
     Samples(Samples),
+    Lighting(Lighting),
     /// Signed 16-bit little-endian samples. Q16 gain, round half up, saturate.
     Gain(i32),
     /// Native, right-aligned unsigned 16-bit little-endian samples. All
@@ -147,6 +149,7 @@ impl Transform {
     /// True for transforms that need complete little-endian samples.
     pub fn needs_pairs(&self) -> bool {
         matches!(self, Self::Gain(_) | Self::Words { .. })
+            || matches!(self, Self::Lighting(light) if light.frame().bits()>8)
     }
 
     /// Transform a contiguous range. Sample-based transforms require alignment.
@@ -156,6 +159,7 @@ impl Transform {
             Self::Identity => {}
             Self::Sites(sites) => sites.apply(offset, bytes),
             Self::Samples(s) => s.apply(offset, bytes)?,
+            Self::Lighting(light) => light.apply(offset, bytes)?,
             Self::Add {
                 delta,
                 period,
@@ -333,6 +337,11 @@ impl Edit {
             .ok_or("invalid repeat length")?;
         if matches!(&self.transform, Transform::Sites(sites) if sites.end() > predicted) {
             return Err("site past end of input");
+        }
+        if let Transform::Lighting(light) = &self.transform {
+            if light.span().1 > predicted || !predicted.is_multiple_of(light.frame().bytes()) {
+                return Err("lighting requires complete frames and in-range keyframes");
+            }
         }
         if let Transform::Samples(samples) = &self.transform {
             if samples.field.end()? > predicted {
@@ -552,6 +561,20 @@ impl Recipe {
                         for &at in sites.offsets() {
                             put_integer(&mut out, at - previous);
                             previous = at + u64::from(sites.width());
+                        }
+                    }
+                    Transform::Lighting(light) => {
+                        let frame = light.frame();
+                        out.extend([8, frame.code()]);
+                        for v in frame.dimensions().into_iter().chain(light.rect()) {
+                            out.extend(v.to_le_bytes());
+                        }
+                        out.extend((light.keys().len() as u16).to_le_bytes());
+                        for k in light.keys() {
+                            out.extend(k.frame.to_le_bytes());
+                            for value in k.corners {
+                                out.extend(value.to_le_bytes());
+                            }
                         }
                     }
                     Transform::Samples(samples) => {
@@ -781,6 +804,24 @@ impl Recipe {
                             },
                             amount,
                         })
+                    }
+                    8 => {
+                        let frame = Frame::decode(input.byte()?, input.u32()?, input.u32()?)?;
+                        let rect = [input.u32()?, input.u32()?, input.u32()?, input.u32()?];
+                        let count = u16::from_le_bytes(input.array()?) as usize;
+                        if count > MAX_KEYS || input.0.len() < 24 * count {
+                            return Err("invalid lighting keys");
+                        }
+                        let mut keys = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            let frame = input.u64()?;
+                            let mut corners = [0; 4];
+                            for q in &mut corners {
+                                *q = i32::from_le_bytes(input.array()?);
+                            }
+                            keys.push(Key { frame, corners });
+                        }
+                        Transform::Lighting(Lighting::new(frame, rect, keys)?)
                     }
                     _ => return Err("unknown transformation"),
                 };

@@ -180,6 +180,10 @@ impl Plan {
         };
         match &edit.transform {
             Transform::Identity => {}
+            Transform::Lighting(l) if l.span() != (0, size) => {
+                let (begin, end) = l.span();
+                mark(begin, end - begin)?;
+            }
             Transform::Sites(sites) => {
                 for at in sites.offsets() {
                     mark(*at, u64::from(sites.width()))?;

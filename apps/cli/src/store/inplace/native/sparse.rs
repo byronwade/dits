@@ -114,6 +114,10 @@ impl Regions {
                                 self.cover(at, u64::from(sites.width()))?;
                             }
                         },
+                        Transform::Lighting(ref light) => {
+                            let (begin, end) = light.span();
+                            self.cover(begin, end - begin)?;
+                        },
                         Transform::Region { begin, length, .. }
                         | Transform::Words { begin, length, .. } => self.cover(begin, length)?,
                         _ => return Err(invalid("unsupported sparse transform")),

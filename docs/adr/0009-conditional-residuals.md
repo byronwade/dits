@@ -73,8 +73,9 @@ encoder decisions. Different encodings have different object hashes.
 
 ### Publication, compatibility and verification
 
-The receiver handshake adds recipe generation 4. It accepts generations
-1 through 4. Earlier clients reject generation 4. Upgrade every participant
+The receiver handshake adds recipe generation 4. Peers at that level accept
+generations 1 through 4. See [ADR 0005](0005-verified-byte-recipes.md)
+for later additions. Earlier clients reject generation 4. Upgrade every participant
 before use. Existing entries retain their identities without migration.
 Export via `dits cat FILE -s REV -o NEW` to transfer a flattened version to
 an older reader. Keep independent backups.

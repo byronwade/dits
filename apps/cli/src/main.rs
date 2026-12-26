@@ -47,6 +47,8 @@ enum Commands {
     Derive(commands::delivery::DeriveArgs),
     /// Recreate a recorded export locally and verify its full byte identity
     Reproduce(commands::delivery::ReproduceArgs),
+    /// Apply keyframed raw lighting to a full frame or a selected area
+    Grade(commands::grade::GradeArgs),
     /// Scale PCM audio or 3D coordinates, or edit a repeated binary field
     Samples(commands::samples::SampleArgs),
     /// Scale JPEG or ProRes luma matrices for a header-only contrast effect
@@ -1189,6 +1191,7 @@ async fn main() {
         Commands::Add { .. } => "add",
         Commands::Derive(_) => "derive",
         Commands::Reproduce(_) => "reproduce",
+        Commands::Grade(_) => "grade",
         Commands::Samples(_) => "samples",
         Commands::MatrixScale(_) => "matrix-scale",
         Commands::Look(_) => "look",
@@ -1301,6 +1304,7 @@ async fn main() {
         Commands::Add { files } => commands::add(&files),
         Commands::Derive(args) => commands::delivery::derive(args).await,
         Commands::Reproduce(args) => commands::delivery::reproduce(args).await,
+        Commands::Grade(args) => commands::grade::record(args),
         Commands::Samples(args) => commands::samples::record(args),
         Commands::MatrixScale(args) => commands::matrix_scale::record(args),
         Commands::Look(args) => commands::look::record(args),

@@ -419,6 +419,59 @@ impl Layer {
         self.base.check_available(objects)
     }
 
+    /// A repeating master may have a non-repeating grade. Reuse the raw
+    /// cycle exactly, and its transformed bytes only if the arithmetic
+    /// proves that the entire window has the same spatial effect.
+    fn replay_lighting(
+        &self,
+        objects: &ObjectStore,
+        sink: &mut dyn ContentSink,
+    ) -> Result<Option<Hash>, RepoError> {
+        let e = &self.edit;
+        let Transform::Lighting(light) = &e.transform else {
+            return Ok(None);
+        };
+        if self.prior.is_some()
+            || self.residuals.is_some()
+            || !e.patches.is_empty()
+            || e.start != 0
+            || e.repeat != 1
+            || e.length != self.base.size()
+        {
+            return Ok(None);
+        }
+        let Some(p) = self
+            .base
+            .period()
+            .filter(|p| *p <= 32 << 20 && p.is_multiple_of(light.frame().bytes()))
+        else {
+            return Ok(None);
+        };
+        let window = ((WINDOW as u64 / p).max(1) * p).min(e.length);
+        let mut source = vec![0; window as usize];
+        if self.base.read_at(objects, 0, &mut source)? != source.len() {
+            return Err(invalid("short light source"));
+        }
+        let mut buf = vec![0; source.len()];
+        let mut offset = 0;
+        let mut previous = None;
+        let mut hash = Hasher::new();
+        while offset < e.length {
+            let n = window.min(e.length - offset);
+            let signature = light.constant(offset, offset + n);
+            let out = &mut buf[..n as usize];
+            if signature.is_none() || signature != previous {
+                out.copy_from_slice(&source[..n as usize]);
+                light.apply(offset, out).map_err(invalid)?;
+                previous = signature;
+            }
+            hash.update(out);
+            sink.append(out)?;
+            offset += n;
+        }
+        Ok(Some(hash.finalize()))
+    }
+
     /// A proof of a repeating byte sequence, used only to avoid rebuilding
     /// identical ranges. The full BLAKE3 still consumes every logical byte.
     pub(super) fn period(&self) -> Option<u64> {
@@ -432,7 +485,7 @@ impl Layer {
             .filter(|p| edit.length.is_multiple_of(*p))
             .or_else(|| (edit.repeat > 1).then_some(edit.length))?;
         let align = match &edit.transform {
-            Transform::Samples(_) => return None,
+            Transform::Samples(_) | Transform::Lighting(_) => return None,
             Transform::Identity => 1,
             Transform::Add { period, .. } => *period,
             Transform::Tables(t) => t.len() as u64,
@@ -464,6 +517,7 @@ impl Layer {
                 .or_else(|| (edit.repeat > 1).then_some(edit.length))?
         };
         let alignment = match &edit.transform {
+            Transform::Lighting(_) => 1,
             Transform::Samples(_) => return None,
             Transform::Words { period, begin, length, .. }
                 if *begin == 0 && *length == edit.length * edit.repeat =>
@@ -494,6 +548,12 @@ impl Layer {
             edit.transform
         {
             if offset < begin + length && begin < end {
+                return false;
+            }
+        }
+        if let Transform::Lighting(l) = &edit.transform {
+            let (begin, stop) = l.span();
+            if offset < stop && begin < end {
                 return false;
             }
         }
@@ -639,6 +699,11 @@ impl ContentMap {
         objects: &ObjectStore,
         sink: &mut dyn ContentSink,
     ) -> Result<Hash, RepoError> {
+        if let Some(layer) = self.layer() {
+            if let Some(hash) = layer.replay_lighting(objects, sink)? {
+                return Ok(hash);
+            }
+        }
         if let Some(hash) = self.replay_blocks(objects, sink)? {
             return Ok(hash);
         }

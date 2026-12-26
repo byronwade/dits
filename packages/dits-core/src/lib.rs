@@ -19,6 +19,7 @@ pub mod combine;
 pub mod compose;
 pub mod delivery;
 pub mod hash;
+pub mod lighting;
 pub mod look;
 pub mod predict;
 pub mod quantize;
