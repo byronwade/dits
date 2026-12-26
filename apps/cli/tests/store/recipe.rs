@@ -381,3 +381,40 @@ fn public_copy_ranges_are_checked_and_resolve_from_the_recorded_source() {
     assert_eq!(f.read("take.raw"), b"dirty master");
     assert!(!f.repo.branch_exists("bad").unwrap());
 }
+
+#[test]
+fn high_bit_depth_odd_reads_and_automatic_luma() {
+    let f = Fixture::new();
+    let bytes: Vec<u8> = (0..552_960)
+        .map(|n| ((n * 31 + 5) % 1024) as u16)
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let parent = f.commit_file("take.raw", &bytes);
+    let mut edit = source(&f.repo, parent);
+    let mut expected = bytes.clone();
+    for (i, pair) in expected.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        if i % 23040 < 15360 {
+            *pair = (u16::from_le_bytes(*pair) + 64).min(1023).to_le_bytes();
+        }
+    }
+    edit.transform = Transform::Words {
+        bits:   10,
+        delta:  64,
+        begin:  0,
+        length: bytes.len() as u64,
+        period: 46080,
+        active: 30720,
+    };
+    let (_, entry) = f
+        .repo
+        .commit_edit(parent, "toned", edit, "brightness")
+        .unwrap();
+    check(&f.repo, &entry, &expected);
+    f.write("take.raw", &expected);
+    let stats = f.repo.add("take.raw").unwrap();
+    assert_eq!(stats.recipe_files, 1);
+    f.repo.commit("external grade").unwrap();
+    let auto = f.repo.head_tree().unwrap().remove("take.raw").unwrap();
+    check(&f.repo, &auto, &expected);
+    assert_eq!(auto.chunks[0].hash, entry.chunks[0].hash);
+}

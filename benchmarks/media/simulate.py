@@ -68,7 +68,7 @@ def inspect(work, branch, path):
         elif root[8] == 2:
             name_len = int.from_bytes(root[41:43], "little")
             tag = root[43+name_len+24]
-            label += "/" + {0: "patch", 1: "brightness", 2: "tables", 3: "gain", 4: "region"}.get(tag, f"tag-{tag}")
+            label += "/" + {0: "patch", 1: "brightness", 2: "tables", 3: "gain", 4: "region", 5: "word-offset"}.get(tag, f"tag-{tag}")
         else:
             label += f"/kind-{root[8]}"
     return label, bytes(e["content_hash"]).hex(), e["size"]

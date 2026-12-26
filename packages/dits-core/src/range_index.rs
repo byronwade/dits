@@ -180,7 +180,11 @@ impl Plan {
         };
         match &edit.transform {
             Transform::Identity => {}
-            Transform::Region { begin, length, .. } => mark(*begin, *length)?,
+            Transform::Region { begin, length, .. } | Transform::Words { begin, length, .. }
+                if *length < size =>
+            {
+                mark(*begin, *length)?
+            }
             _ => {
                 return Err(
                     "indexed edits need a local --within interval or equal-length corrections",

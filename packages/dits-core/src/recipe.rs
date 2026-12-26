@@ -49,6 +49,16 @@ pub enum Transform {
     Tables(Vec<[u8; 256]>),
     /// Signed 16-bit little-endian samples. Q16 gain, round half up, saturate.
     Gain(i32),
+    /// Native, right-aligned unsigned 16-bit little-endian samples. All
+    /// coordinates are in bytes and refer to complete samples.
+    Words {
+        bits: u8,
+        delta: i32,
+        begin: u64,
+        length: u64,
+        period: u64,
+        active: u64,
+    },
 }
 
 impl Transform {
@@ -90,13 +100,44 @@ impl Transform {
                 }
                 Ok(())
             }
+            Self::Words {
+                bits,
+                delta,
+                begin,
+                length,
+                period,
+                active,
+            } => {
+                if !(9..=16).contains(bits)
+                    || *delta == 0
+                    || delta.unsigned_abs() >= 1u32 << bits
+                    || *active == 0
+                    || active > period
+                    || *period > MAX_LOGICAL
+                    || (active == period && *period != 2)
+                    || (begin | length | period | active) & 1 != 0
+                    || *length == 0
+                    || !length.is_multiple_of(*period)
+                    || begin
+                        .checked_add(*length)
+                        .is_none_or(|end| end > MAX_LOGICAL)
+                {
+                    return Err("invalid unsigned word brightness range");
+                }
+                Ok(())
+            }
             Self::Tables(tables) if !(1..=4).contains(&tables.len()) => Err("invalid table count"),
             Self::Gain(q) if !(-16 * 65536..=16 * 65536).contains(q) => Err("gain out of range"),
             _ => Ok(()),
         }
     }
 
-    /// Transform a contiguous range. PCM ranges must start and end on a sample.
+    /// True for transforms that need complete little-endian samples.
+    pub fn needs_pairs(&self) -> bool {
+        matches!(self, Self::Gain(_) | Self::Words { .. })
+    }
+
+    /// Transform a contiguous range. Sample-based transforms require alignment.
     pub fn apply(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
         self.validate()?;
         match self {
@@ -170,6 +211,46 @@ impl Transform {
                     }
                 }
             }
+            Self::Words {
+                bits,
+                delta,
+                begin,
+                length,
+                period,
+                active,
+            } => {
+                if offset & 1 != 0 || bytes.len() & 1 != 0 {
+                    return Err("unaligned word range");
+                }
+                let start = offset.max(*begin);
+                let end = offset
+                    .saturating_add(bytes.len() as u64)
+                    .min(begin + length);
+                if start < end {
+                    let limit = (1_i32 << bits) - 1;
+                    let mut rest = &mut bytes[(start - offset) as usize..(end - offset) as usize];
+                    let mut pos = (start - begin) % period;
+                    while !rest.is_empty() {
+                        let n = if active == period {
+                            rest.len()
+                        } else {
+                            (period - pos).min(rest.len() as u64) as usize
+                        };
+                        let (span, tail) = rest.split_at_mut(n);
+                        let used = if active == period {
+                            n
+                        } else {
+                            active.saturating_sub(pos).min(n as u64) as usize
+                        };
+                        for sample in span[..used].as_chunks_mut::<2>().0 {
+                            let x = i32::from(u16::from_le_bytes(*sample));
+                            *sample = ((x + delta).clamp(0, limit) as u16).to_le_bytes();
+                        }
+                        pos = 0;
+                        rest = tail;
+                    }
+                }
+            }
             Self::Gain(q) => {
                 if offset & 1 != 0 || bytes.len() & 1 != 0 {
                     return Err("unaligned PCM range");
@@ -236,8 +317,13 @@ impl Edit {
             .checked_mul(self.repeat)
             .filter(valid)
             .ok_or("invalid repeat length")?;
-        if matches!(self.transform, Transform::Gain(_)) && (self.start | self.length) & 1 != 0 {
-            return Err("unaligned PCM source");
+        if self.transform.needs_pairs() && (self.start | self.length) & 1 != 0 {
+            return Err("unaligned sample source");
+        }
+        if let Transform::Words { begin, length, .. } = &self.transform {
+            if begin + length > predicted {
+                return Err("word brightness range past end of source");
+            }
         }
         if let Transform::Region { begin, length, .. } = &self.transform {
             if begin + length > predicted || *length == predicted {
@@ -393,6 +479,20 @@ impl Recipe {
                             out.extend(table);
                         }
                     }
+                    Transform::Words {
+                        bits,
+                        delta,
+                        begin,
+                        length,
+                        period,
+                        active,
+                    } => {
+                        out.extend([5, *bits]);
+                        out.extend(delta.to_le_bytes());
+                        for n in [begin, length, period, active] {
+                            out.extend(n.to_le_bytes());
+                        }
+                    }
                     Transform::Gain(q) => {
                         out.push(3);
                         out.extend(q.to_le_bytes());
@@ -503,6 +603,14 @@ impl Recipe {
                     3 => Transform::Gain(i32::from_le_bytes(input.array()?)),
                     4 => Transform::Region {
                         delta: i16::from_le_bytes(input.array()?),
+                        begin: input.u64()?,
+                        length: input.u64()?,
+                        period: input.u64()?,
+                        active: input.u64()?,
+                    },
+                    5 => Transform::Words {
+                        bits: input.byte()?,
+                        delta: i32::from_le_bytes(input.array()?),
                         begin: input.u64()?,
                         length: input.u64()?,
                         period: input.u64()?,

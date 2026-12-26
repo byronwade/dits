@@ -328,3 +328,123 @@ fn streaming_offset_inference_covers_clipping_boundaries_and_planar_layouts() {
     assert!(!fit.extend(&[3, 3, 4, 3], &[3, 4, 4, 3]));
     assert!(OffsetFit::new(5).finish().is_none());
 }
+
+#[test]
+fn word_offsets_have_canonical_bytes_and_reject_invalid_layouts() {
+    let mut edit = sample();
+    edit.transform = Transform::Words {
+        bits: 10,
+        delta: -64,
+        begin: 12,
+        length: 480,
+        period: 12,
+        active: 8,
+    };
+    let expected = hex::decode(format!(
+        "444954535243500102{}010078000000000000000000020000000000000100000000000000050ac0ffffff0c00000000000000e0010000000000000c00000000000000080000000000000000000000",
+        "00".repeat(32))).unwrap();
+    let encoded = Recipe::Edit(edit.clone()).encode().unwrap();
+    assert_eq!(expected, encoded);
+    assert_eq!(
+        Recipe::decode(&expected).unwrap(),
+        Recipe::Edit(edit.clone())
+    );
+    for i in 0..encoded.len() {
+        assert!(Recipe::decode(&encoded[..i]).is_err());
+    }
+    for (i, x) in [
+        (7, 2),
+        (68, 77),
+        (69, 0),
+        (69, 8),
+        (69, 17),
+        (74, 1),
+        (82, 1),
+        (90, 0),
+        (98, 15),
+    ] {
+        let mut wrong = encoded.clone();
+        wrong[i] = x;
+        assert!(
+            Recipe::decode(&wrong).is_err(),
+            "unexpectedly accepted change to byte {i}"
+        );
+    }
+    for (bits, delta, begin, length, period, active) in [
+        (8, 2, 0, 512, 2, 2),
+        (17, 2, 0, 512, 2, 2),
+        (10, 0, 0, 512, 2, 2),
+        (10, -1024, 0, 512, 2, 2),
+        (16, 65536, 0, 512, 2, 2),
+        (16, 3, 1, 480, 4, 2),
+        (10, -11, 34, 480, 4, 2),
+        (12, 8, 0, 480, 16, 7),
+        (12, 8, 0, 480, 16, 16),
+        (12, 8, 0, 480, 16, 0),
+        (12, 8, 0, 480, 16, 18),
+        (12, 8, 0, 480, 0, 0),
+    ] {
+        edit.transform = Transform::Words {
+            bits,
+            delta,
+            begin,
+            length,
+            period,
+            active,
+        };
+        assert!(edit.output_size().is_err(), "{:?}", edit.transform);
+    }
+}
+
+#[test]
+fn native_word_inference_and_clipping_are_exact_across_sample_depths() {
+    for bits in 9..=16 {
+        let peak = (1_i32 << bits) - 1;
+        for delta in [-255, 43] {
+            for (period, active) in [(90, 60), (64, 32), (96, 32), (8, 6), (2, 2)] {
+                let old: Vec<u8> = (0..period * 300)
+                    .map(|i| ((i * 6271 + 260) & peak) as u16)
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                let new: Vec<u8> = old
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .map(|(i, pair)| {
+                        let value = i32::from(u16::from_le_bytes(*pair));
+                        let y = if (2 * i as i32) % period < active {
+                            (value + delta).clamp(0, peak)
+                        } else {
+                            value
+                        };
+                        y as u16
+                    })
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                let mut fit = OffsetFit::words(&old, &new, old.len() as u64).unwrap();
+                for (x, y) in old.chunks(268).zip(new.chunks(268)) {
+                    assert!(fit.extend(x, y), "failed for {bits} bits, period {period}");
+                }
+                let model = fit.finish().unwrap();
+                let mut actual = old.clone();
+                for (i, x) in actual.chunks_mut(94).enumerate() {
+                    model.apply(i as u64 * 94, x).unwrap();
+                }
+                assert!(new == actual, "wrong output for {model:?}");
+                assert!(model.apply(1, &mut [0; 2]).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn pcm_header_does_not_bias_gain_estimates() {
+    for q in [32768, 88474, -65536] {
+        let mut source = b"RIFF\x40\xca\x08\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00\x80\xbb\x00\x00\x00\xee\x02\x00\x04\x00\x10\x00data\x20\xca\x08\x00".to_vec();
+        source.extend((0..48_000).map(|i| ((7919 * i + 3) % 255) as u8));
+        let mut target = source.clone();
+        Transform::Gain(q).apply(0, &mut target[44..]).unwrap();
+        assert_eq!(choose(&source, &target, 576044), Some(Transform::Gain(q)));
+    }
+}

@@ -23,6 +23,18 @@ enum Layout {
     Yuv420p,
     Yuv422p,
     Yuv444p,
+    Gray16le,
+    Rgb48le,
+    Rgba64le,
+    Yuv420p10le,
+    Yuv422p10le,
+    Yuv444p10le,
+    Yuv420p12le,
+    Yuv422p12le,
+    Yuv444p12le,
+    Yuv420p16le,
+    Yuv422p16le,
+    Yuv444p16le,
 }
 
 #[derive(Debug, Args)]
@@ -53,9 +65,9 @@ pub struct EditArgs {
     /// Repeat the selected range
     #[arg(long, default_value_t = 1)]
     repeat:     u64,
-    /// Saturating code-value offset for raw frames only (-255 to 255)
+    /// Raw code-value offset, clamped to the layout’s sample precision
     #[arg(long,allow_negative_numbers=true,requires="layout",conflicts_with_all=["gain_q16","curves"])]
-    brightness: Option<i16>,
+    brightness: Option<i32>,
     /// Only grade this byte interval (OFFSET:LENGTH), preserving the rest
     #[arg(long, requires = "brightness", value_name = "OFFSET:LENGTH")]
     within:     Option<String>,
@@ -106,56 +118,63 @@ fn brightness(args: &EditArgs, length: u64) -> Result<Transform> {
             Ok((begin.parse::<u64>()?, bytes.parse::<u64>()?))
         })
         .transpose()?;
-    let (begin, length) = interval.unwrap_or((0, length));
-    let dims = args.width.zip(args.height);
-    let (period, active) = match layout {
-        Layout::Gray8 | Layout::Rgb24 | Layout::Rgba => {
-            let stride = match layout {
-                Layout::Gray8 => 1,
-                Layout::Rgb24 => 3,
-                _ => 4,
-            };
-            let frame = match dims {
-                Some((w, h)) => (u64::from(w) * u64::from(h))
-                    .checked_mul(stride)
-                    .context("frame size overflow")?,
-                None => stride,
-            };
-            ensure!(
-                frame > 0 && begin.is_multiple_of(frame) && length.is_multiple_of(frame),
-                "incomplete packed frame or pixel"
-            );
-            if stride == 4 {
-                (4, 3)
-            } else {
-                (1, 1)
-            }
-        },
-        Layout::Yuv420p | Layout::Yuv422p | Layout::Yuv444p => {
-            let (w, h) = dims.context("planar YUV needs --width and --height")?;
-            ensure!(w > 0 && h > 0, "empty frame");
-            let y = u64::from(w) * u64::from(h);
-            let cw = if matches!(layout, Layout::Yuv444p) {
-                w
-            } else {
-                w.div_ceil(2)
-            };
-            let ch = if matches!(layout, Layout::Yuv420p) {
-                h.div_ceil(2)
-            } else {
-                h
-            };
-            let frame = (u64::from(cw) * u64::from(ch))
-                .checked_mul(2)
-                .and_then(|c| c.checked_add(y))
-                .context("frame size overflow")?;
-            ensure!(
-                begin.is_multiple_of(frame) && length.is_multiple_of(frame),
-                "incomplete planar frame"
-            );
-            (frame, y)
-        },
+    let (width, bits, stride, active, chroma) = match layout {
+        Layout::Gray8 => (1, 8, 1, 1, None),
+        Layout::Rgb24 => (1, 8, 3, 3, None),
+        Layout::Rgba => (1, 8, 4, 3, None),
+        Layout::Gray16le => (2, 16, 1, 1, None),
+        Layout::Rgb48le => (2, 16, 3, 3, None),
+        Layout::Rgba64le => (2, 16, 4, 3, None),
+        Layout::Yuv420p => (1, 8, 1, 1, Some((2, 2))),
+        Layout::Yuv422p => (1, 8, 1, 1, Some((2, 1))),
+        Layout::Yuv444p => (1, 8, 1, 1, Some((1, 1))),
+        Layout::Yuv420p10le => (2, 10, 1, 1, Some((2, 2))),
+        Layout::Yuv422p10le => (2, 10, 1, 1, Some((2, 1))),
+        Layout::Yuv444p10le => (2, 10, 1, 1, Some((1, 1))),
+        Layout::Yuv420p12le => (2, 12, 1, 1, Some((2, 2))),
+        Layout::Yuv422p12le => (2, 12, 1, 1, Some((2, 1))),
+        Layout::Yuv444p12le => (2, 12, 1, 1, Some((1, 1))),
+        Layout::Yuv420p16le => (2, 16, 1, 1, Some((2, 2))),
+        Layout::Yuv422p16le => (2, 16, 1, 1, Some((2, 1))),
+        Layout::Yuv444p16le => (2, 16, 1, 1, Some((1, 1))),
     };
+    let (w, h) = match args.width.zip(args.height) {
+        Some(dims) => dims,
+        None if chroma.is_none() => (1, 1),
+        _ => bail!("planar YUV needs --width and --height"),
+    };
+    ensure!(w > 0 && h > 0, "empty frame");
+    let pixels = u64::from(w) * u64::from(h);
+    let frame = if let Some((horizontal, vertical)) = chroma {
+        let chroma_plane = u64::from(w.div_ceil(horizontal)) * u64::from(h.div_ceil(vertical));
+        chroma_plane
+            .checked_mul(2)
+            .and_then(|n| pixels.checked_add(n))
+    } else {
+        pixels.checked_mul(stride)
+    }
+    .and_then(|n| n.checked_mul(width))
+    .context("frame size overflow")?;
+    let (period, active) = if chroma.is_some() {
+        (frame, width * pixels)
+    } else if stride == active {
+        (width, width)
+    } else {
+        (stride * width, active * width)
+    };
+    let predicted = length
+        .checked_mul(args.repeat)
+        .context("repeat size overflow")?;
+    let (begin, count) = interval.unwrap_or((0, predicted));
+    ensure!(
+        length.is_multiple_of(frame) && begin.is_multiple_of(frame) && count.is_multiple_of(frame),
+        "incomplete frame or pixel"
+    );
+    if width == 2 {
+        return Ok(Transform::Words { bits, delta, begin, length: count, period, active });
+    }
+    let delta = i16::try_from(delta).context("8-bit brightness must be within -255..255")?;
+    let length = count;
     Ok(if interval.is_some() {
         Transform::Region { delta, begin, length, period, active }
     } else {

@@ -60,27 +60,44 @@ pub fn choose(base: &[u8], target: &[u8], logical_size: u64) -> Option<Transform
         );
     }
 
-    // Estimate a PCM gain with integer least squares. Ignore clipped
-    // observations and test the adjacent Q16 values to absorb rounding.
+    // Estimate PCM gain from independently aligned windows. A WAV
+    // header or footer can skew the combined least-squares estimate by
+    // many Q16 steps even if every actual sample fits exactly. Use both
+    // the median window and the whole sample and pay for all exceptions.
     if logical_size.is_multiple_of(2) && base.len().is_multiple_of(2) {
-        let (mut xy, mut xx) = (0i128, 0i128);
-        for (a, b) in base
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(target.as_chunks::<2>().0)
-        {
-            let x = i128::from(i16::from_le_bytes(*a));
-            let y = i128::from(i16::from_le_bytes(*b));
-            if (-32767..32767).contains(&y) {
-                xy += x * y;
-                xx += x * x;
+        let mut values = Vec::new();
+        let estimate = |xy: i128, xx: i128| {
+            ((65536 * xy + xx / 2).div_euclid(xx)).clamp(-16 * 65536, 16 * 65536) as i32
+        };
+        let mut total = (0, 0);
+        let span = base.len().div_ceil(14).max(64) * 2;
+        for (left, right) in base.chunks(span).zip(target.chunks(span)) {
+            let (mut xy, mut xx) = (0i128, 0i128);
+            for (a, b) in left.as_chunks::<2>().0.iter().zip(right.as_chunks::<2>().0) {
+                let x = i128::from(i16::from_le_bytes(*a));
+                let y = i128::from(i16::from_le_bytes(*b));
+                if (-32767..32767).contains(&y) {
+                    xy += x * y;
+                    xx += x * x;
+                }
+            }
+            if xx > 0 {
+                total.0 += xy;
+                total.1 += xx;
+                values.push(estimate(xy, xx));
             }
         }
-        if xx > 0 {
-            let q = ((65536 * xy + xx / 2).div_euclid(xx)).clamp(-16 * 65536, 16 * 65536) as i32;
-            for value in [q, q - 1, q + 1] {
-                consider(Transform::Gain(value), 4);
+        if !values.is_empty() {
+            values.sort_unstable();
+            let median = values[values.len() / 2];
+            let whole = estimate(total.0, total.1);
+            for q in [median, whole]
+                .into_iter()
+                .take(1 + usize::from(median != whole))
+            {
+                for value in [q, q - 1, q + 1] {
+                    consider(Transform::Gain(value), 4);
+                }
             }
         }
     }
@@ -201,8 +218,9 @@ pub struct OffsetFit {
     begin: Option<u64>,
     end: u64,
     gap: Option<u64>,
-    low: i16,
-    high: i16,
+    low: i32,
+    high: i32,
+    maximum: i32,
     periodic: Option<Vec<(u64, u64)>>,
 }
 
@@ -216,19 +234,61 @@ impl OffsetFit {
             gap: None,
             low: -255,
             high: 255,
+            maximum: 255,
             periodic: None,
         }
     }
 
-    fn observe(&mut self, x: u8, y: u8) -> bool {
-        let delta = i16::from(y) - i16::from(x);
+    fn observe(&mut self, x: i32, y: i32) -> bool {
+        if x > self.maximum || y > self.maximum {
+            return false;
+        }
+        let delta = y - x;
         if y != 0 {
             self.low = self.low.max(delta);
         }
-        if y != 255 {
+        if y != self.maximum {
             self.high = self.high.min(delta);
         }
         self.low <= self.high
+    }
+
+    /// Also try right-aligned little-endian words. The observed peak picks
+    /// a plausible precision. Full replay remains the acceptance test.
+    pub fn words(base: &[u8], target: &[u8], size: u64) -> Option<Self> {
+        if base.len() != target.len()
+            || !size.is_multiple_of(2)
+            || !base.len().is_multiple_of(2)
+            || base == target
+        {
+            return None;
+        }
+        let left = base.as_chunks::<2>().0;
+        let right = target.as_chunks::<2>().0;
+        let peak = left
+            .iter()
+            .chain(right)
+            .map(|pair| u16::from_le_bytes(*pair))
+            .max()?;
+        let bits = (16 - peak.leading_zeros()).max(9);
+        let maximum = (1_i32 << bits) - 1;
+        let mut fit = Self {
+            maximum,
+            low: -maximum,
+            high: maximum,
+            ..Self::new(size / 2)
+        };
+        for (a, b) in left.iter().zip(right) {
+            if a != b
+                && !fit.observe(
+                    i32::from(u16::from_le_bytes(*a)),
+                    i32::from(u16::from_le_bytes(*b)),
+                )
+            {
+                return None;
+            }
+        }
+        Some(fit)
     }
 
     /// Reject unrelated samples before starting an exhaustive search.
@@ -239,7 +299,7 @@ impl OffsetFit {
             && base
                 .iter()
                 .zip(target)
-                .all(|(&a, &b)| a == b || test.observe(a, b))
+                .all(|(&a, &b)| a == b || test.observe(i32::from(a), i32::from(b)))
     }
 
     /// Infer common planar luma layouts by bounding the first active
@@ -270,12 +330,28 @@ impl OffsetFit {
 
     /// Consume contiguous bytes. Once false is returned discard this fit.
     pub fn extend(&mut self, base: &[u8], target: &[u8]) -> bool {
-        let at = self.cursor;
-        if base.len() != target.len() || base.len() as u64 > self.size - at {
+        if base.len() != target.len() {
             return false;
         }
-        self.cursor += base.len() as u64;
+        if self.maximum != 255 {
+            if !base.len().is_multiple_of(2) {
+                return false;
+            }
+            let words = |pair: &[u8; 2]| i32::from(u16::from_le_bytes(*pair));
+            let pairs = base
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(words)
+                .zip(target.as_chunks::<2>().0.iter().map(words));
+            return self.samples(pairs);
+        }
+        let at = self.cursor;
+        if base.len() as u64 > self.size - at {
+            return false;
+        }
         if self.periodic.is_none() && base == target {
+            self.cursor += base.len() as u64;
             if self.begin.is_some() && self.gap.is_none() {
                 let clipped = if self.low > 0 { 255 } else { 0 };
                 if let Some(n) = base.iter().position(|&x| x != clipped) {
@@ -284,10 +360,29 @@ impl OffsetFit {
             }
             return true;
         }
-        for (i, (&x, &y)) in base.iter().zip(target).enumerate() {
+        self.samples(
+            base.iter()
+                .zip(target)
+                .map(|(&a, &b)| (i32::from(a), i32::from(b))),
+        )
+    }
+
+    fn samples(&mut self, pairs: impl ExactSizeIterator<Item = (i32, i32)>) -> bool {
+        let at = self.cursor;
+        if pairs.len() as u64 > self.size - at {
+            return false;
+        }
+        self.cursor += pairs.len() as u64;
+        for (i, (x, y)) in pairs.enumerate() {
+            if x > self.maximum || y > self.maximum {
+                return false;
+            }
             let pos = at + i as u64;
             if x == y {
-                if self.begin.is_none() || (x == 255 && self.low > 0) || (x == 0 && self.high < 0) {
+                if self.begin.is_none()
+                    || (x == self.maximum && self.low > 0)
+                    || (x == 0 && self.high < 0)
+                {
                     continue;
                 }
                 self.gap.get_or_insert(pos);
@@ -319,6 +414,24 @@ impl OffsetFit {
         }
         let begin = self.begin?;
         let delta = if self.low > 0 { self.low } else { self.high };
+        if self.maximum != 255 {
+            let (begin, length, period, active) = match self.periodic {
+                Some(choices) => {
+                    let &(p, a) = choices.first()?;
+                    (0, self.size, p, a)
+                }
+                None => (begin, self.end - begin, 1, 1),
+            };
+            return Some(Transform::Words {
+                bits: self.maximum.count_ones() as u8,
+                delta,
+                begin: begin * 2,
+                length: length * 2,
+                period: period * 2,
+                active: active * 2,
+            });
+        }
+        let delta = delta as i16;
         if let Some(choices) = self.periodic {
             let &(period, active) = choices.first()?;
             return Some(Transform::Add {

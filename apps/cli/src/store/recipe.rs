@@ -144,7 +144,12 @@ impl Layer {
             Transform::Add { period, .. } => *period,
             Transform::Tables(t) => t.len() as u64,
             Transform::Gain(_) => 2,
-            Transform::Region { .. } => return None,
+            Transform::Words { period, begin, length, .. }
+                if *begin == 0 && *length == edit.length * edit.repeat =>
+            {
+                *period
+            },
+            Transform::Words { .. } | Transform::Region { .. } => return None,
         };
         period.is_multiple_of(align).then_some(period)
     }
@@ -163,7 +168,12 @@ impl Layer {
                 .or_else(|| (edit.repeat > 1).then_some(edit.length))?
         };
         let alignment = match &edit.transform {
-            Transform::Region { .. } | Transform::Identity => 1,
+            Transform::Words { period, begin, length, .. }
+                if *begin == 0 && *length == edit.length * edit.repeat =>
+            {
+                *period
+            },
+            Transform::Words { .. } | Transform::Region { .. } | Transform::Identity => 1,
             Transform::Add { period, .. } => *period,
             Transform::Gain(_) => 2,
             Transform::Tables(t) => t.len() as u64,
@@ -173,7 +183,9 @@ impl Layer {
 
     pub(super) fn matches_template(&self, offset: u64, end: u64) -> bool {
         let edit = &self.edit;
-        if let Transform::Region { begin, length, .. } = edit.transform {
+        if let Transform::Region { begin, length, .. } | Transform::Words { begin, length, .. } =
+            edit.transform
+        {
             if offset < begin + length && begin < end {
                 return false;
             }
@@ -234,8 +246,8 @@ impl Layer {
             return Ok(());
         }
         let transform = &self.edit.transform;
-        if matches!(transform, Transform::Gain(_)) && (offset & 1 != 0 || out.len() & 1 != 0) {
-            // Pull the adjoining byte for an odd seek into a PCM sample.
+        if transform.needs_pairs() && (offset & 1 != 0 || out.len() & 1 != 0) {
+            // Pull the adjoining byte for an odd seek into a word.
             let skip = (offset & 1) as usize;
             let mut aligned = vec![0; (skip + out.len()).next_multiple_of(2)];
             self.raw(objects, offset & !1, &mut aligned)?;

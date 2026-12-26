@@ -95,10 +95,28 @@ def raw(seed, w, h, n, layout, rgb):
         return a.tobytes()
 
     cases = []
-    if fmt == "yuv420p10le":
-        values = np.frombuffer(buf, "<u2").reshape(n, -1).copy()
-        values[:, :active] = np.minimum(values[:, :active] + 64, 1023)
-        cases.append(Case("10bit-luma-plus-64", values.tobytes()))
+    if fmt.endswith("le"):
+        bits = int(fmt[-4:-2]) if fmt.startswith("yuv") else 16
+        def words(delta, begin=0, end=n):
+            values = np.frombuffer(buf, "<u2").reshape(n, -1).copy()
+            if fmt.startswith("yuv"):
+                samples = values[begin:end, :w*h]
+            elif fmt == "rgba64le":
+                samples = values.reshape(n, -1, 4)[begin:end, :, :3]
+            else:
+                samples = values[begin:end]
+            for row in samples:
+                row[:] = np.clip(row.astype(np.int32)+delta, 0, (1 << bits)-1)
+            return values.tobytes()
+
+        for delta in [1 << (bits-4), -(1 << (bits-3))]:
+            args = ("--brightness", delta, "--layout", layout, "--width", w, "--height", h)
+            label = "10bit-luma-plus-64" if fmt == "yuv420p10le" and delta == 64 else f"{bits}bit-brightness-{delta:+d}"
+            cases.append(Case(label, words(delta), args))
+        first, last = n//3, n//3+max(1, n//4)
+        args = ("--brightness", 193, "--layout", layout, "--width", w, "--height", h,
+                "--within", f"{first*frame}:{(last-first)*frame}")
+        cases.append(Case(f"{bits}bit-shot-only", words(193, first, last), args))
     else:
         for delta in [17, -23]:
             args = ("--brightness", delta, "--layout", layout, "--width", w, "--height", h)
@@ -371,7 +389,9 @@ def catalog(profile, seed, gpus, select):
     small = profile in ("smoke", "matrix")
     if "video" in select:
         rgb = footage(seed, w, h, n)
-        for layout in ["gray8", "rgb24", "rgba", "yuv420p", "yuv422p", "yuv444p", "yuv420p10le"]:
+        for layout in ["gray8", "rgb24", "rgba", "yuv420p", "yuv422p", "yuv444p",
+                       "gray16le", "rgb48le", "rgba64le",
+                       *(f"yuv{c}p{bits}le" for bits in (10, 12, 16) for c in (420, 422, 444))]:
             yield "video", f"raw-{layout}", shape, lambda kind=layout: raw(seed, w, h, n, kind, rgb)
         for fmt in VIDEO:
             yield "video", fmt, shape, lambda kind=fmt: encoded_video(seed, w, h, n, kind, rgb)

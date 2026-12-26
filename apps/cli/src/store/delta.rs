@@ -164,7 +164,8 @@ impl Repository {
         });
         let mut fit =
             (!exact_offset && OffsetFit::plausible(&sample, &target)).then(|| OffsetFit::new(size));
-        if transform.is_none() && fit.is_none() {
+        let mut words = OffsetFit::words(&sample, &target, size);
+        if transform.is_none() && fit.is_none() && words.is_none() {
             return Ok(None);
         }
         let mut corrections = transform.as_ref().map(|_| Corrections::default());
@@ -190,13 +191,19 @@ impl Repository {
             {
                 fit = None;
             }
+            if words
+                .as_mut()
+                .is_some_and(|f| !f.extend(&old[..n], &new[..n]))
+            {
+                words = None;
+            }
             if let Some(residuals) = &mut corrections {
                 edit.transform.apply(pos, &mut old[..n]).map_err(invalid)?;
                 if !residuals.extend(&old[..n], &new[..n], budget) {
                     corrections = None;
                 }
             }
-            if corrections.is_none() && fit.is_none() {
+            if corrections.is_none() && fit.is_none() && words.is_none() {
                 return Ok(None);
             }
             pos += n as u64;
@@ -205,7 +212,10 @@ impl Repository {
             return Ok(None);
         }
         let patches = corrections.map(Corrections::finish);
-        if let Some(transform) = fit.and_then(OffsetFit::finish) {
+        if let Some(transform) = fit
+            .and_then(OffsetFit::finish)
+            .or_else(|| words.and_then(OffsetFit::finish))
+        {
             if patches
                 .as_ref()
                 .is_none_or(|p| p.iter().map(|r| 3 + r.data.len()).sum::<usize>() > 34)
