@@ -6,6 +6,11 @@
 
 use std::os::unix::fs::FileExt;
 
+use dits_core::{
+    combine::Aligned,
+    recipe::{Edit, Recipe, Transform},
+};
+
 use super::*;
 
 pub(super) const VERSION: &[u8; 8] = b"DITSUND\x02";
@@ -77,6 +82,36 @@ impl Transfer {
         Ok((open(self.from, id.before)?, open(self.to, id.after)?))
     }
 
+    /// For a direct length-preserving parent/child pair, both recordings
+    /// share exactly the same input. Reconstruct that input once per pass.
+    /// Still open both recorded maps and verify both complete identities.
+    fn direct(
+        &self,
+        repo: &Repository,
+        old: &ManifestEntry,
+        new: &ManifestEntry,
+    ) -> Result<Option<(bool, Edit)>, RepoError> {
+        for (child, parent, reverse) in [(new, self.from, false), (old, self.to, true)] {
+            let Some(program @ (Recipe::Edit(_) | Recipe::Reapply(_))) = repo.recipe(child)? else {
+                continue;
+            };
+            let edit = repo.edit_body(program)?;
+            if edit.path != self.identity.path
+                || edit.manifest != repo.load_commit(&parent)?.manifest
+                || Aligned::new(&edit, old.size).is_err()
+            {
+                continue;
+            }
+            // Fall back to the normal range reader when a sample could
+            // straddle adjacent windows in this loop.
+            if matches!(&edit.transform,Transform::Samples(s) if !s.field.aligned(WINDOW as u64)) {
+                continue;
+            }
+            return Ok(Some((reverse, edit)));
+        }
+        Ok(None)
+    }
+
     fn pass(
         &self,
         repo: &Repository,
@@ -90,6 +125,16 @@ impl Transfer {
         let (old, new) = self.recordings(repo, file)?;
         let mut prior = repo.open_entry(&old)?;
         let mut next = repo.open_entry(&new)?;
+        let pair = self.direct(repo, &old, &new)?;
+        let direct = pair
+            .as_ref()
+            .map(|(reverse, edit)| {
+                Aligned::new(edit, old.size)
+                    .map(|command| (*reverse, command))
+                    .map_err(invalid)
+            })
+            .transpose()?;
+        let mut child_hash = Hasher::new();
         let n = old.size.min(WINDOW as u64) as usize;
         let (mut a, mut b, mut current) = (vec![0; n], vec![0; n], vec![0; n]);
         let mut position = 0;
@@ -97,8 +142,23 @@ impl Transfer {
         while position < old.size {
             let n = (old.size - position).min(WINDOW as u64) as usize;
             let (a, b, current) = (&mut a[..n], &mut b[..n], &mut current[..n]);
-            prior.read_exact(a)?;
-            next.read_exact(b)?;
+            if let Some((reverse, command)) = &direct {
+                // The inverse is never guessed. To undo lossy operations,
+                // load the immutable parent and reproduce the child again.
+                let (parent, child) = if *reverse {
+                    next.read_exact(b)?;
+                    (&*b, &mut *a)
+                } else {
+                    prior.read_exact(a)?;
+                    (&*a, &mut *b)
+                };
+                child.copy_from_slice(parent);
+                command.apply(position, child).map_err(invalid)?;
+                child_hash.update(child);
+            } else {
+                prior.read_exact(a)?;
+                next.read_exact(b)?;
+            }
             file.read_exact_at(current, position)?;
             if current != a {
                 // Recovery may restart at any point, even in the middle of
@@ -138,8 +198,21 @@ impl Transfer {
             }
             position += n as u64;
         }
-        prior.verify_to_end()?;
-        next.verify_to_end()?;
+        if let Some((reverse, _)) = direct {
+            let expected = if reverse {
+                next.verify_to_end()?;
+                old.content_hash
+            } else {
+                prior.verify_to_end()?;
+                new.content_hash
+            };
+            if child_hash.finalize() != expected {
+                return Err(invalid("direct edit does not match its recorded file"));
+            }
+        } else {
+            prior.verify_to_end()?;
+            next.verify_to_end()?;
+        }
         if write {
             file.sync_all()?;
             self.identity.verify_after_write(file, full, undo)?;
@@ -310,6 +383,47 @@ mod tests {
         assert!(Transfer::decode(&wire).is_err());
         update.to = update.from;
         assert!(Transfer::decode(&update.encode()).is_err());
+    }
+
+    #[test]
+    fn a_window_straddling_edit_reads_its_parent_in_both_directions() {
+        use dits_core::recipe::Patch;
+        let root = tempfile::tempdir().unwrap();
+        let repo = Repository::init(root.path()).unwrap();
+        let file = "shot.raw";
+        let path = root.path().join(file);
+        let mut a = vec![245u8; WINDOW + 35];
+        a[157..19000].fill(255);
+        a[WINDOW + 10..WINDOW + 13].fill(12);
+        let mut b: Vec<_> = a.iter().map(|&v| v.saturating_add(20)).collect();
+        b[WINDOW - 3..WINDOW + 7].fill(35);
+        let n = a.iter().zip(&b).filter(|(x, y)| x != y).count() as u64;
+        fs::write(&path, &a).unwrap();
+        repo.add(file).unwrap();
+        let first = repo.commit("original").unwrap().hash;
+        let tree = repo.load_commit(&first).unwrap().manifest;
+        let mut edit = Edit::source(tree, file.into(), a.len() as u64);
+        edit.transform = Transform::Add { delta: 20, period: 1, active: 1 };
+        edit.patches
+            .push(Patch { at: (WINDOW - 3) as u64, remove: 10, data: vec![35; 10] });
+        let (next, entry) = repo.commit_edit(first, "grade", edit, "grade").unwrap();
+        let before = path.metadata().unwrap().ino();
+        for (from, to, expected) in [(first, next.hash, &b), (next.hash, first, &a)] {
+            let (written, _) = repo.restore_streaming(file, from, to).unwrap();
+            assert_eq!(written, n);
+            assert_eq!(path.metadata().unwrap().ino(), before);
+            assert!(fs::read(&path).unwrap() == *expected);
+        }
+        let object = entry.chunks[0].hash.to_hex();
+        let object = repo
+            .dits_dir()
+            .join("objects/chunks")
+            .join(&object[..2])
+            .join(&object[2..]);
+        fs::write(object, b"broken").unwrap();
+        assert!(repo.restore_streaming(file, first, next.hash).is_err());
+        assert!(fs::read(&path).unwrap() == a);
+        assert!(repo.lock().is_ok());
     }
 
     #[test]
