@@ -12,7 +12,9 @@ use dits_core::{
     },
 };
 
-use super::{ContentMap, ContentSink, ObjectError, ObjectStore, RepoError, Repository};
+use super::{
+    residual::Residuals, ContentMap, ContentSink, ObjectError, ObjectStore, RepoError, Repository,
+};
 use crate::{
     core::{Chunk, ChunkRef, FileMode, FileType, Hash, Hasher, ManifestEntry, StorageStrategy},
     util::{metadata_component, validate_repo_relative_path},
@@ -78,6 +80,7 @@ impl Repository {
     pub(super) fn resolve_recipe(&self, mut recipe: Recipe) -> Result<ContentMap, RepoError> {
         enum Step {
             Assembly(Vec<Piece>),
+            Residual(dits_core::residual::Residual),
             Edit { edit: Edit, size: u64, local: Option<History> },
         }
         let mut steps = Vec::new();
@@ -92,6 +95,14 @@ impl Repository {
                         return Err(invalid("recipe depth limit exceeded"));
                     }
                     break ContentMap::blocks(blocks);
+                },
+                Recipe::Residual(r) => {
+                    let source = self.pinned_source(&r.predictor.manifest, &r.predictor.path)?;
+                    if source.size != size {
+                        return Err(invalid("residual source size mismatch"));
+                    }
+                    steps.push(Step::Residual(r));
+                    source
                 },
                 Recipe::Assembly(plan) => {
                     let source = self.pinned_source(&plan.manifest, &plan.path)?;
@@ -147,9 +158,21 @@ impl Repository {
         for step in steps.into_iter().rev() {
             map = match step {
                 Step::Assembly(pieces) => ContentMap::assembled(map, pieces),
+                Step::Residual(r) => {
+                    let size = r.predictor.length;
+                    ContentMap::edited(
+                        size,
+                        Layer {
+                            edit:      r.predictor,
+                            base:      map,
+                            prior:     None,
+                            residuals: Some(Residuals::new(size, r.parts)),
+                        },
+                    )
+                },
                 Step::Edit { edit, size, local } => {
                     let prior = local.filter(|h| !h.edits.is_empty());
-                    ContentMap::edited(size, Layer { edit, base: map, prior })
+                    ContentMap::edited(size, Layer { edit, base: map, prior, residuals: None })
                 },
             };
         }
@@ -385,6 +408,7 @@ pub(super) struct Layer {
     pub(super) edit: Edit,
     pub(super) base: ContentMap,
     prior:           Option<History>,
+    residuals:       Option<Residuals>,
 }
 
 impl Layer {
@@ -392,7 +416,7 @@ impl Layer {
     /// identical ranges. The full BLAKE3 still consumes every logical byte.
     pub(super) fn period(&self) -> Option<u64> {
         let edit = &self.edit;
-        if self.prior.is_some() || !edit.patches.is_empty() {
+        if self.residuals.is_some() || self.prior.is_some() || !edit.patches.is_empty() {
             return None;
         }
         let period = self
@@ -420,7 +444,8 @@ impl Layer {
 
     pub(super) fn template_period(&self) -> Option<u64> {
         let edit = &self.edit;
-        if edit.patches.iter().any(|p| p.remove != p.data.len() as u64) {
+        if self.residuals.is_some() || edit.patches.iter().any(|p| p.remove != p.data.len() as u64)
+        {
             return None;
         }
         let period = if edit.repeat == 1 && edit.start == 0 && edit.length == self.base.size() {
@@ -593,6 +618,9 @@ impl Layer {
         }
         self.projected(objects, offset, out)?;
         correct(patches, offset, out);
+        if let Some(r) = &self.residuals {
+            r.apply(objects, offset, out)?;
+        }
         Ok(())
     }
 }
@@ -691,7 +719,7 @@ impl Repository {
         let (manifest, path) = match &recipe {
             Recipe::Edit(e) => (e.manifest, e.path.clone()),
             Recipe::Assembly(e) => (e.manifest, e.path.clone()),
-            Recipe::Blocks(_) | Recipe::Reapply(_) => {
+            Recipe::Blocks(_) | Recipe::Reapply(_) | Recipe::Residual(_) => {
                 return Err(invalid("a direct edit needs a pinned source"))
             },
         };

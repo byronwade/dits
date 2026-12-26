@@ -510,3 +510,70 @@ async fn indexed_http_reuses_both_edits_and_verifies_each_intermediate_before_pu
     assert!(dst.reconstruct_entry_bytes(&composed).is_err());
     assert!(!dst.reachable().unwrap().problems.is_empty());
 }
+
+#[tokio::test]
+async fn conditional_residuals_travel_once_and_never_accept_damaged_data() {
+    use dits_core::recipe::Recipe;
+    let (temp, source, dest) = pair();
+    let n = 1 << 20;
+    let raw = changes(n);
+    let first = record(&source, &raw);
+    let api = Arc::new(RepoServer::new(temp.path().to_owned())).router();
+    let remote = Peer::http(&format!("{}/repos/source/", serve(api).await)).unwrap();
+    dest.receive(&remote, "main", "main", ReceiveMode::Advance, None)
+        .await
+        .unwrap();
+    // Independent pseudo-random sign channel over the entire frame.
+    let mut state = 0x5187_7a09_u32;
+    let target = raw
+        .iter()
+        .map(|x| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            x.wrapping_add(if state >> 31 == 0 { 16 } else { 18 })
+        })
+        .collect::<Vec<_>>();
+    let next = record(&source, &target);
+    let entry = source
+        .manifest_of(&next)
+        .unwrap()
+        .remove("master.raw")
+        .unwrap();
+    let Some(Recipe::Residual(r)) = source.recipe(&entry).unwrap() else {
+        panic!("expected entropy-coded changes")
+    };
+    assert_eq!(r.parts.len(), 1);
+    let b = r.parts[0];
+    assert!(b.bytes as usize <= n / 8 + 32);
+    let plan = dest
+        .receive(&remote, "main", "main", ReceiveMode::Plan, None)
+        .await
+        .unwrap();
+    assert_eq!(plan.chunk_bytes, u64::from(b.bytes) + entry.chunks[0].size);
+    assert!(plan.chunk_bytes <= n as u64 / 8 + 256);
+    assert_eq!(dest.head().unwrap(), Some(first));
+    let update = dest
+        .receive(&remote, "main", "main", ReceiveMode::Advance, Some(plan.bytes))
+        .await
+        .unwrap();
+    assert!(update.ref_updated);
+    assert_eq!(update.bytes, plan.bytes);
+    assert!(fs::read(dest.work_dir().join("master.raw")).unwrap() == target);
+    assert!(dest.reachable().unwrap().chunks.contains(&b.hash));
+    let repeat = dest
+        .receive(&remote, "main", "main", ReceiveMode::Advance, Some(0))
+        .await
+        .unwrap();
+    assert_eq!((repeat.copied, repeat.bytes), (0, 0));
+    let path = object(&dest, "chunks", b.hash);
+    let mut data = fs::read(&path).unwrap();
+    data[20] ^= 1;
+    fs::write(&path, data).unwrap();
+    assert!(dest.reconstruct_entry_bytes(&entry).is_err());
+    fs::remove_file(path).unwrap();
+    let repaired = dest
+        .receive(&remote, "main", "main", ReceiveMode::Advance, None)
+        .await
+        .unwrap();
+    assert_eq!((repaired.copied, repaired.bytes), (1, u64::from(b.bytes)));
+    assert!(dest.reconstruct_entry_bytes(&entry).unwrap() == target);
+}

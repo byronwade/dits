@@ -24,6 +24,7 @@ pub mod predict;
 pub mod quantize;
 pub mod range_index;
 pub mod recipe;
+pub mod residual;
 pub mod sample_layout;
 pub mod samples;
 pub mod sites;

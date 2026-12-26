@@ -63,6 +63,8 @@ def inspect(work, branch, path):
         assert root[:8] == b"DITSRCP\x01"
         if root[8] == 1:
             label += "/blocks"
+        elif root[8] == 5:
+            label += "/residual"
         elif root[8] == 3:
             label += "/assembly"
         elif root[8] == 2:
@@ -207,6 +209,9 @@ def simulate(args):
             if args.profile == "matrices":
                 from matrices import matrix_catalog
                 groups = matrix_catalog
+            elif args.profile == "residuals":
+                from residuals import residual_catalog
+                groups = residual_catalog
             else:
                 groups = catalog
             for seed in range(args.seed, args.seed+args.rounds):
@@ -275,7 +280,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path, help="new directory for JSON results only")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--binary-source", help="Git commit of the tested binary when different from the harness")
-    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices"], default="smoke")
+    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices", "residuals"], default="smoke")
     parser.add_argument("--categories", nargs="+", default=["video", "photo", "audio", "3d", "opaque"])
     parser.add_argument("--formats", nargs="+")
     parser.add_argument("--gpu", action="append", type=int, default=[], help="add NVENC trials for a local GPU index")

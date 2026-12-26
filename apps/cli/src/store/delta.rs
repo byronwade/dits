@@ -57,6 +57,7 @@ impl Repository {
                 // version rather than unconditionally storing a new master.
                 let (id, path) = match self.recipe(base)? {
                     Some(Recipe::Edit(e)) => (e.manifest, e.path),
+                    Some(Recipe::Residual(r)) => (r.predictor.manifest, r.predictor.path),
                     Some(Recipe::Reapply(e)) => (e.manifest, e.path),
                     Some(Recipe::Assembly(e)) => (e.manifest, e.path),
                     _ => return Ok(None),
@@ -88,6 +89,17 @@ impl Repository {
         if hash == Some(base.content_hash) && size == base.size {
             return Ok(Some(base.clone()));
         }
+        // A sampled model with too many isolated corrections for the
+        // literal grammar can still be a good entropy predictor.
+        let candidate = if size == base.size {
+            let mut predictor = Edit::source(manifest, base.path.clone(), size);
+            if !matches!(edit.transform, Transform::Sites(_) | Transform::Tables(_)) {
+                predictor.transform = edit.transform.clone();
+            }
+            Some(predictor)
+        } else {
+            None
+        };
         let seek_copies =
             hash.is_none() || edit.patches.iter().map(|p| p.data.len() + 3).sum::<usize>() > 256;
         let mut best = if let Some(hash) = hash {
@@ -136,6 +148,17 @@ impl Repository {
                 });
                 let length = recipe.encode().map_err(invalid)?.len() as u64;
                 best = Some((recipe, super::hash_file(full)?.0, length));
+            }
+        }
+        if let Some(predictor) = candidate {
+            let limit = best
+                .as_ref()
+                .map_or(size / 2, |(_, _, bytes)| (*bytes).min(size / 2));
+            // Do not add another scan to already compact descriptions.
+            if limit > 192.max(size / 1_000_000) {
+                if let Some(winner) = self.try_residual(predictor, &mut file, limit, result)? {
+                    best = Some(winner);
+                }
             }
         }
         let Some((recipe, hash, bytes)) = best else {

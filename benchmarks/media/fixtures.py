@@ -139,6 +139,13 @@ def raw(seed, w, h, n, layout, rgb):
         if fmt == "rgb24":
             dest[n//2, :128, :] = (40, 60, 80)
             cases.append(Case("curves-and-128-pixel-repair", dest.tobytes()))
+    if fmt in ("gray", "yuv420p", "rgb24"):
+        rng = np.random.default_rng(seed)
+        modified = frames.copy()
+        for row in modified:
+            sign = rng.integers(0, 2, active, dtype=np.int16)*2-1
+            row[:active] = np.clip(row[:active].astype(np.int16)+17+sign, 0, 255)
+        cases.append(Case("brightness-and-dither", modified.tobytes()))
     cases.append(Case("trim-head", buf[frame:], ("--start", frame)))
     if frame <= (8 << 20):
         position = (n//2)*frame

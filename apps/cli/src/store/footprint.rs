@@ -95,6 +95,12 @@ impl Repository {
                     }
                     return Ok(());
                 },
+                Some(Recipe::Residual(r)) => {
+                    for p in r.parts {
+                        insert(out, Payload::Cas(ObjectType::Chunk, p.hash), u64::from(p.bytes))?;
+                    }
+                    (r.predictor.manifest, r.predictor.path)
+                },
                 Some(Recipe::Reapply(r)) => {
                     insert(
                         out,

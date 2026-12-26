@@ -5,6 +5,7 @@
 use crate::{
     assemble::{Assembly, Piece, MAX_PIECES},
     combine::Reapply,
+    residual::{Part, Residual, MAX_MODEL},
     samples::{Field, Format, Samples},
     sites::{Sites, MAX_PATTERN},
     Hash,
@@ -389,6 +390,7 @@ pub enum Recipe {
     Edit(Edit),
     Assembly(Assembly),
     Reapply(Reapply),
+    Residual(Residual),
 }
 
 impl Recipe {
@@ -397,6 +399,7 @@ impl Recipe {
             Self::Edit(edit) => edit.output_size(),
             Self::Assembly(plan) => plan.output_size(),
             Self::Reapply(reference) => reference.output_size(),
+            Self::Residual(r) => r.output_size(),
             Self::Blocks(blocks) => {
                 if blocks.is_empty() || blocks.len() > MAX_BLOCKS {
                     return Err("invalid block count");
@@ -435,6 +438,21 @@ impl Recipe {
                     out.extend(b.hash.as_bytes());
                     out.extend(b.size.to_le_bytes());
                     out.extend(b.count.to_le_bytes());
+                }
+            }
+            Self::Residual(r) => {
+                out.push(5);
+                let program = Self::Edit(r.predictor.clone()).encode()?;
+                if program.len() > MAX_MODEL {
+                    return Err("oversized residual predictor");
+                }
+                out.extend((program.len() as u32).to_le_bytes());
+                out.extend(program);
+                out.extend((r.parts.len() as u32).to_le_bytes());
+                for p in &r.parts {
+                    out.extend(p.index.to_le_bytes());
+                    out.extend(p.bytes.to_le_bytes());
+                    out.extend(p.hash.as_bytes());
                 }
             }
             Self::Reapply(e) => {
@@ -584,6 +602,34 @@ impl Recipe {
                     });
                 }
                 Self::Blocks(blocks)
+            }
+            5 => {
+                let n = input.u32()? as usize;
+                if n > MAX_MODEL {
+                    return Err("oversized residual predictor");
+                }
+                let program = input.take(n)?;
+                // Check the inner kind BEFORE invoking the decoder. This
+                // restricts nesting to one level for hostile input too.
+                if program.get(MAGIC.len()) != Some(&2) {
+                    return Err("expected a direct predictor");
+                }
+                let Self::Edit(predictor) = Self::decode(program)? else {
+                    return Err("invalid predictor");
+                };
+                let count = input.u32()? as usize;
+                if count > MAX_BLOCKS || input.0.len() != count * 40 {
+                    return Err("invalid residual directory");
+                }
+                let mut parts = Vec::with_capacity(count);
+                for _ in 0..count {
+                    parts.push(Part {
+                        index: input.u32()?,
+                        bytes: input.u32()?,
+                        hash: Hash::from_bytes(input.array()?),
+                    });
+                }
+                Self::Residual(Residual { predictor, parts })
             }
             4 => {
                 let manifest = Hash::from_bytes(input.array()?);

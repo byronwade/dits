@@ -37,6 +37,7 @@ pub fn inspect_file(
             Recipe::Blocks(_) => "block map",
             Recipe::Edit(_) => "edit",
             Recipe::Assembly(_) => "assembly",
+            Recipe::Residual(_) => "entropy-coded residuals",
             Recipe::Reapply(_) => "reapplied edit",
         };
         println!("Recipe                  {} bytes ({kind})", entry.chunks[0].size);

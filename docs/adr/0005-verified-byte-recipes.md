@@ -45,6 +45,7 @@ or variable. Hashes are the 32 raw BLAKE3 bytes. The prefix is the eight bytes
 | 2 | Source tree hash, path byte count (u16), UTF-8 path, start (u64), length (u64), repetitions (u64), transform, correction count (u32), corrections |
 | 3 | Source tree hash, path byte count (u16), UTF-8 path, source size (u64), piece count (u32), pieces |
 | 4 | New source tree hash, path byte count (u16), UTF-8 path, file size (u64), operation chunk hash, operation chunk length (u32) |
+| 5 | Predictor and directory of entropy-coded errors, specified in [ADR 0009](0009-conditional-residuals.md) |
 
 Kind 1 concatenates the stated runs. Merge adjacent equal (hash, length) units.
 Use nonzero lengths up to 16 MiB, nonzero counts and 1 to 1,048,576 runs.
@@ -135,8 +136,8 @@ Existing supported entries keep their tags and their original object IDs.
 The old reader rejects the new storage value. Do not mix writers on the same
 repository. Use the updated CLI on every peer before writing these entries.
 The fetch handshake advertises a reader generation. Generation 1 reads the
-original kinds 1…3 and transforms through 6, generation 2 adds kind 4, and
-generation 3 adds transform 7. A newer reader accepts older senders. An older
+original kinds 1…3 and transforms through 6. Generation 2 adds kind 4,
+generation 3 adds transform 7 and generation 4 adds kind 5. A newer reader accepts older senders. An older
 reader rejects an unsupported generation, even on a branch without edits. Unsupported
 versions fail before publication. Export a prior or new version via `dits cat
 FILE --source REV --output NEW_FILE` or a verified archive to move bytes to

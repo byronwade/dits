@@ -37,6 +37,7 @@ pub mod remote;
 pub mod remote_server;
 mod repo_lock;
 pub mod repository;
+mod residual;
 mod restore;
 mod revision;
 mod sparse;

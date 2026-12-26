@@ -27,3 +27,5 @@ Current records:
 - [`0005-verified-byte-recipes.md`](0005-verified-byte-recipes.md)
 - [`0006-in-place-recovery.md`](0006-in-place-recovery.md)
 - [`0007-receiver-driven-sync.md`](0007-receiver-driven-sync.md)
+- [`0008-local-verification-trees.md`](0008-local-verification-trees.md)
+- [`0009-conditional-residuals.md`](0009-conditional-residuals.md)

@@ -358,6 +358,17 @@ impl Receiver<'_> {
                             .await?;
                         }
                     },
+                    Recipe::Residual(r) => {
+                        for p in r.parts {
+                            self.read(
+                                Payload::Cas(ObjectType::Chunk, p.hash),
+                                Some(u64::from(p.bytes)),
+                                false,
+                            )
+                            .await?;
+                        }
+                        trees.push(r.predictor.manifest);
+                    },
                     Recipe::Reapply(r) => {
                         self.read(
                             Payload::Cas(ObjectType::Chunk, r.operation),

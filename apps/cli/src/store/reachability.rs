@@ -64,6 +64,11 @@ impl Reachable {
                 Some(Recipe::Blocks(blocks)) => {
                     self.chunks.extend(blocks.into_iter().map(|b| b.hash))
                 },
+                Some(Recipe::Residual(r)) => {
+                    self.chunks.extend(r.parts.into_iter().map(|p| p.hash));
+                    trees.push(r.predictor.manifest);
+                    self.note(format!("input for {}", entry.path), repo.check_structure(entry));
+                },
                 Some(Recipe::Reapply(action)) => {
                     self.chunks.insert(action.operation);
                     trees.push(action.manifest);
