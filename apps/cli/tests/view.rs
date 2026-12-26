@@ -208,7 +208,7 @@ async fn virtual_y4m_is_seekable_and_hashes_only_the_underlying_source() {
     .unwrap();
     assert!(url.ends_with(".y4m"));
     let mut expected = b"YUV4MPEG2 W1024 H16 F25:1 Ip A1:1 Cmono\n".to_vec();
-    for frame in master.chunks_exact(16384) {
+    for frame in master.as_chunks::<16384>().0 {
         expected.extend(b"FRAME\n");
         expected.extend(frame);
     }

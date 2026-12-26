@@ -151,7 +151,7 @@ fn fused_histories_keep_direct_inputs_and_apply_overlapping_words_and_patches_in
                     period: 2,
                     active: 2,
                 };
-                for pair in expected[at..at + 28].chunks_exact_mut(2) {
+                for pair in expected[at..at + 28].as_chunks_mut::<2>().0 {
                     let value = u16::from_le_bytes([pair[0], pair[1]]).saturating_add(257);
                     pair.copy_from_slice(&value.to_le_bytes());
                 }
