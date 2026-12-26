@@ -3,6 +3,8 @@
 //! stream checks and the same structural checks as relight before it
 //! can be published at a fresh path.
 
+mod shared;
+
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
@@ -42,6 +44,14 @@ pub struct PrepareArgs {
     /// per frame).
     #[arg(long)]
     color:  bool,
+    /// Reuse one display packet per GOP position. Global controls only.
+    /// Requires a seekable player supporting non-monotonic MP4 offsets.
+    #[arg(long)]
+    shared: bool,
+    /// Use only independent source pictures, with one shared control.
+    /// May substantially increase the size of the prepared copy.
+    #[arg(long, requires = "shared")]
+    intra:  bool,
     /// Assign a constant display rate, e.g. 24 or 30000/1001.
     #[arg(long)]
     fps:    Option<String>,
@@ -52,6 +62,8 @@ pub struct PrepareArgs {
 #[derive(Debug, Serialize)]
 struct Plan {
     color:               bool,
+    shared:              bool,
+    intra:               bool,
     width:               u32,
     height:              u32,
     source_pixel_format: String,
@@ -133,6 +145,8 @@ impl Plan {
         );
         Ok(Self {
             color: args.color,
+            shared: args.shared,
+            intra: args.intra,
             width,
             height,
             source_pixel_format: pix.to_owned(),
@@ -324,6 +338,8 @@ fn convert(
     challenge: Option<Channels>,
     mut neutral: impl Write,
     mut shifted: impl Write,
+    mut shared: Option<&mut shared::Movie>,
+    intra: bool,
 ) -> Result<u32> {
     let mut input = BufReader::with_capacity(256 << 10, input);
     start_stream(&mut input)?;
@@ -333,30 +349,42 @@ fn convert(
     let mut parameter = 0;
     while unit(&mut input, &mut data)? {
         let kind = data[0] >> 1;
-        if frames.is_multiple_of(GOP) && parameter < 3 {
+        let phase = if intra { 0 } else { frames % GOP };
+        if phase == 0 && parameter < 3 {
             ensure!(kind == 32 + parameter, "expected VPS/SPS/PPS before a closed GOP");
             if kind == 34 {
                 data = author::output_flags(&data)
                     .map_err(anyhow::Error::msg)?
                     .to_vec()
             }
-            submit(&mut neutral, &data, &[])?;
+            if let Some(movie) = shared.as_deref_mut() {
+                movie.parameter(parameter, &data)?;
+            }
+            if shared.is_none() || frames == 0 {
+                submit(&mut neutral, &data, &[])?;
+            }
             submit(&mut shifted, &data, &[])?;
             parameter += 1;
             continue;
         }
         ensure!(frames < MAX_BLOCKS as u32 / 2, "too many HEVC picture pairs");
-        let (header, start) = author::hidden_header(&data, frames)
+        let (header, start) = author::hidden_header(&data, phase)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("unsupported x265 source at frame {frames}"))?;
-        submit(&mut neutral, &header, &data[start..])?;
         submit(&mut shifted, &header, &data[start..])?;
         let (original, altered) = if let Some(trial) = challenge {
-            (display.color_frame(frames, Channels::default()), display.color_frame(frames, trial))
+            (display.color_frame(phase, Channels::default()), display.color_frame(phase, trial))
         } else {
-            (display.frame(frames, weighted::IDENTITY), display.frame(frames, word))
+            (display.frame(phase, weighted::IDENTITY), display.frame(phase, word))
         };
-        submit(&mut neutral, &original.map_err(anyhow::Error::msg)?, &[])?;
+        let original = original.map_err(anyhow::Error::msg)?;
+        if let Some(movie) = shared.as_deref_mut() {
+            movie.pair(&header, &data[start..], &original)?;
+        }
+        if shared.is_none() || frames == 0 {
+            submit(&mut neutral, &header, &data[start..])?;
+            submit(&mut neutral, &original, &[])?;
+        }
         submit(&mut shifted, &altered.map_err(anyhow::Error::msg)?, &[])?;
         frames += 1;
         parameter = 0;
@@ -413,11 +441,24 @@ fn prepare(input: &Path, candidate: &Path, reference: &Path, plan: Plan) -> Resu
         .args(["-n", "-noautorotate", "-protocol_whitelist", "file", "-i"])
         .arg(input)
         .args(["-filter_complex", &filters, "-map", "[src]"]);
+    if plan.intra {
+        encode.args(["-force_key_frames", "expr:gte(n,0)", "-forced-idr", "1"]);
+    }
     plan.encoder(&mut encode);
     encode.args(["-map", "[flat]", "-map", "[up]"]);
     hash_output(&mut encode);
     encode.arg(reference).stdout(Stdio::piped());
 
+    let mut movie = plan
+        .shared
+        .then(|| shared::Movie::new(candidate, plan.intra))
+        .transpose()?;
+    let template = reference.with_file_name("first-pair.mp4");
+    let package_path = if plan.shared {
+        template.as_path()
+    } else {
+        candidate
+    };
     let mut package = ffmpeg();
     let rate = plan.fps_num * 2;
     let ticks = 1_200_000 * plan.fps_den / rate;
@@ -426,8 +467,8 @@ fn prepare(input: &Path, candidate: &Path, reference: &Path, plan: Plan) -> Resu
          {ticks}:duration={ticks}",
         plan.fps_den
     );
-    // Only overwrite our own empty, randomly named file in a private
-    // temporary directory. Keep the moov at the end for a single write.
+    // All outputs are private to this preparation. In shared mode
+    // FFmpeg only sees one pair, to obtain the hvc1 configuration.
     package
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -454,7 +495,7 @@ fn prepare(input: &Path, candidate: &Path, reference: &Path, plan: Plan) -> Resu
             "-f",
             "mp4",
         ])
-        .arg(candidate);
+        .arg(package_path);
 
     let mut check = ffmpeg();
     check
@@ -468,7 +509,15 @@ fn prepare(input: &Path, candidate: &Path, reference: &Path, plan: Plan) -> Resu
     let mut challenge = Worker::spawn(check)?;
     let mut encoder = Worker::spawn(encode)?;
     let source = encoder.0.stdout.take().context("missing encoder output")?;
-    let frames = convert(source, &display, control, muxer.sink()?, challenge.sink()?)?;
+    let frames = convert(
+        source,
+        &display,
+        control,
+        muxer.sink()?,
+        challenge.sink()?,
+        movie.as_mut(),
+        plan.intra,
+    )?;
     encoder.finish("encoding")?;
     muxer.finish("MP4 muxing")?;
     let altered = challenge.finish("shifted picture validation")?;
@@ -478,8 +527,11 @@ fn prepare(input: &Path, candidate: &Path, reference: &Path, plan: Plan) -> Resu
         "shifted decode differs from the independent sample calculation"
     );
 
+    if let Some(movie) = movie {
+        movie.finish(&template, plan.fps_den)?;
+    }
     let mut f = File::open(candidate)?;
-    super::relight::validate_new(&mut f, frames, plan.depth, plan.color)?;
+    super::relight::validate_new(&mut f, frames, plan.depth, plan.color, plan.shared)?;
     let mut decode = ffmpeg();
     decode
         .args(["-noautorotate", "-protocol_whitelist", "file", "-i"])
@@ -565,6 +617,12 @@ pub fn run(args: PrepareArgs) -> Result<()> {
             "Verified {} samples at neutral and test gains {:?}/128 with offsets {:?}.",
             report.plan.format, report.check_gains, report.check_offsets
         );
+        if report.plan.shared {
+            println!(
+                "Shared display samples require a seekable, compatible MP4 reader. Global edits \
+                 only."
+            );
+        }
         println!(
             "Keep the original. The copy uses constant-rate 4:2:0 video only, without audio or \
              other streams."

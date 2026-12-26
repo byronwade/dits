@@ -71,8 +71,7 @@ pub fn video_track(reader: &mut (impl Read + Seek), size: u64, hevc: bool) -> Re
 // Retain exactly the portions of the file that the authoring parser
 // inspects. BLAKE3 rounds each window out to whole input chunks. Group
 // each display picture with the first bytes of the next source picture.
-pub(super) fn coverage(reader: &mut (impl Read + Seek), size: u64) -> Result<Plan> {
-    let track = video_track(reader, size, true)?;
+fn coverage(track: Track, size: u64) -> Result<Plan> {
     let samples = &track.metadata.sizes;
     ensure!(
         samples.len().is_multiple_of(2) && track.table > 0,
@@ -100,7 +99,15 @@ pub(super) fn coverage(reader: &mut (impl Read + Seek), size: u64) -> Result<Pla
 impl Repository {
     /// Build a disposable local proof for the original, immutable track.
     pub fn build_hevc_index(&self, entry: &ManifestEntry) -> Result<u64> {
-        let spans = coverage(&mut self.open_entry(entry)?, entry.size)?;
+        let track = video_track(&mut self.open_entry(entry)?, entry.size, true)?;
+        if track.metadata.shared.is_some() {
+            if entry.size <= dits_core::range_index::WIDTH {
+                self.materialize(entry, &mut super::VerifyOnly)?;
+                return Ok(0);
+            }
+            return Ok(self.build_verification_index(entry)?);
+        }
+        let spans = coverage(track, entry.size)?;
         Ok(self.build_field_index(entry, spans)?)
     }
 }

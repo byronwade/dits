@@ -78,6 +78,8 @@ pub fn palette() -> [[u8; 3]; 256] {
 pub struct Profile {
     pub depth: u8,
     pub bypass: bool,
+    /// Research profile with four independent IDR slices and row offsets.
+    pub wavefront: bool,
 }
 
 pub const BYPASS_PPS: [u8; 6] = [0x44, 0x01, 0xd1, 0x71, 0xa9, 0x12];
@@ -95,6 +97,7 @@ pub fn configuration(mut data: &[u8]) -> Result<Profile> {
         return Err("unsupported HEVC configuration");
     }
     let mut bypass = false;
+    let mut wavefront = false;
     data = &data[23..];
     for kind in 32u8..=34 {
         let &[tag, hi, lo, a, b] = data.first_chunk::<5>().ok_or("short parameter array")?;
@@ -107,7 +110,8 @@ pub fn configuration(mut data: &[u8]) -> Result<Profile> {
             return Err("invalid HEVC parameter header");
         }
         if kind == 34 {
-            bypass = nal == BYPASS_PPS;
+            wavefront = depth == 8 && nal == b"\x44\x01\xd1\x71\xaa\x12";
+            bypass = nal == BYPASS_PPS || wavefront;
             if !bypass && nal != b"\x44\x01\xd1\x71\xa1\x12" {
                 return Err("expected the prepared x265 parameter sets");
             }
@@ -117,7 +121,11 @@ pub fn configuration(mut data: &[u8]) -> Result<Profile> {
     if !data.is_empty() {
         return Err("trailing HEVC configuration");
     }
-    Ok(Profile { depth, bypass })
+    Ok(Profile {
+        depth,
+        bypass,
+        wavefront,
+    })
 }
 
 fn nal(data: &[u8], size: u32) -> Result<()> {
@@ -175,7 +183,13 @@ pub fn display<'a>(
         || (color && !profile.bypass)
         || data[4..8] != [0, 1, 0xd4, 4 * t + 2]
         || data.len() <= end + 2
-        || data[end..end + 2] != suffix
+        || if profile.wavefront {
+            // No loop-filter-across-slices flag. Followed by the
+            // Exp-Golomb row count, then fixed WPP entry offsets.
+            color || frame != 0 || data[end] != 0x80 || data[end + 1] & 0xfc != 0xb4
+        } else {
+            data[end..end + 2] != suffix
+        }
     {
         return Err("unexpected display picture");
     }

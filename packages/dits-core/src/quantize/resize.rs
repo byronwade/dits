@@ -94,7 +94,8 @@ impl VideoTrack {
         sizes: &[u32],
     ) -> Result<Vec<TableEdit>> {
         let table = &self.tables;
-        if sizes.len() != self.sizes.len()
+        if self.shared.is_some()
+            || sizes.len() != self.sizes.len()
             || sizes.is_empty()
             || sizes.contains(&0)
             || moov_payload < if wide_moov { 16 } else { 8 }

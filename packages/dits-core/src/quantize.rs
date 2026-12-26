@@ -4,6 +4,7 @@
 //! The resulting recipe is codec-independent and uses integer arithmetic.
 
 mod resize;
+pub mod shared;
 pub use resize::TableEdit;
 
 use crate::{
@@ -306,10 +307,12 @@ fn table(data: &[u8], width: usize) -> Result<&[u8]> {
 }
 
 /// Require an unfragmented, self-contained, single video track whose sample
-/// and chunk tables describe exactly the entire mdat payload in file order.
+/// and chunk tables account for the entire mdat. Only the dedicated HEVC
+/// path can select the bounded shared-display mapping.
 #[derive(Debug)]
 pub struct VideoTrack {
     pub hevc: Option<crate::weighted::Profile>,
+    pub shared: Option<shared::Bank>,
     width: u16,
     height: u16,
     pub sizes: Vec<u32>,
@@ -421,47 +424,58 @@ impl VideoTrack {
         let step = if &kind == b"stco" { 4 } else { 8 };
         let chunks = table(chunks, step)?;
         let entries = table(single(stbl, b"stsc")?, 12)?.as_chunks::<12>().0;
+        let shared = if hevc.is_some() && step == 8 {
+            shared::parse(stbl, chunks, &sizes, data_start, data_len)?
+        } else {
+            None
+        };
+        if hevc.is_some_and(|p| p.wavefront) && shared.is_none_or(|bank| bank.period != 1) {
+            return Err("expected exactly one display sample for wavefront fixture");
+        }
         let mut next = 0;
         let mut per_chunk = 0;
         let mut pos = data_start;
         let mut sample = 0;
         let mut first_sample = Vec::new();
-        for (i, offset) in chunks.chunks_exact(step).enumerate() {
-            first_sample.push(sample);
-            let recorded = if step == 4 {
-                u64::from(be32(offset, 0)?)
-            } else {
-                u64::from_be_bytes(*fixed(offset, 0)?)
-            };
-            if recorded != pos {
-                return Err("non-contiguous MOV media or mismatched chunk offset");
-            }
-            if let Some(e) = entries.get(next) {
-                let first = be32(e, 0)? as usize;
-                if first < i + 1 || !(1..=descriptions).contains(&be32(e, 8)?) {
-                    return Err("invalid sample-to-chunk mapping");
+        if shared.is_none() {
+            for (i, offset) in chunks.chunks_exact(step).enumerate() {
+                first_sample.push(sample);
+                let recorded = if step == 4 {
+                    u64::from(be32(offset, 0)?)
+                } else {
+                    u64::from_be_bytes(*fixed(offset, 0)?)
+                };
+                if recorded != pos {
+                    return Err("non-contiguous MOV media or mismatched chunk offset");
                 }
-                if first == i + 1 {
-                    per_chunk = be32(e, 4)? as usize;
-                    next += 1;
+                if let Some(e) = entries.get(next) {
+                    let first = be32(e, 0)? as usize;
+                    if first < i + 1 || !(1..=descriptions).contains(&be32(e, 8)?) {
+                        return Err("invalid sample-to-chunk mapping");
+                    }
+                    if first == i + 1 {
+                        per_chunk = be32(e, 4)? as usize;
+                        next += 1;
+                    }
                 }
-            }
-            if per_chunk == 0 || per_chunk > count - sample {
-                return Err("invalid samples per chunk");
-            }
-            for &size in &sizes[sample..sample + per_chunk] {
-                if size < (if hevc.is_some() { 14 } else { 101 }) {
-                    return Err("short video sample");
+                if per_chunk == 0 || per_chunk > count - sample {
+                    return Err("invalid samples per chunk");
                 }
-                pos += u64::from(size);
+                for &size in &sizes[sample..sample + per_chunk] {
+                    if size < (if hevc.is_some() { 14 } else { 101 }) {
+                        return Err("short video sample");
+                    }
+                    pos += u64::from(size);
+                }
+                sample += per_chunk;
             }
-            sample += per_chunk;
-        }
-        if sample != count || next != entries.len() || pos != data_start + data_len {
-            return Err("sample tables do not exactly cover mdat");
+            if sample != count || next != entries.len() || pos != data_start + data_len {
+                return Err("sample tables do not exactly cover mdat");
+            }
         }
         Ok(Self {
             hevc,
+            shared,
             width,
             height,
             sizes,

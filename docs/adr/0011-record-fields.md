@@ -174,3 +174,47 @@ This is a size and syntax argument. Validate sample semantics separately
 using `benchmarks/media/affine_sweep.py` and
 `benchmarks/media/lossless.py --color`. Independent known bytes, malformed
 fields and a component-wise sweep are in `packages/dits-core/tests/color.rs`.
+## Shared display samples
+
+The optional `prepare-hevc --shared` variant uses one fixed display picture
+per position of a closed GOP. For n source pictures, store n hidden samples
+in order, followed by min(n, g) length-prefixed display samples of equal
+width w. The GOP period g is 12 by default. `--intra` forces an IDR at
+every source picture and sets g to one. In the sample table, picture i
+has two chunks in decoding order, numbered from zero here.
+
+- Chunk 2i points to the ith hidden sample.
+- Chunk 2i+1 points to the display bank start plus w times (i modulo g).
+
+The second address can repeat because the skip picture depends on the
+*current preceding decoded reference*. Its byte sequence is independent
+of the sample values in that reference. The hidden IDR restarts the picture
+order count and each subsequent GOP uses the same order counts. Each output
+picture is disposable. Changing one of the shared headers therefore affects
+each use without changing any hidden predictor or propagating drift.
+
+Require one self-contained video track, one sample per chunk, explicit
+64-bit offsets, consistent sizes, the exact IDR cadence in stss, no gaps
+and no other overlaps. Check the entire map including its last address.
+The shared writer builds a fresh local file. It gets its sample description
+from a single FFmpeg pair and emits new tables using the observed sizes.
+Before publication, validate every source header and compare the neutral
+decode and a separate challenge decode with independent filtered input hashes.
+The multi-slice wavefront variant is an additional, brightness-only
+research fixture with one display sample. It is generated and decoded by
+`benchmarks/media/slices.py`. The CLI writer emits single slices.
+
+A global change uses the existing identity edit with same-width literal
+patches from [ADR 0005](0005-verified-byte-recipes.md). There is no new
+persistent recipe or migration. Ordinary range verification from
+[ADR 0008](0008-local-verification-trees.md) applies. Replayers require no
+codec. As with interleaved samples, author only against a trusted preparation.
+Later authoring checks placement and the display bank. It does not re-decode
+hidden pictures. A valid file hash is not a certificate of playback.
+
+The physical edit costs at most min(n, g) times the control width. The
+sample table, decoding work and playback seeks have different costs.
+Shared samples require backward reads, which can be very expensive over
+HTTP. Treat support as player-specific. A forward-only pipe is unsuitable.
+The constant parameter bank does not represent different independent
+per-frame values. Use ordinary interleaved preparation for keyframes.

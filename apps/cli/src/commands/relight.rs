@@ -2,6 +2,8 @@
 //! MP4. Parsing is only for authoring. Replay merely substitutes a fixed-width
 //! field.
 
+mod shared;
+
 use std::{
     collections::BTreeSet,
     io::{Read, Seek, SeekFrom},
@@ -12,7 +14,7 @@ use clap::Args;
 use dits_core::{
     assemble::Assembly,
     column::{Column, Key, Layout},
-    recipe::Recipe,
+    recipe::{Edit, Recipe},
     weighted::{
         self,
         color::{self, Channels},
@@ -85,6 +87,7 @@ pub struct RelightArgs {
 #[derive(Serialize)]
 struct Report {
     index_bytes:       u64,
+    shared_slots:      u32,
     retained_bytes:    u64,
     color:             bool,
     gains_128:         [u8; 3],
@@ -205,9 +208,16 @@ pub(super) fn validate_new(
     frames: u32,
     depth: u8,
     color: bool,
+    shared: bool,
 ) -> Result<()> {
     let size = file.metadata()?.len();
-    let (_, report) = plan(file, size, None)?;
+    let track = video_track(file, size, true)?;
+    ensure!(shared == track.metadata.shared.is_some(), "wrong output layout");
+    let report = if shared {
+        shared::plan(file, &track, size, None)?.1
+    } else {
+        plan(file, size, None)?.1
+    };
     ensure!(
         report.frames == frames
             && report.depth == depth
@@ -226,6 +236,7 @@ fn plan(
 ) -> Result<(Column, Report)> {
     let track = video_track(reader, size, true)
         .context("expected prepared HEVC MP4, see dits prepare-hevc")?;
+    ensure!(track.metadata.shared.is_none(), "expected interleaved display samples");
     let profile = track.metadata.hevc.context("missing HEVC profile")?;
     let samples = &track.metadata.sizes;
     ensure!(
@@ -271,6 +282,7 @@ fn plan(
     let mut report = Report {
         retained_bytes: 0,
         index_bytes: 0,
+        shared_slots: 0,
         color,
         gains_128: channels.gain,
         offsets_8: offsets,
@@ -330,55 +342,75 @@ pub fn record(args: RelightArgs) -> Result<()> {
         .load_manifest(&manifest)?
         .remove(&path)
         .context("missing recorded movie")?;
+    let mut reader = repo.open_entry(&source)?;
+    let track = video_track(&mut reader, source.size, true)
+        .context("expected prepared HEVC MP4, see dits prepare-hevc")?;
+    let shared = track.metadata.shared.is_some();
+    let mut cache = None;
+    let (program, mut report) = if shared {
+        let (patches, report) = shared::plan(&mut reader, &track, source.size, Some(&args))?;
+        let mut edit = Edit::source(manifest, path.clone(), source.size);
+        edit.patches = patches;
+        (Recipe::Edit(edit), report)
+    } else {
+        drop(track);
+        let (column, report) = if args.indexed || args.build_index {
+            let bytes = if args.build_index {
+                repo.build_hevc_index(&source)?
+            } else {
+                0
+            };
+            let mut index = repo.open_field_index(&source)?;
+            let (column, mut report) = plan(&mut index, source.size, Some(&args))?;
+            report.index_bytes = bytes.max(index.cache_bytes());
+            report.retained_bytes = index.retained_bytes();
+            cache = Some(index);
+            (column, report)
+        } else {
+            plan(&mut reader, source.size, Some(&args))?
+        };
+        let op = Assembly::column(manifest, path.clone(), source.size, column)
+            .map_err(anyhow::Error::msg)?;
+        (Recipe::Assembly(op), report)
+    };
     if args.build_index {
-        let bytes = repo.build_hevc_index(&source)?;
-        let mut cache = repo.open_field_index(&source)?;
-        let (_, validation) = plan(&mut cache, source.size, None)?;
+        if shared {
+            report.index_bytes = repo.build_hevc_index(&source)?;
+        }
         if args.json {
             println!(
                 "{}",
                 serde_json::json!({
                     "content_hash":source.content_hash.to_hex(),"input_bytes":source.size,
-                    "index_bytes":bytes,"retained_bytes":cache.retained_bytes(),
-                    "frames":validation.frames,"color":validation.color,"depth":validation.depth
+                    "index_bytes":report.index_bytes,"retained_bytes":report.retained_bytes,
+                    "frames":report.frames,"color":report.color,"depth":report.depth,
+                    "shared_slots":report.shared_slots
                 })
             );
         } else {
             println!(
-                "Verified {} bytes. Saved {} bytes of field index locally.",
-                source.size, bytes
+                "Verified {} bytes. Saved {} bytes of verification index locally.",
+                source.size, report.index_bytes
             );
         }
         return Ok(());
     }
-    let mut cache = if args.indexed {
-        Some(repo.open_field_index(&source)?)
-    } else {
-        None
-    };
-    let (column, mut report) = match &mut cache {
-        Some(index) => {
-            let (column, mut result) = plan(index, source.size, Some(&args))?;
-            result.index_bytes = index.cache_bytes();
-            result.retained_bytes = index.retained_bytes();
-            (column, result)
-        },
-        None => plan(&mut repo.open_entry(&source)?, source.size, Some(&args))?,
-    };
-    let op = Assembly::column(manifest, path.clone(), source.size, column)
-        .map_err(anyhow::Error::msg)?;
-    report.recipe_bytes = Recipe::Assembly(op.clone())
-        .encode()
-        .map_err(anyhow::Error::msg)?
-        .len();
+    report.recipe_bytes = program.encode().map_err(anyhow::Error::msg)?.len();
     if let Some(branch) = args.branch {
         ensure!(report.changed_frames > 0, "these values are already set");
         let message = args
             .message
             .unwrap_or_else(|| format!("Set prepared HEVC display for {path}"));
-        let (commit, entry) = match cache {
-            Some(index) => repo.commit_indexed_column(parent, &branch, op, &message, index)?,
-            None => repo.commit_assembly(parent, &branch, op, &message)?,
+        let (commit, entry) = match program {
+            Recipe::Edit(edit) if args.indexed && source.size > dits_core::range_index::WIDTH => {
+                repo.commit_indexed_edit(parent, &branch, edit, &message)?
+            },
+            Recipe::Edit(edit) => repo.commit_edit(parent, &branch, edit, &message)?,
+            Recipe::Assembly(op) => match cache {
+                Some(index) => repo.commit_indexed_column(parent, &branch, op, &message, index)?,
+                None => repo.commit_assembly(parent, &branch, op, &message)?,
+            },
+            _ => anyhow::bail!("unexpected display operation"),
         };
         report.commit = Some(commit.hash.to_hex());
         report.recipe_bytes = entry.chunks[0].size as usize;
