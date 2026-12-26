@@ -133,7 +133,10 @@ def verify(folder, binary, inputs, count, seeks, materialize, resume, linear):
                 result["bootstrap"] = receive(binary, peer, meter, "original", "--build-index", "--into", "review")
                 save(report, result)
             assert result["bootstrap"]["verified_file_bytes"] == size
-            assert result["bootstrap"]["built_index_bytes"] == 16 + ((size+(4 << 20)-1)//(4 << 20))*32
+            # A full binary tree with n leaves has 2n-1 nodes. The
+            # manifest holds the root, the index all remaining nodes.
+            leaves = (size+(4 << 20)-1)//(4 << 20)
+            assert result["bootstrap"]["built_index_bytes"] == 16 + (2*leaves-2)*32
             for step, tag in enumerate(trials, 1):
                 if step <= len(result["history"]):
                     continue
