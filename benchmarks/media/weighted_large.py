@@ -76,15 +76,18 @@ def header(boxes, sizes, n, start):
                 assert body[0] == 0 and body[4:8] == u32(1) and body[12:16] == u32(0)
                 body = body[:8]+u32(duration)+body[12:]
             elif kind in (b"stts", b"stsc", b"stco"):
-                assert body[:8] == u32(0)+u32(1)
+                # Packet contiguity was checked before rewriting. Replace
+                # either a single chunk or per-packet chunks by one chunk.
+                if kind != b"stco":
+                    assert body[:8] == u32(0)+u32(1)
                 if kind == b"stts":
                     assert body[12:] == u32(TICK)
                     body = body[:8]+u32(samples)+body[12:]
                 elif kind == b"stsc":
-                    assert body[8:12] == u32(1) and body[12:16] == u32(2*GOP)
+                    assert body[8:12] == u32(1) and body[12:16] in (u32(1), u32(2*GOP))
                     body = body[:12]+u32(samples)+body[16:]
                 else:
-                    body = body[:8]+u32(start)
+                    body = u32(0)+u32(1)+u32(start)
             elif kind == b"stss":
                 keys = np.arange(1, samples+1, 2*GOP, dtype=">u4")
                 body = u32(0)+u32(len(keys))+keys.tobytes()

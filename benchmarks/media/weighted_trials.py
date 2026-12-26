@@ -158,6 +158,13 @@ def group(dims, inputs):
     return Group("video", f"hevc-weighted-{depth}/{name}", "editable.mp4", data, cases)
 
 
+def weighted_catalog(profile, seed, gpus, select, *, inputs):
+    if "video" in select:
+        for dims in plan(inputs):
+            name = f"hevc-weighted-{dims[2]}/{dims[5]}"
+            yield "video", name, dims, lambda dims=dims: group(dims, inputs)
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Enable assertions.")
