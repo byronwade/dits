@@ -49,7 +49,11 @@ pub struct LookArgs {
     message:    Option<String>,
 }
 
-fn read_look(repo: &Repository, source: &ManifestEntry, table: &ManifestEntry) -> Result<Look> {
+pub(super) fn read_look(
+    repo: &Repository,
+    source: &ManifestEntry,
+    table: &ManifestEntry,
+) -> Result<Look> {
     ensure!(table.size <= Look::MAX_SIZE as u64, "oversized look sidecar");
     let data = repo.reconstruct_entry_bytes(table)?;
     Look::parse(&data, source.content_hash, source.size).map_err(anyhow::Error::msg)
@@ -156,6 +160,63 @@ pub struct RenderArgs {
     frames:   Option<u32>,
 }
 
+pub(super) fn decoder_base() -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    // The only URL ever opened is our private loopback view. Do not
+    // auto-detect playlists, follow external tracks, or send a URL to
+    // an HTTP proxy set in the user's environment.
+    cmd.env_remove("http_proxy")
+        .env_remove("HTTP_PROXY")
+        .env("no_proxy", "127.0.0.1")
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-xerror",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-protocol_whitelist",
+            "http,tcp",
+        ]);
+    cmd
+}
+
+pub(super) fn trusted_demuxer(cmd: &mut Command, source: &ManifestEntry) -> Result<()> {
+    let ext = Path::new(&source.path)
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let demuxer = match ext.as_str() {
+        "mov" | "mp4" | "m4v" | "avif" => "mov",
+        "mkv" | "webm" => "matroska",
+        "mpg" | "mpeg" => "mpeg",
+        "avi" => "avi",
+        "h264" | "264" => "h264",
+        "hevc" | "h265" => "hevc",
+        "jpg" | "jpeg" => "jpeg_pipe",
+        "png" => "png_pipe",
+        "bmp" => "bmp_pipe",
+        "ppm" => "ppm_pipe",
+        "webp" => "webp_pipe",
+        "gif" => "gif",
+        "tif" | "tiff" => "tiff_pipe",
+        "jp2" | "j2k" => "j2k_pipe",
+        _ => bail!(
+            "no supported decoder for this extension. Export the .cube sidecar for an external \
+             renderer"
+        ),
+    };
+    cmd.args(["-f", demuxer]);
+    if demuxer == "mov" {
+        cmd.args(["-enable_drefs", "0", "-use_absolute_path", "0"]);
+    }
+    Ok(())
+}
+
 impl RenderArgs {
     fn range(&self, size: u64, unit: u64) -> Result<u64> {
         let remaining = size.checked_sub(self.offset).context("offset past EOF")?;
@@ -178,60 +239,13 @@ impl RenderArgs {
 
     fn decoder(&self, source: &ManifestEntry) -> Result<(Command, Option<u64>)> {
         let mut expected = None;
-        let mut cmd = Command::new("ffmpeg");
-        // The only URL ever opened is our private loopback view. Do not
-        // auto-detect playlists, follow external tracks, or send a URL to
-        // an HTTP proxy set in the user's environment.
-        cmd.env_remove("http_proxy")
-            .env_remove("HTTP_PROXY")
-            .env("no_proxy", "127.0.0.1")
-            .args([
-                "-nostdin",
-                "-hide_banner",
-                "-v",
-                "error",
-                "-xerror",
-                "-threads",
-                "1",
-                "-filter_threads",
-                "1",
-                "-protocol_whitelist",
-                "http,tcp",
-            ]);
+        let mut cmd = decoder_base();
         if self.input == Input::Decode {
             ensure!(
                 self.width.is_none() && self.offset == 0 && self.length.is_none(),
                 "use --start-ms and --frames with decoded files"
             );
-            let ext = Path::new(&source.path)
-                .extension()
-                .and_then(|x| x.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let demuxer = match ext.as_str() {
-                "mov" | "mp4" | "m4v" | "avif" => "mov",
-                "mkv" | "webm" => "matroska",
-                "mpg" | "mpeg" => "mpeg",
-                "avi" => "avi",
-                "h264" | "264" => "h264",
-                "hevc" | "h265" => "hevc",
-                "jpg" | "jpeg" => "jpeg_pipe",
-                "png" => "png_pipe",
-                "bmp" => "bmp_pipe",
-                "ppm" => "ppm_pipe",
-                "webp" => "webp_pipe",
-                "gif" => "gif",
-                "tif" | "tiff" => "tiff_pipe",
-                "jp2" | "j2k" => "j2k_pipe",
-                _ => bail!(
-                    "no supported decoder for this extension. Export the .cube sidecar for an \
-                     external renderer"
-                ),
-            };
-            cmd.args(["-f", demuxer]);
-            if demuxer == "mov" {
-                cmd.args(["-enable_drefs", "0", "-use_absolute_path", "0"]);
-            }
+            trusted_demuxer(&mut cmd, source)?;
             if let Some(ms) = self.start_ms {
                 ensure!(ms <= u32::MAX as u64, "start time too large");
                 cmd.arg("-ss").arg(format!("{ms}ms"));

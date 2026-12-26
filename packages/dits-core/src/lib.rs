@@ -15,6 +15,7 @@
 pub mod assemble;
 pub mod chunk;
 pub mod compose;
+pub mod delivery;
 pub mod hash;
 pub mod look;
 pub mod predict;

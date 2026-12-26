@@ -43,6 +43,10 @@ enum Commands {
         path: String,
     },
 
+    /// Record an exact, locally reproducible FFmpeg export receipt
+    Derive(commands::delivery::DeriveArgs),
+    /// Recreate a recorded export locally and verify its full byte identity
+    Reproduce(commands::delivery::ReproduceArgs),
     /// Scale JPEG or ProRes luma matrices for a header-only contrast effect
     MatrixScale(commands::matrix_scale::MatrixScaleArgs),
     /// Commit an RGB color table alongside an unchanged master
@@ -1156,6 +1160,8 @@ async fn main() {
     let command_name = match &cli.command {
         Commands::Init { .. } => "init",
         Commands::Add { .. } => "add",
+        Commands::Derive(_) => "derive",
+        Commands::Reproduce(_) => "reproduce",
         Commands::MatrixScale(_) => "matrix-scale",
         Commands::Look(_) => "look",
         Commands::Render(_) => "render",
@@ -1264,6 +1270,8 @@ async fn main() {
     let result: anyhow::Result<()> = match cli.command {
         Commands::Init { path } => commands::init(&path),
         Commands::Add { files } => commands::add(&files),
+        Commands::Derive(args) => commands::delivery::derive(args).await,
+        Commands::Reproduce(args) => commands::delivery::reproduce(args).await,
         Commands::MatrixScale(args) => commands::matrix_scale::record(args),
         Commands::Look(args) => commands::look::record(args),
         Commands::Render(args) => commands::look::render(args).await,
