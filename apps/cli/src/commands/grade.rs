@@ -83,9 +83,9 @@ fn parse_key(value: &str) -> Result<Key> {
         .take(5)
         .map(str::parse::<i32>)
         .collect::<Result<Vec<_>, _>>()?;
-    let corners = match values.as_slice() {
-        &[v] => [v; 4],
-        &[a, b, c, d] => [a, b, c, d],
+    let corners = match *values.as_slice() {
+        [v] => [v; 4],
+        [a, b, c, d] => [a, b, c, d],
         _ => bail!("expected one or four offsets per key"),
     };
     Ok(Key { frame: frame.parse()?, corners })
