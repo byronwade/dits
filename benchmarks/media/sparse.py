@@ -70,7 +70,8 @@ def trial(folder, size, binary):
     def dits(*args):
         print("dits", *args, flush=True)
         stdout, elapsed = run([binary, *args], work)
-        metrics["timings_seconds"][" ".join(args)] = elapsed
+        command = " ".join(args)
+        metrics["timings_seconds"].setdefault(command, []).append(elapsed)
         save(report, metrics)
         return stdout
 
