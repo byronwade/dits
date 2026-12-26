@@ -3,7 +3,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use dits_core::{
     quantize::{jpeg, Scale, Scan, MAX_JPEG_HEADER},
