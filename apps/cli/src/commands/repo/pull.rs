@@ -6,6 +6,5 @@ pub async fn pull(remote_name: Option<&str>, branch: Option<&str>, rebase: bool)
         !rebase,
         "pull --rebase is unsupported. Use sync --into and inspect the received branch first"
     );
-    super::sync::sync(remote_name.unwrap_or("origin"), branch, None, false, false, None, false)
-        .await
+    super::sync::sync(remote_name.unwrap_or("origin"), branch, Default::default()).await
 }

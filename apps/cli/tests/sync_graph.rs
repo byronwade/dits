@@ -261,3 +261,145 @@ fn cli_push_pull_and_fetch_objects_use_the_root_and_leave_private_files_behind()
     assert_eq!(dst.head().unwrap(), Some(third));
     assert!(fs::read(dst.work_dir().join("master.raw")).unwrap() == data);
 }
+
+#[tokio::test]
+async fn incremental_http_index_authenticates_the_tail_and_refuses_bad_proofs() {
+    let (temp, source, dest) = pair();
+    let mut raw = changes((8 << 20) + 587);
+    let first = record(&source, &raw);
+    let api = Arc::new(RepoServer::new(temp.path().to_owned())).router();
+    let remote = Peer::http(&format!("{}/repos/source/", serve(api).await)).unwrap();
+    let indexed = ReceiveMode::Incremental { indexed: true, plan: false };
+    assert!(dest
+        .receive(&remote, "main", "review", indexed, None)
+        .await
+        .is_err());
+    dest.receive(&remote, "main", "review", ReceiveMode::Advance, None)
+        .await
+        .unwrap();
+    let manifest = source.load_commit(&first).unwrap().manifest;
+    let old = dest
+        .load_manifest(&manifest)
+        .unwrap()
+        .remove("master.raw")
+        .unwrap();
+    let mut edit = Edit::source(manifest, old.path.clone(), old.size);
+    edit.transform =
+        Transform::Region { delta: 13, begin: 8 << 20, length: 83, period: 1, active: 1 };
+    for sample in &mut raw[8 << 20..(8 << 20) + 83] {
+        *sample = sample.saturating_add(13);
+    }
+    let (tip, target) = source
+        .commit_edit(first, "shot", edit, "last frame")
+        .unwrap();
+    let plan = dest
+        .receive(
+            &remote,
+            "shot",
+            "review",
+            ReceiveMode::Incremental { indexed: true, plan: true },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(plan.dry_run && plan.copied == 3 && plan.reused_entries == 1);
+    assert_eq!(plan.trusted_base, Some(first.to_hex()));
+    assert!(dest
+        .receive(&remote, "shot", "review", indexed, Some(plan.bytes - 1))
+        .await
+        .is_err());
+    // Never silently fall back to a full scan if an explicit proof is
+    // unavailable.
+    assert!(dest
+        .receive(&remote, "shot", "review", indexed, Some(plan.bytes))
+        .await
+        .is_err());
+    assert_eq!(dest.refs().get_branch("review").unwrap(), Some(first));
+    dest.build_verification_index(&old).unwrap();
+    let cache = dest
+        .dits_dir()
+        .join("verification-v1")
+        .join(old.content_hash.to_hex());
+    let mut bytes = fs::read(&cache).unwrap();
+    bytes[16] ^= 1;
+    fs::write(&cache, &bytes).unwrap();
+    assert!(dest
+        .receive(&remote, "shot", "review", indexed, Some(0))
+        .await
+        .is_err());
+    assert_eq!(dest.refs().get_branch("review").unwrap(), Some(first));
+    bytes[16] ^= 1;
+    fs::write(&cache, &bytes).unwrap();
+    let result = dest
+        .receive(&remote, "shot", "review", indexed, Some(0))
+        .await
+        .unwrap();
+    assert_eq!(result.head, tip.hash.to_hex());
+    assert_eq!(result.verified_file_bytes, 0);
+    assert_eq!(result.indexed_files, 1);
+    assert_eq!(result.indexed_read_bytes, 2 * 587);
+    assert_eq!(result.indexed_file_bytes, old.size);
+    assert!(result.ref_updated && dest.head().unwrap().is_none());
+    assert!(dest.reconstruct_entry_bytes(&target).unwrap() == raw);
+    let repeat = dest
+        .receive(&remote, "shot", "review", indexed, Some(0))
+        .await
+        .unwrap();
+    assert_eq!(repeat.indexed_read_bytes + repeat.verified_file_bytes + repeat.bytes, 0);
+    assert!(dest
+        .receive(&remote, "main", "review", indexed, None)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn indexed_sync_rejects_a_wrong_target_id_and_dense_edits() {
+    let (_temp, source, dest) = pair();
+    let raw = changes((4 << 20) + 1024);
+    let first = record(&source, &raw);
+    let remote = Peer::Local(&source);
+    let full = dest
+        .receive(&remote, "main", "review", ReceiveMode::BuildIndex, None)
+        .await
+        .unwrap();
+    assert_eq!(full.built_index_bytes, 16 + 64);
+    let manifest = source.load_commit(&first).unwrap().manifest;
+    let mut tree = source.load_manifest(&manifest).unwrap();
+    let old = tree.get("master.raw").unwrap();
+    let indexed = ReceiveMode::Incremental { indexed: true, plan: false };
+    let mut edit = Edit::source(manifest, old.path.clone(), old.size);
+    edit.transform =
+        Transform::Region { delta: 9, begin: 1234, length: 83, period: 1, active: 1 };
+    let (_, mut target) = source
+        .commit_edit(first, "local", edit.clone(), "shot")
+        .unwrap();
+    target.content_hash = old.content_hash;
+    tree.add(target);
+    let wrong = dits::Commit::new(
+        Some(first),
+        source.objects().store_manifest(&tree).unwrap(),
+        "wrong digest",
+        dits::Author::from_env(),
+    );
+    source.objects().store_commit(&wrong).unwrap();
+    source.create_branch_at("wrong", &wrong.hash).unwrap();
+    assert!(dest
+        .receive(&remote, "wrong", "review", indexed, None)
+        .await
+        .is_err());
+    edit.transform = Transform::Add { delta: -13, period: 1, active: 1 };
+    source.commit_edit(first, "dense", edit, "grade").unwrap();
+    assert!(dest
+        .receive(&remote, "dense", "review", indexed, None)
+        .await
+        .is_err());
+    assert_eq!(dest.refs().get_branch("review").unwrap(), Some(first));
+    let strict_new = ReceiveMode::Incremental { indexed: false, plan: false };
+    let dense = dest
+        .receive(&remote, "dense", "review", strict_new, Some(0))
+        .await
+        .unwrap();
+    assert_eq!(dense.verified_file_bytes, raw.len() as u64);
+    assert_eq!(dense.reused_entries, 1);
+    assert!(dense.ref_updated);
+}

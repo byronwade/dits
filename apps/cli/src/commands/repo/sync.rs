@@ -57,6 +57,24 @@ pub(crate) fn report(result: &SyncReport, json: bool) -> Result<()> {
             result.http_body_bytes
         );
     }
+    if result.built_index_bytes > 0 {
+        println!("Built {} bytes of local verification indexes.", result.built_index_bytes);
+    }
+    if let Some(base) = &result.trusted_base {
+        println!(
+            "Trusted verified base {base}. Reused {} unchanged entries.",
+            result.reused_entries
+        );
+        if result.indexed_files > 0 {
+            println!(
+                "Authenticated {} file(s) by index, replayed {} bytes across old and new blocks.",
+                result.indexed_files, result.indexed_read_bytes
+            );
+        }
+        if !result.dry_run {
+            println!("Replayed {} additional file bytes in full.", result.verified_file_bytes);
+        }
+    }
     if result.patched_files > 0 {
         println!(
             "Updated {} file(s) in place, {} bytes written to media",
@@ -80,15 +98,21 @@ pub(crate) fn report(result: &SyncReport, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn sync(
-    remote_name: &str,
-    branch: Option<&str>,
-    into: Option<&str>,
-    force: bool,
-    dry_run: bool,
-    max_bytes: Option<u64>,
-    json: bool,
-) -> Result<()> {
+#[derive(Default)]
+pub struct SyncOptions<'a> {
+    pub into:        Option<&'a str>,
+    pub force:       bool,
+    pub dry_run:     bool,
+    pub build_index: bool,
+    pub incremental: bool,
+    pub indexed:     bool,
+    pub max_bytes:   Option<u64>,
+    pub json:        bool,
+}
+
+pub async fn sync(remote_name: &str, branch: Option<&str>, opts: SyncOptions<'_>) -> Result<()> {
+    let SyncOptions { into, force, dry_run, build_index, incremental, indexed, max_bytes, json } =
+        opts;
     ensure!(!force, "forced updates are unsupported. Sync into a new branch and merge explicitly");
     let repo = Repository::open_read_only(Path::new("."))?;
     let branch = selected(&repo, branch)?;
@@ -102,8 +126,12 @@ pub async fn sync(
         RemoteType::Http(url) => Peer::http(&url)?,
         _ => bail!("use a repository path or a trusted Dits HTTP(S) endpoint"),
     };
-    let mode = if dry_run {
+    let mode = if indexed || incremental {
+        ReceiveMode::Incremental { indexed, plan: dry_run }
+    } else if dry_run {
         ReceiveMode::Plan
+    } else if build_index {
+        ReceiveMode::BuildIndex
     } else {
         ReceiveMode::Advance
     };

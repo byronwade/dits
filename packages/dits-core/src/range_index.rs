@@ -207,6 +207,14 @@ impl Plan {
         self.changed.len()
     }
 
+    /// Sum the lengths of the touched leaves, counting the tail exactly.
+    pub fn affected_bytes(&self) -> u64 {
+        self.changed
+            .iter()
+            .map(|&i| WIDTH.min(self.size - u64::from(i) * WIDTH))
+            .sum()
+    }
+
     /// Request the minimal unchanged frontier, plus each changed leaf once.
     /// Use the same sibling values for the old and new proofs.
     pub fn evaluate<E>(

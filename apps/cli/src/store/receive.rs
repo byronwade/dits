@@ -14,7 +14,7 @@ use super::{
     validate_new_ref_name, ObjectStore, ObjectType, OverwritePolicy, Repository, VerifyOnly,
 };
 use crate::{
-    core::{Hash, Hasher, ManifestEntry, StorageStrategy},
+    core::{Hash, Hasher, Manifest, ManifestEntry, StorageStrategy},
     util::metadata_component,
 };
 
@@ -26,10 +26,16 @@ const MAX_PENDING_COMMITS: u64 = 128 << 20;
 pub enum ReceiveMode {
     /// Receive and fast-forward exactly one branch on the destination.
     Advance,
+    /// Full transfer with local verification indexes for large files at the
+    /// tip.
+    BuildIndex,
     /// Receive the graph but leave all refs and files alone.
     Objects,
     /// Count missing payload without installing anything or fetching media.
     Plan,
+    /// Trust the complete, already verified destination tip. Never accept
+    /// unverified content that is new relative to that exact snapshot.
+    Incremental { indexed: bool, plan: bool },
 }
 
 #[derive(Default, Debug, Serialize)]
@@ -49,7 +55,18 @@ pub struct SyncReport {
     /// HTTP body bytes consumed, including the branch handshake. Excludes
     /// headers, TLS, retransmissions, transport framing and requests.
     pub http_body_bytes:     u64,
+    /// Bytes actually replayed end-to-end, excluding proofs.
     pub verified_file_bytes: u64,
+    /// Trusted, previously verified local tip, if incremental mode was
+    /// requested.
+    pub trusted_base:        Option<String>,
+    pub reused_entries:      u64,
+    pub built_index_bytes:   u64,
+    pub indexed_files:       u64,
+    /// Total sizes of files authenticated by local range proofs.
+    pub indexed_file_bytes:  u64,
+    /// Logical bytes replayed in the affected leaves, old and new combined.
+    pub indexed_read_bytes:  u64,
     pub ref_updated:         bool,
     pub restored_files:      usize,
     pub patched_files:       usize,
@@ -76,7 +93,15 @@ impl SyncReport {
     }
 }
 
+struct Baseline {
+    commit:   Hash,
+    manifest: Hash,
+    tree:     Manifest,
+    indexed:  bool,
+}
+
 struct Receiver<'a> {
+    base:     Option<Baseline>,
     source:   &'a Peer<'a>,
     dest:     &'a Repository,
     seen:     HashMap<Payload, u64>,
@@ -86,6 +111,47 @@ struct Receiver<'a> {
 }
 
 impl Receiver<'_> {
+    fn unchanged(&self, entry: &ManifestEntry) -> Result<bool> {
+        // The content ID alone is insufficient: a changed recipe, mode,
+        // source link or storage declaration must be checked independently.
+        let prior = self.base.as_ref().and_then(|old| old.tree.get(&entry.path));
+        Ok(match prior {
+            Some(old) => serde_json::to_vec(old)? == serde_json::to_vec(entry)?,
+            None => false,
+        })
+    }
+
+    fn indexed(&mut self, entry: &ManifestEntry) -> Result<bool> {
+        let Some(base) = self.base.as_ref().filter(|base| base.indexed) else {
+            return Ok(false);
+        };
+        if entry.size <= dits_core::range_index::WIDTH {
+            return Ok(false);
+        }
+        let Some(Recipe::Edit(edit)) = self.dest.recipe(entry)? else {
+            bail!("--indexed requires position-preserving edits for files over 4 MiB");
+        };
+        ensure!(
+            edit.manifest == base.manifest && edit.path == entry.path,
+            "indexed transfer needs the exact destination version as its base"
+        );
+        let prior = base
+            .tree
+            .get(&entry.path)
+            .context("missing indexed source")?;
+        self.dest.check_restorable(entry)?;
+        let proof = super::range_index::Proof::open(self.dest, prior, &edit)?;
+        proof.verify_and_cache(self.dest, entry)?;
+        self.stats.indexed_files += 1;
+        self.stats.indexed_file_bytes = self
+            .stats
+            .indexed_file_bytes
+            .checked_add(entry.size)
+            .context("indexed verification length overflow")?;
+        self.stats.indexed_read_bytes += 2 * proof.affected_bytes();
+        Ok(true)
+    }
+
     /// Request each immutable ID once. The only deferred payloads are commits
     /// during ancestry preflight. No divergent branch can write even an object.
     async fn read(
@@ -164,6 +230,9 @@ impl Receiver<'_> {
                 continue;
             }
             ensure!(commits.len() <= MAX_REVISIONS, "too many revisions");
+            if self.base.as_ref().is_some_and(|old| old.commit == hash) {
+                continue;
+            }
             let key = Payload::Cas(ObjectType::Commit, hash);
             let data = self
                 .read(key, None, true)
@@ -251,7 +320,7 @@ impl Receiver<'_> {
     async fn trees(&mut self, mut stack: Vec<Hash>) -> Result<HashSet<Hash>> {
         let mut trees = HashSet::new();
         while let Some(hash) = stack.pop() {
-            if !trees.insert(hash) {
+            if self.base.as_ref().is_some_and(|old| old.manifest == hash) || !trees.insert(hash) {
                 continue;
             }
             ensure!(trees.len() <= MAX_REVISIONS, "too many manifests");
@@ -262,6 +331,10 @@ impl Receiver<'_> {
             let tree = ObjectStore::decode_manifest(&hash, &data)?;
             drop(data);
             for (name, entry) in tree.iter() {
+                if self.unchanged(entry)? {
+                    self.stats.reused_entries += 1;
+                    continue;
+                }
                 self.entry(entry, &mut stack)
                     .await
                     .with_context(|| format!("receiving '{name}'"))?;
@@ -271,19 +344,40 @@ impl Receiver<'_> {
         Ok(trees)
     }
 
-    fn verify(&mut self, trees: HashSet<Hash>) -> Result<()> {
+    fn verify(&mut self, mut trees: HashSet<Hash>, prime: Option<Hash>) -> Result<()> {
         let mut checked = HashSet::new();
-        for id in trees {
+        // Process the received tip first when indexing. Historical versions
+        // of the same entry never need a second full replay or a cache.
+        if let Some(id) = prime {
+            ensure!(trees.remove(&id), "missing snapshot for indexing");
+        }
+        for id in prime.into_iter().chain(trees) {
             let tree = self.dest.load_manifest(&id)?;
             for (path, entry) in tree.iter() {
+                if self.unchanged(entry)? {
+                    continue;
+                }
                 let fingerprint = Hasher::hash(&serde_json::to_vec(entry)?);
                 if checked.insert(fingerprint) {
                     ensure!(checked.len() <= MAX_OBJECTS, "too many versions to verify");
-                    self.dest
-                        .materialize(entry, &mut VerifyOnly)
-                        .with_context(|| {
-                            format!("verifying '{path}' before advancing a reference")
-                        })?;
+                    if self
+                        .indexed(entry)
+                        .with_context(|| format!("indexed verification of '{path}'"))?
+                    {
+                        continue;
+                    }
+                    if prime == Some(id) && entry.size > dits_core::range_index::WIDTH {
+                        self.stats.built_index_bytes +=
+                            self.dest.build_verification_index(entry).with_context(|| {
+                                format!("building verification index for '{path}'")
+                            })?;
+                    } else {
+                        self.dest
+                            .materialize(entry, &mut VerifyOnly)
+                            .with_context(|| {
+                                format!("verifying '{path}' before advancing a reference")
+                            })?;
+                    }
                     self.stats.verified_file_bytes = self
                         .stats
                         .verified_file_bytes
@@ -303,6 +397,7 @@ impl Repository {
         let peer = Peer::Local(source);
         let mut receiver = Receiver {
             dest:     self,
+            base:     None,
             source:   &peer,
             seen:     HashMap::new(),
             programs: HashSet::new(),
@@ -315,7 +410,7 @@ impl Repository {
         if receiver.stats.text_bytes > 0 {
             flush_written_files(self.dits_dir())?;
         }
-        receiver.verify(trees)?;
+        receiver.verify(trees, None)?;
         Ok(receiver.stats)
     }
 
@@ -345,32 +440,50 @@ impl Repository {
             self.check_sync_branch(into)?;
             self.refs().get_branch(into)?
         };
+        let dry_run =
+            matches!(mode, ReceiveMode::Plan | ReceiveMode::Incremental { plan: true, .. });
+        let base = if let ReceiveMode::Incremental { indexed, .. } = mode {
+            let commit = previous
+                .context("incremental sync requires an existing verified destination branch")?;
+            let manifest = self.load_commit(&commit)?.manifest;
+            let tree = self.load_manifest(&manifest)?;
+            Some(Baseline { commit, manifest, tree, indexed })
+        } else {
+            None
+        };
         let (head, control) = peer.tip(branch).await?;
         let mut receiver = Receiver {
-            dest:     self,
-            source:   peer,
-            seen:     HashMap::new(),
+            dest: self,
+            source: peer,
+            seen: HashMap::new(),
             programs: HashSet::new(),
-            stats:    SyncReport {
+            stats: SyncReport {
                 head: head.to_hex(),
                 branch: (!objects_only).then(|| into.to_string()),
-                dry_run: mode == ReceiveMode::Plan,
+                dry_run,
+                trusted_base: base.as_ref().map(|old| old.commit.to_hex()),
                 http_body_bytes: control,
                 ..SyncReport::default()
             },
-            limit:    max_bytes.unwrap_or(u64::MAX),
+            limit: max_bytes.unwrap_or(u64::MAX),
+            base,
         };
         let needed = receiver.history(vec![head], previous).await?;
         let trees = receiver.trees(needed).await?;
-        if mode == ReceiveMode::Plan {
+        if dry_run {
             return Ok(receiver.stats);
         }
         self.objects().flush()?;
         if receiver.stats.text_bytes > 0 {
             flush_written_files(self.dits_dir())?;
         }
-        if previous != Some(head) || receiver.stats.copied != 0 {
-            receiver.verify(trees)?;
+        let prime = if mode == ReceiveMode::BuildIndex {
+            Some(self.load_commit(&head)?.manifest)
+        } else {
+            None
+        };
+        if previous != Some(head) || receiver.stats.copied != 0 || prime.is_some() {
+            receiver.verify(trees, prime)?;
         }
         if !objects_only && previous != Some(head) {
             let _lock = self.lock()?;

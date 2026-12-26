@@ -163,6 +163,10 @@ pub(super) struct Proof {
 }
 
 impl Proof {
+    pub(super) fn affected_bytes(&self) -> u64 {
+        self.plan.affected_bytes()
+    }
+
     /// Re-read and hash every affected old range, authenticate the supplied
     /// frontier and retain those exact values across both target replays.
     pub(super) fn open(

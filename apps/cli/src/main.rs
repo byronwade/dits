@@ -1063,24 +1063,34 @@ enum Commands {
     Sync {
         /// Remote name (default: origin)
         #[arg(default_value = "origin")]
-        remote:    String,
+        remote:      String,
         /// Branch to sync (default: current branch)
-        branch:    Option<String>,
+        branch:      Option<String>,
         /// Destination branch. Use a fresh name to leave the working tree alone
         #[arg(long)]
-        into:      Option<String>,
+        into:        Option<String>,
         /// Stop before downloading more than this many object bytes
         #[arg(long)]
-        max_bytes: Option<u64>,
+        max_bytes:   Option<u64>,
+        /// During full verification, index tip files over 4 MiB for later edits
+        #[arg(long, conflicts_with_all = ["indexed", "incremental"])]
+        build_index: bool,
+        /// Trust the previously verified destination tip and skip unchanged
+        /// history
+        #[arg(long)]
+        incremental: bool,
+        /// Incremental sync requiring local proofs for changed files over 4 MiB
+        #[arg(long)]
+        indexed:     bool,
         /// Print machine-readable transfer counts
         #[arg(long)]
-        json:      bool,
+        json:        bool,
         /// Unsupported. Divergent histories are refused
         #[arg(long)]
-        force:     bool,
+        force:       bool,
         /// Dry run - show what would be synced
         #[arg(long)]
-        dry_run:   bool,
+        dry_run:     bool,
     },
 }
 
@@ -1673,15 +1683,31 @@ async fn main() {
             }
             .await
         },
-        Commands::Sync { remote, branch, into, force, dry_run, max_bytes, json } => {
+        Commands::Sync {
+            remote,
+            branch,
+            into,
+            force,
+            dry_run,
+            build_index,
+            incremental,
+            indexed,
+            max_bytes,
+            json,
+        } => {
             commands::sync(
                 &remote,
                 branch.as_deref(),
-                into.as_deref(),
-                force,
-                dry_run,
-                max_bytes,
-                json,
+                commands::repo::sync::SyncOptions {
+                    into: into.as_deref(),
+                    force,
+                    dry_run,
+                    build_index,
+                    incremental,
+                    indexed,
+                    max_bytes,
+                    json,
+                },
             )
             .await
         },
