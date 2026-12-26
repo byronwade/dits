@@ -28,6 +28,7 @@ pub mod look;
 pub mod matrix_scale;
 pub mod media_edit;
 pub mod roundtrip;
+pub mod samples;
 pub mod shortlog;
 pub mod stream_demo;
 pub mod view;

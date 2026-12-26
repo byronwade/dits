@@ -44,6 +44,7 @@ or variable. Hashes are the 32 raw BLAKE3 bytes. The prefix is the eight bytes
 | 1 | Run count (u32), then that many triples of chunk hash, unit length (u32), repetitions (u32) |
 | 2 | Source tree hash, path byte count (u16), UTF-8 path, start (u64), length (u64), repetitions (u64), transform, correction count (u32), corrections |
 | 3 | Source tree hash, path byte count (u16), UTF-8 path, source size (u64), piece count (u32), pieces |
+| 4 | New source tree hash, path byte count (u16), UTF-8 path, file size (u64), operation chunk hash, operation chunk length (u32) |
 
 Kind 1 concatenates the stated runs. Merge adjacent equal (hash, length) units.
 Use nonzero lengths up to 16 MiB, nonzero counts and 1 to 1,048,576 runs.
@@ -64,6 +65,20 @@ byte zero, after selection and repetition, before corrections.
 | 2 | Lane count (u8, 1…4), then each lane's 256 bytes in input-value order. Choose lane by output byte position modulo lane count. |
 | 3 | Signed i32 multiplier q in −1048576…1048576. Read signed little-endian 16-bit x, compute floor((xq + 32768) / 65536) in 64 bits, clamp to −32768…32767 and store little-endian. Source start and length must both be even. Odd seeks include and then discard neighboring bytes. |
 | 4 | Signed i16 offset, begin, length, period, active (each u64 after the offset). As transform 1 within the proper nonempty subrange [begin, begin + length). Start the period at begin. Length is a multiple of period. Bytes outside the subrange are unchanged. |
+| 5 | Bits (u8, 9…16), offset (signed i32, nonzero magnitude less than 2^bits), begin, length, period, active (each u64). Apply within the specified range to unsigned right-aligned little-endian words. Clamp to 0…2^bits−1. Use even byte counts and positions, a positive length divisible by period, 0 < active ≤ period and (2,2) for a uniform offset. |
+| 6 | Mode (u8), field width and count (u32 each), one pattern, then shortest unsigned LEB128 gaps after the previous field, starting at zero. Mode 0 replaces each field with width pattern bytes (1…65,536). Mode 1 maps every field byte through a 256-byte pattern (width 1…16 MiB). Accept 1…1,048,576 disjoint in-bounds fields. |
+| 7 | Sample type (u8), amount (signed i32), start and count (u64 each), stride and active byte count (u32 each). Apply to the first active bytes of each record. Require count > 0, 0 < active ≤ stride, whole active samples and the last active byte inside the prediction. |
+
+Transform 7 type 0 adds −255…255 to unsigned bytes with saturation. Types
+1…6 are signed 16, 24, 32-bit PCM, each little then big endian. Apply the
+transform 3 rounding rule at that width. Types 7 and 8 are little and big
+endian IEEE binary32. Multiply the exact finite input by amount / 1,000,000,
+round once to nearest with ties to even, preserving subnormals. Use the XOR
+of the two signs for zeros and signed infinity on overflow. Existing
+infinities and NaNs retain their bits. Gains and scales have maximum
+magnitude 16. Reject neutral amounts. A seek into a partial word reads up
+to three additional bytes at each end, computes whole samples, then crops.
+Container recognition and gain estimation are optional writer heuristics.
 
 Each correction encodes the gap after the previous removal (initial position
 zero), removal length and inserted length as shortest unsigned LEB128 values,
@@ -74,8 +89,13 @@ the lengths differ the correction must be the only one. There can be at most
 48 MiB. All offsets, variable integers, periods, source ends, predicted and
 output lengths are bounded by 16 TiB. Reject arithmetic overflow, unknown
 versions, malformed dimensions, invalid UTF-8, extra bytes, inconsistent
-entries and paths requiring more than 12 recipe nodes. No code or subprocess
-is supplied by a repository.
+entries and paths requiring more than 12 replay layers. An uninterrupted run
+of position-preserving edits with verification plans (ADR 0008) may share
+one layer. Limit a path to 1,024 links. Additional fused operations have a
+64 MiB encoded budget and a combined limit of 1,048,576 affected leaf
+references, sites and corrections. Start a new layer when a fusion limit
+is reached. The reader applies overlapping edits oldest first. No code or
+subprocess is supplied by a repository.
 
 Kind 3 (assembly) uses the same path and graph rules as kind 2. Validate
 the declared nonzero source length against the pinned manifest. Concatenate
@@ -91,9 +111,18 @@ integers bounded by 16 TiB. Each length is positive. Limit the output to
 
 Reject adjacent literal pieces, adjacent identical fills, contiguous copies
 which could be one range, and out-of-bounds references. The bounded inference
-search indexes up to a million fixed anchors on source files up to 64 MiB.
-It compares the actual bytes of every proposed copy. Its search limit does
-not constrain explicitly authored range lists or streaming replay.
+search uses dense anchors for sources up to 64 MiB and samples more sparsely
+on larger inputs. It compares actual bytes for each proposed copy. Explicit
+range lists and streaming replay do not depend on finding anchors.
+
+Kind 4 reuses an operation from a sibling revision. Resolve and verify the
+named operation chunk by length (1…48 MiB) and hash. It must be kind 2 for
+the same path with zero source offset, exactly the indicated file size,
+one repetition and only equal-length corrections. Rebind the edit to the
+indicated new source tree and verify its output. Never recursively rebind
+another kind 4. Keep the operation chunk live along with the new source.
+The two original parent commits retain both histories. Reuse never grants
+permission to combine conflicting edits automatically.
 
 The binary grammar gives one encoding for each accepted program, not a
 unique program for each possible output. Selection heuristics can change
@@ -105,7 +134,10 @@ pass even when a period is reused.
 Existing supported entries keep their tags and their original object IDs.
 The old reader rejects the new storage value. Do not mix writers on the same
 repository. Use the updated CLI on every peer before writing these entries.
-A peer must understand this version to import a recipe graph. Unsupported
+The fetch handshake advertises a reader generation. Generation 1 reads the
+original kinds 1…3 and transforms through 6, generation 2 adds kind 4, and
+generation 3 adds transform 7. A newer reader accepts older senders. An older
+reader rejects an unsupported generation, even on a branch without edits. Unsupported
 versions fail before publication. Export a prior or new version via `dits cat
 FILE --source REV --output NEW_FILE` or a verified archive to move bytes to
 an older tool. This is a byte export and does not migrate history. Existing

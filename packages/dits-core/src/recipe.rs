@@ -5,6 +5,7 @@
 use crate::{
     assemble::{Assembly, Piece, MAX_PIECES},
     combine::Reapply,
+    samples::{Field, Format, Samples},
     sites::{Sites, MAX_PATTERN},
     Hash,
 };
@@ -55,6 +56,7 @@ pub enum Transform {
     },
     Tables(Vec<[u8; 256]>),
     Sites(Sites),
+    Samples(Samples),
     /// Signed 16-bit little-endian samples. Q16 gain, round half up, saturate.
     Gain(i32),
     /// Native, right-aligned unsigned 16-bit little-endian samples. All
@@ -72,6 +74,7 @@ pub enum Transform {
 impl Transform {
     pub fn validate(&self) -> Result<()> {
         match self {
+            Self::Samples(s) => s.validate(),
             Self::Add {
                 delta,
                 period,
@@ -151,6 +154,7 @@ impl Transform {
         match self {
             Self::Identity => {}
             Self::Sites(sites) => sites.apply(offset, bytes),
+            Self::Samples(s) => s.apply(offset, bytes)?,
             Self::Add {
                 delta,
                 period,
@@ -328,6 +332,11 @@ impl Edit {
             .ok_or("invalid repeat length")?;
         if matches!(&self.transform, Transform::Sites(sites) if sites.end() > predicted) {
             return Err("site past end of input");
+        }
+        if let Transform::Samples(samples) = &self.transform {
+            if samples.field.end()? > predicted {
+                return Err("sample field past end of input");
+            }
         }
         if self.transform.needs_pairs() && (self.start | self.length) & 1 != 0 {
             return Err("unaligned sample source");
@@ -527,6 +536,15 @@ impl Recipe {
                             previous = at + u64::from(sites.width());
                         }
                     }
+                    Transform::Samples(samples) => {
+                        let field = samples.field;
+                        out.extend([7, field.format as u8]);
+                        out.extend(samples.amount.to_le_bytes());
+                        out.extend(field.start.to_le_bytes());
+                        out.extend(field.count.to_le_bytes());
+                        out.extend(field.stride.to_le_bytes());
+                        out.extend(field.active.to_le_bytes());
+                    }
                     Transform::Gain(q) => {
                         out.push(3);
                         out.extend(q.to_le_bytes());
@@ -702,6 +720,20 @@ impl Recipe {
                             )?
                         } else {
                             Sites::replace(offsets, bytes.to_vec())?
+                        })
+                    }
+                    7 => {
+                        let format = Format::try_from(input.byte()?)?;
+                        let amount = i32::from_le_bytes(input.array()?);
+                        Transform::Samples(Samples {
+                            field: Field {
+                                format,
+                                start: input.u64()?,
+                                count: input.u64()?,
+                                stride: input.u32()?,
+                                active: input.u32()?,
+                            },
+                            amount,
                         })
                     }
                     _ => return Err("unknown transformation"),

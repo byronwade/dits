@@ -301,7 +301,10 @@ def audio_cases(seed, fmt, seconds):
     cases = []
     for q in [32768, 88474, -65536]:
         scaled = ((source.astype(np.int64)*q+32768)//65536).clip(-32768, 32767).astype("<i2")
-        cases.append(Case(f"gain-q16-{q}", encode(scaled), ("--gain-q16", q) if fmt == "s16le" else ()))
+        if fmt in ("wav", "aiff"):
+            cases.append(Case(f"gain-q16-{q}", encode(scaled), ("--format", fmt, "--gain-q16", q), command="samples"))
+        else:
+            cases.append(Case(f"gain-q16-{q}", encode(scaled), ("--gain-q16", q) if fmt == "s16le" else ()))
     mute = source.copy()
     mute[frames//2:frames//2+2400] = 0
     cases.append(Case("mute-50ms", encode(mute)))
@@ -354,7 +357,21 @@ def mesh_cases(seed, fmt, subdivisions):
     if fmt in ("glb", "ply"):
         recolored = original.copy()
         recolored.visual.vertex_colors[:, 0] = np.minimum(colors[:, 0].astype(int)+13, 255)
-        cases.append(Case("recolor", encode(recolored)))
+        cases.append(Case("recolor", encode(recolored),
+                          ("--format", "ply", "--shift", 13) if fmt == "ply" else (), command="samples"))
+    if fmt in ("ply", "stl"):
+        if fmt == "ply":
+            at, stride, count, columns = base.index(b"end_header\n")+11, 16, len(xyz), 3
+        else:
+            at, stride, count, columns = 96, 50, faces, 9
+        for ppm in [1025000, 500000]:
+            scaled = bytearray(base)
+            values = np.ndarray((count, columns), "<f4", buffer=scaled, offset=at, strides=(stride, 4))
+            values[:] = (values.astype(np.float64)*ppm)/1000000
+            parsed = trimesh.load(io.BytesIO(scaled), file_type=fmt, force="mesh", process=False)
+            assert len(parsed.faces) == faces and np.isfinite(parsed.vertices).all()
+            cases.append(Case(f"stored-coordinate-scale-{ppm}", bytes(scaled),
+                              ("--format", fmt, "--scale-ppm", ppm), command="samples"))
     if fmt == "glb":
         moved = np.eye(4)
         moved[:3, 3] = [.5, 0, 0]
@@ -410,6 +427,8 @@ def catalog(profile, seed, gpus, select):
         seconds = 1+seed % 4 if small else 20
         for fmt in AUDIO:
             yield "audio", fmt, (seconds, 48000, 2), lambda kind=fmt: audio_cases(seed, kind, seconds)
+        for fmt in ["wav-s24le", "wav-s32le", "wav-f32le", "aiff-s24be", "aiff-s32be"]:
+            yield "audio", fmt, (seconds, 48000, 2), lambda kind=fmt: linear_audio(seed, kind, seconds)
     if "3d" in select:
         depth = 3+seed % 2 if small else 5
         for fmt in MESH:
@@ -417,3 +436,53 @@ def catalog(profile, seed, gpus, select):
     if "opaque" in select:
         size = ((1+(seed%3)) << 20)+123 if small else (16 << 20)+5
         yield "opaque", "binary", (size,), lambda: opaque(seed, size)
+
+
+def linear_audio(seed, fmt, seconds):
+    """Signed or float PCM, with headers written and decoded by FFmpeg."""
+    container, raw = fmt.split("-")
+    bits = int(raw[1:3])
+    is_float = raw.startswith("f")
+    big = raw.endswith("be")
+    rng = np.random.default_rng(seed)
+    bound = 1 << (bits-1)
+    count = seconds*48000*2
+    if is_float:
+        source = rng.uniform(-.8, .8, size=count).astype("<f4")
+    else:
+        source = rng.integers(-bound, bound, size=count, dtype=np.int64)
+
+    def encode(signal):
+        if is_float:
+            samples = signal.astype("<f4").tobytes()
+        else:
+            words = signal.astype(">i4" if big else "<i4")
+            if bits == 24:
+                packed = np.frombuffer(words.tobytes(), np.uint8).reshape(-1, 4)
+                samples = (packed[:, 1:] if big else packed[:, :3]).tobytes()
+            else:
+                samples = words.tobytes()
+        with TemporaryDirectory() as td:
+            path = Path(td)/f"noise.{container}"
+            ffmpeg("-f", raw, "-ac", 2, "-ar", 48000, "-i", "-", "-c:a", "copy",
+                   "-fflags", "+bitexact", path, data=samples)
+            back = ffmpeg("-i", path, "-c:a", f"pcm_{raw}", "-f", raw, "-")
+            assert samples == back
+            return path.read_bytes()
+
+    cases = []
+    base = encode(source)
+    for amount in ([500000, 1025000, -1000000] if is_float else [32768, 88474, -65536]):
+        if is_float:
+            scaled = (source.astype(np.float64)*amount/1000000).astype("<f4")
+            flag = "--scale-ppm"
+        else:
+            scaled = ((source*amount+32768)//65536).clip(-bound, bound-1)
+            flag = "--gain-q16"
+        target = encode(scaled)
+        cases.append(Case(flag[2:] + f"-{amount}", target, ("--format", container, flag, amount),
+                          command="samples"))
+    # Small secondary edit after the gain. Every exception must survive.
+    scaled[count//3::13171] = 0
+    cases.append(Case("gain-and-dropouts", encode(scaled)))
+    return Group("audio", fmt, f"noise.{container}", base, cases)

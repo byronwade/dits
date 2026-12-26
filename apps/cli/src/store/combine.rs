@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use dits_core::{
     combine::{Aligned, Comparison, Reapply, Window},
     range_index::{Plan, WIDTH},
-    recipe::{Edit, Recipe},
+    recipe::{Edit, Recipe, Transform},
 };
 use serde::Serialize;
 
@@ -118,11 +118,22 @@ impl Repository {
         let re = re.context("missing file on the right")?;
         let l = direct(self, &le, &source, origin)?;
         let r = direct(self, &re, &source, origin)?;
-        let paired = l.transform.needs_pairs() || r.transform.needs_pairs();
-        let unit = unit.unwrap_or(if paired { 2 } else { 1 });
+        let mut atomic = 1;
+        for operation in [&l.transform, &r.transform] {
+            if let Transform::Samples(samples) = operation {
+                ensure!(
+                    samples.field.aligned(WIDTH),
+                    "combining these unaligned samples would split sample boundaries"
+                );
+                atomic = atomic.max(samples.field.format.width() as usize);
+            } else if operation.needs_pairs() {
+                atomic = atomic.max(2);
+            }
+        }
+        let unit = unit.unwrap_or(atomic);
         ensure!(
             matches!(unit, 1 | 2 | 4 | 8 | 16)
-                && (!paired || unit >= 2)
+                && unit >= atomic
                 && source.size.is_multiple_of(unit as u64),
             "choose a complete comparison unit of 1, 2, 4, 8 or 16 bytes, at least as large as \
              the sample"

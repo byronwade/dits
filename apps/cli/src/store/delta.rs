@@ -16,6 +16,8 @@ use dits_core::{
         Block, Edit, Patch, Recipe, Transform, MAX_BLOCKS, MAX_BLOCK_SIZE, MAX_DEPTH, MAX_LITERAL,
         MAX_LOGICAL,
     },
+    sample_layout::Container,
+    samples,
     sites::{Sites, MAX_PATTERN},
 };
 
@@ -189,7 +191,20 @@ impl Repository {
             file.seek(SeekFrom::Start(offset))?;
             file.read_exact(&mut target[begin..])?;
         }
-        let transform = choose(&sample, &target, size);
+        let prefix = &sample[..len as usize];
+        let typed = Container::guess(prefix, size)
+            .and_then(|container| container.layout(prefix, size).ok())
+            .and_then(|layout| {
+                [Some(layout.primary), layout.red]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| samples::infer(f, prefix, &target[..prefix.len()]))
+                    .max_by_key(|&(_, saved)| saved)
+                    .map(|(s, _)| s)
+            });
+        let transform = typed
+            .map(Transform::Samples)
+            .or_else(|| choose(&sample, &target, size));
         let exact_offset = transform.as_ref().is_some_and(|model| {
             if !matches!(model, Transform::Add { .. }) {
                 return false;
@@ -197,9 +212,13 @@ impl Repository {
             let mut trial = sample.clone();
             model.apply(0, &mut trial).is_ok() && trial == target
         });
-        let mut fit =
-            (!exact_offset && OffsetFit::plausible(&sample, &target)).then(|| OffsetFit::new(size));
-        let mut words = OffsetFit::words(&sample, &target, size);
+        let mut fit = (typed.is_none() && !exact_offset && OffsetFit::plausible(&sample, &target))
+            .then(|| OffsetFit::new(size));
+        let mut words = if typed.is_none() {
+            OffsetFit::words(&sample, &target, size)
+        } else {
+            None
+        };
         if transform.is_none() && fit.is_none() && words.is_none() {
             return Ok(None);
         }
@@ -213,7 +232,13 @@ impl Repository {
         let mut new = vec![0; old.len()];
         let budget = (size / 2).min(MAX_LITERAL as u64) as usize;
         while pos < size {
-            let n = (size - pos).min(old.len() as u64) as usize;
+            let end = size.min(pos + old.len() as u64);
+            let stop = if let Some(model) = typed {
+                model.field.cover(end, end).map_err(invalid)?.0
+            } else {
+                end
+            };
+            let n = (stop - pos) as usize;
             if map.read_at(self.objects(), pos, &mut old[..n]).ok() != Some(n) {
                 return Ok(None);
             }

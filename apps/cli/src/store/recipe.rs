@@ -401,6 +401,7 @@ impl Layer {
             .filter(|p| edit.length.is_multiple_of(*p))
             .or_else(|| (edit.repeat > 1).then_some(edit.length))?;
         let align = match &edit.transform {
+            Transform::Samples(_) => return None,
             Transform::Identity => 1,
             Transform::Add { period, .. } => *period,
             Transform::Tables(t) => t.len() as u64,
@@ -431,6 +432,7 @@ impl Layer {
                 .or_else(|| (edit.repeat > 1).then_some(edit.length))?
         };
         let alignment = match &edit.transform {
+            Transform::Samples(_) => return None,
             Transform::Words { period, begin, length, .. }
                 if *begin == 0 && *length == edit.length * edit.repeat =>
             {
@@ -522,6 +524,21 @@ impl Layer {
             return Ok(());
         }
         let transform = &self.edit.transform;
+        if let Transform::Samples(samples) = transform {
+            // This record layout need not be aligned with the start of
+            // the file, verification blocks, or the requested byte range.
+            // No such transform can appear in a fused history.
+            let end = offset + out.len() as u64;
+            let (from, to) = samples.field.cover(offset, end).map_err(bad_data)?;
+            if (from, to) != (offset, end) {
+                let mut aligned = vec![0; (to - from) as usize];
+                self.raw(objects, from, &mut aligned)?;
+                samples.apply(from, &mut aligned).map_err(bad_data)?;
+                let skip = (offset - from) as usize;
+                out.copy_from_slice(&aligned[skip..skip + out.len()]);
+                return Ok(());
+            }
+        }
         let pairs = transform.needs_pairs() || self.prior.as_ref().is_some_and(|h| h.pairs);
         if pairs && (offset & 1 != 0 || out.len() & 1 != 0) {
             // Pull the adjoining byte for an odd seek into a word.
