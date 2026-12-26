@@ -93,3 +93,106 @@ fn capture_checks_length_digest_paths_and_publication_on_an_empty_repo() {
     .failure();
     assert!(!f.repo.branch_exists("conflict").unwrap());
 }
+
+#[test]
+fn sequences_reconstruct_displaced_blocks_and_fail_before_reference_publication() {
+    let f = Fixture::new();
+    let root = f.temp.path();
+    let path = f.path("map.json");
+    let plain = b"34512345";
+    let digest = Hasher::hash(plain).to_hex();
+    let valid = r#"{"lengths":[2,3],"order":[1,0,1]}"#;
+    let run = |map: &str, data: &[u8], hash: &str| {
+        std::fs::write(&path, map).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_dits"))
+            .current_dir(root)
+            .args([
+                "capture",
+                "stream.raw",
+                "--sequence",
+                "map.json",
+                "--bytes",
+                "8",
+                "--expect",
+                hash,
+                "--build-index",
+                "-b",
+                "joined",
+            ])
+            .write_stdin(data.to_vec())
+            .assert()
+    };
+    for map in [
+        "{}",
+        r#"{"lengths":[2,3],"order":[1,0,2]}"#,
+        r#"{"lengths":[2,3,9],"order":[1,0,1]}"#,
+        r#"{"lengths":[2,3],"order":[1,0,1],"x":0}"#,
+        r#"{"lengths":[2,3],"order":[1,0]}"#,
+        r#"{"lengths":[0,8],"order":[0,1]}"#,
+        r#"{"lengths":[16777217],"order":[0]}"#,
+    ] {
+        run(map, b"12345", &digest).failure();
+        assert!(f.repo.find_revision("joined").is_err());
+    }
+    for data in [b"1234".as_slice(), b"12345 ", b"12346"] {
+        run(valid, data, &digest).failure();
+        assert!(f.repo.find_revision("joined").is_err());
+    }
+    run(valid, b"12345", &Hasher::hash(b"12345").to_hex()).failure();
+    assert!(f.repo.find_revision("joined").is_err());
+    run(valid, b"12345", &digest).success();
+    assert!(!f.path("stream.raw").exists());
+    let entry = f
+        .repo
+        .manifest_of(&f.repo.find_revision("joined").unwrap())
+        .unwrap()
+        .remove("stream.raw")
+        .unwrap();
+    assert_eq!(f.repo.reconstruct_entry_bytes(&entry).unwrap(), plain);
+}
+
+#[test]
+fn sequence_index_is_based_on_replayed_bytes_and_merges_equal_slots() {
+    use dits::store::Sequence;
+    let f = Fixture::new();
+    let n = 1_300_000;
+    let bytes = vec![42u8; n * 4];
+    let id = Hasher::hash(&bytes);
+    let go = |hash| {
+        f.repo.capture_sequence(
+            Capture {
+                path:        "indexed.raw",
+                branch:      "ordered",
+                parent:      None,
+                message:     "four blocks",
+                size:        bytes.len() as u64,
+                expected:    hash,
+                block_bytes: 0,
+            },
+            Segmented(Cursor::new(vec![42; n * 2])),
+            Sequence { lengths: vec![n as u32; 2], order: vec![1, 1, 0, 1] },
+            true,
+        )
+    };
+    assert!(go(None).is_err());
+    assert!(go(Some(Hasher::hash(b"wrong"))).is_err());
+    assert!(f.repo.find_revision("ordered").is_err());
+    let (_, entry, stats) = go(Some(id)).unwrap();
+    assert_eq!(stats.recipe_bytes, 53);
+    assert!(f.repo.reconstruct_entry_bytes(&entry).unwrap() == bytes);
+    let parent = f.repo.find_revision("ordered").unwrap();
+    let tree = f.repo.load_commit(&parent).unwrap().manifest;
+    let mut edit = dits_core::recipe::Edit::source(tree, "indexed.raw".into(), entry.size);
+    edit.patches.push(dits_core::recipe::Patch {
+        at:     entry.size - 1,
+        remove: 1,
+        data:   vec![7],
+    });
+    let (_, changed) = f
+        .repo
+        .commit_indexed_edit(parent, "one", edit, "one byte")
+        .unwrap();
+    let mut want = bytes;
+    *want.last_mut().unwrap() = 7;
+    assert_eq!(changed.content_hash, Hasher::hash(&want));
+}

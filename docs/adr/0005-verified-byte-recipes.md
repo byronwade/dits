@@ -222,3 +222,18 @@ and independent correction replay live in
 [Store tests](../../apps/cli/tests/store/recipe.rs) cover real graphs, corrupt
 inputs, arbitrary read order, physical block dependencies, clean switching and
 the distinction between ordinary bytes and tagged programs.
+## Input sequences
+
+An editor can call `capture --sequence FILE` to supply variable-size blocks
+once in slot order. This JSON argument is transient. It contains only
+`lengths` (unsigned bytes per slot) and `order` (zero-based slot numbers).
+Reject unknown fields, an argument larger than 24 MiB, zero lengths,
+blocks larger than 16 MiB, unreferenced or missing slots, over 1,048,576
+logical blocks, and output lengths inconsistent with `--bytes` or above
+16 TiB. Read exactly the sum of slot lengths on standard input and require
+EOF. Combine consecutive equal content IDs and lengths into canonical runs.
+Only the existing block-list representation persists. An expected whole-file
+BLAKE3 digest is required. Replay from stored objects and check the original
+digest before publishing any reference, including when building a verification
+index in the same pass. An interrupted or failed import may leave unreachable
+objects. It never points a branch at an unverified sequence.

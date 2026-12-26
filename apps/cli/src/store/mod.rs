@@ -52,7 +52,7 @@ mod worktree;
 
 pub use atomic::is_temporary_name;
 pub(crate) use atomic::replace_file;
-pub use capture::Capture;
+pub use capture::{Capture, Sequence};
 pub use clean::{CleanOptions, CleanResult};
 pub use combine::{Combine, Combined};
 pub use field_index::FieldReader;
