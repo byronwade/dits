@@ -31,7 +31,10 @@ export function DocsToc() {
       document.querySelectorAll<HTMLHeadingElement>(
         "#doc-content .prose h2, #doc-content .prose h3"
       )
-    ).filter((el) => !el.closest(".not-prose"));
+    )
+      // The server also sends the page in a hidden block, which can still be
+      // in the document here. Its headings are not on screen.
+      .filter((el) => !el.closest(".not-prose, [hidden]"));
 
     const seen = new Map<string, number>();
     const items: TocItem[] = [];
