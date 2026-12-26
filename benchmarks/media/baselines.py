@@ -22,13 +22,15 @@ import numpy as np
 from common import hardware, save
 from fixtures import catalog
 
+COMMAND_TIMEOUT = 180
+
 
 def execute(cwd, *cmd, stdin=None):
     env = dict(os.environ, LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_AUTHOR_NAME="Dits", GIT_AUTHOR_EMAIL="bench@example.invalid",
                GIT_COMMITTER_NAME="Dits", GIT_COMMITTER_EMAIL="bench@example.invalid",
                GIT_AUTHOR_DATE="2020-01-01T00:00:00Z", GIT_COMMITTER_DATE="2020-01-01T00:00:00Z")
-    proc = subprocess.run(cmd, cwd=cwd, input=stdin, env=env, capture_output=True, timeout=180)
+    proc = subprocess.run(cmd, cwd=cwd, input=stdin, env=env, capture_output=True, timeout=COMMAND_TIMEOUT)
     if proc.returncode:
         raise RuntimeError(f"{cmd[0]} exited {proc.returncode}, {proc.stderr[:256].decode(errors='replace')}")
     return proc.stdout
