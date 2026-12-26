@@ -217,7 +217,7 @@ impl Repository {
         Ok(map)
     }
 
-    fn pinned_source(&self, id: &Hash, path: &str) -> Result<ManifestEntry, RepoError> {
+    pub(super) fn pinned_source(&self, id: &Hash, path: &str) -> Result<ManifestEntry, RepoError> {
         validate_repo_relative_path(path).map_err(invalid)?;
         if metadata_component(path).is_some() {
             return Err(invalid("invalid recipe source"));
@@ -832,7 +832,7 @@ impl Repository {
         edit: Edit,
         message: &str,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
-        self.record_edit(parent, branch, Recipe::Edit(edit), message, false)
+        self.record_edit(parent, branch, Recipe::Edit(edit), message, false, None)
     }
 
     /// Verify a position-preserving edit using a previously checked local
@@ -844,7 +844,7 @@ impl Repository {
         edit: Edit,
         message: &str,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
-        self.record_edit(parent, branch, Recipe::Edit(edit), message, true)
+        self.record_edit(parent, branch, Recipe::Edit(edit), message, true, None)
     }
 
     /// Assemble ranges of the same recorded file on a fresh branch.
@@ -855,7 +855,20 @@ impl Repository {
         plan: Assembly,
         message: &str,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
-        self.record_edit(parent, branch, Recipe::Assembly(plan), message, false)
+        self.record_edit(parent, branch, Recipe::Assembly(plan), message, false, None)
+    }
+
+    /// Check an assignment using locally retained, source-authenticated
+    /// fields. The cache is consumed before verifying the stored replay.
+    pub fn commit_indexed_column(
+        &self,
+        parent: Hash,
+        branch: &str,
+        op: Assembly,
+        message: &str,
+        reader: super::FieldReader,
+    ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
+        self.record_edit(parent, branch, Recipe::Assembly(op), message, false, Some(reader))
     }
 
     fn record_edit(
@@ -865,6 +878,7 @@ impl Repository {
         recipe: Recipe,
         message: &str,
         indexed: bool,
+        fields: Option<super::FieldReader>,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
         super::validate_new_ref_name(branch)?;
         if message.trim().is_empty() {
@@ -901,9 +915,12 @@ impl Repository {
             _ => return Err(invalid("unsupported indexed operation")),
         };
         let map = self.resolve_recipe(recipe.clone())?;
-        let hash = match &proof {
-            Some(proof) => proof.compute(self, &map)?.hash,
-            None => map.replay(self.objects(), &mut super::VerifyOnly)?,
+        let field_indexed = fields.is_some();
+        let hash = match (&proof, fields, &recipe) {
+            (None, Some(reader), Recipe::Assembly(op)) => reader.target(source, op.clone())?,
+            (Some(proof), None, _) => proof.compute(self, &map)?.hash,
+            (None, None, _) => map.replay(self.objects(), &mut super::VerifyOnly)?,
+            _ => return Err(invalid("unsupported indexed operation")),
         };
         if hash == source.content_hash && map.size() == source.size {
             return Err(RepoError::NothingToCommit);
@@ -928,6 +945,10 @@ impl Repository {
         // ref.
         match proof {
             Some(proof) => proof.verify_and_cache(self, &entry)?,
+            None if field_indexed => {
+                self.check_restorable(&entry)?;
+                self.open_field_index(&entry)?;
+            },
             None => self.materialize(&entry, &mut super::VerifyOnly)?,
         }
         tree.add(entry.clone());

@@ -104,6 +104,7 @@ pub struct SyncOptions<'a> {
     pub force:       bool,
     pub dry_run:     bool,
     pub build_index: bool,
+    pub index_hevc:  &'a [String],
     pub incremental: bool,
     pub indexed:     bool,
     pub max_bytes:   Option<u64>,
@@ -111,8 +112,17 @@ pub struct SyncOptions<'a> {
 }
 
 pub async fn sync(remote_name: &str, branch: Option<&str>, opts: SyncOptions<'_>) -> Result<()> {
-    let SyncOptions { into, force, dry_run, build_index, incremental, indexed, max_bytes, json } =
-        opts;
+    let SyncOptions {
+        into,
+        force,
+        dry_run,
+        build_index,
+        index_hevc,
+        incremental,
+        indexed,
+        max_bytes,
+        json,
+    } = opts;
     ensure!(!force, "forced updates are unsupported. Sync into a new branch and merge explicitly");
     let repo = Repository::open_read_only(Path::new("."))?;
     let branch = selected(&repo, branch)?;
@@ -135,6 +145,8 @@ pub async fn sync(remote_name: &str, branch: Option<&str>, opts: SyncOptions<'_>
     } else {
         ReceiveMode::Advance
     };
-    let result = repo.receive(&peer, &branch, into, mode, max_bytes).await?;
+    let result = repo
+        .receive_with_fields(&peer, &branch, into, mode, max_bytes, index_hevc)
+        .await?;
     report(&result, json)
 }

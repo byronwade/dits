@@ -5,7 +5,10 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{bail, ensure, Context, Result};
-use dits_core::recipe::{Recipe, MAX_RECIPE};
+use dits_core::{
+    assemble::Assembly,
+    recipe::{Recipe, MAX_RECIPE},
+};
 use serde::Serialize;
 
 use super::{
@@ -67,6 +70,8 @@ pub struct SyncReport {
     pub indexed_file_bytes:  u64,
     /// Logical bytes replayed in the affected leaves, old and new combined.
     pub indexed_read_bytes:  u64,
+    /// Bytes read from local, content-authenticated field indexes.
+    pub field_index_bytes:   u64,
     pub ref_updated:         bool,
     pub restored_files:      usize,
     pub patched_files:       usize,
@@ -130,6 +135,29 @@ impl Receiver<'_> {
         })
     }
 
+    // An absolute assignment can keep naming the same original movie
+    // for arbitrarily many generations. Permit exactly that dependency
+    // edge when it is also the verified old tip's own source at this path.
+    // Do not mark the entire historical manifest as a trusted new tip.
+    fn same_field_source(&self, entry: &ManifestEntry, op: &Assembly) -> Result<bool> {
+        let Some(base) = self.base.as_ref().filter(|base| base.indexed) else {
+            return Ok(false);
+        };
+        if entry.path != op.path || op.column_layout().is_none() {
+            return Ok(false);
+        }
+        let Some(old) = base.tree.get(&entry.path) else {
+            return Ok(false);
+        };
+        let Some(Recipe::Assembly(previous)) = self.dest.recipe(old)? else {
+            return Ok(false);
+        };
+        Ok(previous.manifest == op.manifest
+            && previous.path == op.path
+            && previous.source_size == op.source_size
+            && previous.column_layout() == op.column_layout())
+    }
+
     /// New indexed entries may depend on other entries in this transfer.
     /// Authenticate their source snapshots first, independent of traversal
     /// order. A reference to a new manifest is never evidence by itself.
@@ -151,6 +179,12 @@ impl Receiver<'_> {
                 let input = match self.dest.recipe(entry)? {
                     Some(Recipe::Edit(e)) => e.manifest,
                     Some(Recipe::Reapply(r)) => r.manifest,
+                    Some(Recipe::Assembly(op)) if op.column_layout().is_some() => {
+                        if self.same_field_source(entry, &op)? {
+                            continue;
+                        }
+                        op.manifest
+                    },
                     _ => bail!("--indexed requires position-preserving edits for files over 4 MiB"),
                 };
                 if !base.trusts(input) && inputs.insert(input) {
@@ -194,30 +228,54 @@ impl Receiver<'_> {
             .dest
             .recipe(entry)?
             .context("expected an indexed recipe")?;
-        let edit = self.dest.edit_body(recipe)?;
-        ensure!(
-            (base.trusts(edit.manifest) || verified.contains(&edit.manifest))
-                && edit.path == entry.path,
-            "indexed transfer needs a verified source at the same path"
-        );
-        let previous;
-        let source = if edit.manifest == base.manifest {
-            &base.tree
+        let checked_bytes = if let Recipe::Assembly(op) = recipe {
+            ensure!(
+                op.column_layout().is_some()
+                    && op.path == entry.path
+                    && (base.trusts(op.manifest)
+                        || verified.contains(&op.manifest)
+                        || self.same_field_source(entry, &op)?),
+                "indexed column needs a verified source at the same path"
+            );
+            self.dest.check_restorable(entry)?;
+            let proof = self.dest.open_field_index(entry)?;
+            self.stats.field_index_bytes = self
+                .stats
+                .field_index_bytes
+                .checked_add(proof.cache_bytes())
+                .context("field index byte count overflow")?;
+            2 * proof.retained_bytes()
         } else {
-            previous = self.dest.load_manifest(&edit.manifest)?;
-            &previous
+            let edit = self.dest.edit_body(recipe)?;
+            ensure!(
+                (base.trusts(edit.manifest) || verified.contains(&edit.manifest))
+                    && edit.path == entry.path,
+                "indexed transfer needs a verified source at the same path"
+            );
+            let previous;
+            let source = if edit.manifest == base.manifest {
+                &base.tree
+            } else {
+                previous = self.dest.load_manifest(&edit.manifest)?;
+                &previous
+            };
+            let prior = source.get(&entry.path).context("missing indexed source")?;
+            self.dest.check_restorable(entry)?;
+            let proof = super::range_index::Proof::open(self.dest, prior, &edit)?;
+            proof.verify_and_cache(self.dest, entry)?;
+            2 * proof.affected_bytes()
         };
-        let prior = source.get(&entry.path).context("missing indexed source")?;
-        self.dest.check_restorable(entry)?;
-        let proof = super::range_index::Proof::open(self.dest, prior, &edit)?;
-        proof.verify_and_cache(self.dest, entry)?;
         self.stats.indexed_files += 1;
         self.stats.indexed_file_bytes = self
             .stats
             .indexed_file_bytes
             .checked_add(entry.size)
             .context("indexed verification length overflow")?;
-        self.stats.indexed_read_bytes += 2 * proof.affected_bytes();
+        self.stats.indexed_read_bytes = self
+            .stats
+            .indexed_read_bytes
+            .checked_add(checked_bytes)
+            .context("indexed read count overflow")?;
         Ok(true)
     }
 
@@ -379,7 +437,11 @@ impl Receiver<'_> {
                         trees.push(r.manifest);
                     },
                     Recipe::Edit(e) => trees.push(e.manifest),
-                    Recipe::Assembly(e) => trees.push(e.manifest),
+                    Recipe::Assembly(e) => {
+                        if !self.same_field_source(entry, &e)? {
+                            trees.push(e.manifest);
+                        }
+                    },
                 }
             }
             return Ok(());
@@ -435,12 +497,26 @@ impl Receiver<'_> {
         Ok(trees)
     }
 
-    fn verify(&mut self, mut trees: HashSet<Hash>, prime: Option<Hash>) -> Result<()> {
+    fn verify(
+        &mut self,
+        mut trees: HashSet<Hash>,
+        prime: Option<Hash>,
+        movies: &[String],
+    ) -> Result<()> {
         let mut checked = HashSet::new();
         // Process the received tip first when indexing. Historical versions
         // of the same entry never need a second full replay or a cache.
         if let Some(id) = prime {
             ensure!(trees.remove(&id), "missing snapshot for indexing");
+            if !movies.is_empty() {
+                let selected = self.dest.load_manifest(&id)?;
+                for path in movies {
+                    ensure!(
+                        selected.get(path).is_some(),
+                        "missing movie at the requested revision: {path}"
+                    );
+                }
+            }
         }
         let mut verified = HashSet::new();
         let order = self.verification_order(trees)?;
@@ -459,7 +535,15 @@ impl Receiver<'_> {
                     {
                         continue;
                     }
-                    if prime == Some(id) && entry.size > dits_core::range_index::WIDTH {
+                    if prime == Some(id) && movies.iter().any(|m| m == path) {
+                        self.stats.built_index_bytes += self
+                            .dest
+                            .build_hevc_index(entry)
+                            .with_context(|| format!("indexing video fields in '{path}'"))?;
+                    } else if prime == Some(id)
+                        && movies.is_empty()
+                        && entry.size > dits_core::range_index::WIDTH
+                    {
                         self.stats.built_index_bytes +=
                             self.dest.build_verification_index(entry).with_context(|| {
                                 format!("building verification index for '{path}'")
@@ -504,7 +588,7 @@ impl Repository {
         if receiver.stats.text_bytes > 0 {
             flush_written_files(self.dits_dir())?;
         }
-        receiver.verify(trees, None)?;
+        receiver.verify(trees, None, &[])?;
         Ok(receiver.stats)
     }
 
@@ -519,6 +603,26 @@ impl Repository {
         mode: ReceiveMode,
         max_bytes: Option<u64>,
     ) -> Result<SyncReport> {
+        self.receive_with_fields(peer, branch, into, mode, max_bytes, &[])
+            .await
+    }
+
+    /// During a full verification optionally retain the HEVC control fields
+    /// of selected tip files. Validate all content before updating the ref.
+    pub async fn receive_with_fields(
+        &self,
+        peer: &Peer<'_>,
+        branch: &str,
+        into: &str,
+        mode: ReceiveMode,
+        max_bytes: Option<u64>,
+        movies: &[String],
+    ) -> Result<SyncReport> {
+        ensure!(
+            movies.len() <= 1024
+                && (movies.is_empty() || matches!(mode, ReceiveMode::Advance | ReceiveMode::Plan)),
+            "use at most 1024 video paths during full sync"
+        );
         if let Peer::Local(source) = peer {
             ensure!(self.dits_dir() != source.dits_dir(), "cannot sync a repository with itself");
         }
@@ -577,13 +681,13 @@ impl Repository {
         if receiver.stats.text_bytes > 0 {
             flush_written_files(self.dits_dir())?;
         }
-        let prime = if mode == ReceiveMode::BuildIndex {
+        let prime = if mode == ReceiveMode::BuildIndex || !movies.is_empty() {
             Some(self.load_commit(&head)?.manifest)
         } else {
             None
         };
         if previous != Some(head) || receiver.stats.copied != 0 || prime.is_some() {
-            receiver.verify(trees, prime)?;
+            receiver.verify(trees, prime, movies)?;
         }
         if !objects_only && previous != Some(head) {
             let _lock = self.lock()?;

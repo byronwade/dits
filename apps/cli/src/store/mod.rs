@@ -14,6 +14,7 @@ mod clean;
 mod combine;
 mod delta;
 mod extents;
+mod field_index;
 mod footprint;
 mod git_engine;
 mod ingest;
@@ -22,6 +23,7 @@ mod linked;
 pub mod locks;
 mod long_cuts;
 mod materialize;
+pub mod movie;
 mod mp4_layout;
 mod objects;
 mod operation;
@@ -53,6 +55,7 @@ pub(crate) use atomic::replace_file;
 pub use capture::Capture;
 pub use clean::{CleanOptions, CleanResult};
 pub use combine::{Combine, Combined};
+pub use field_index::FieldReader;
 // Phase 3.6: Git text engine for hybrid storage
 #[allow(unused_imports)]
 pub use git_engine::{

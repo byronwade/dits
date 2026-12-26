@@ -12,11 +12,8 @@ use dits_core::{
 };
 use serde::Serialize;
 
-use super::{
-    matrix_scale::{prores_track, Track},
-    workspace::Workspace,
-};
-use crate::store::EntryReader;
+use super::{matrix_scale::prores_track, workspace::Workspace};
+use crate::store::{movie::Track, EntryReader};
 
 #[derive(Debug, Clone, Copy, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]

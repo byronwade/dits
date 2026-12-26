@@ -1124,6 +1124,10 @@ enum Commands {
         /// During full verification, index tip files over 4 MiB for later edits
         #[arg(long, conflicts_with_all = ["indexed", "incremental"])]
         build_index: bool,
+        /// Retain local verification data for this prepared HEVC path at
+        /// the tip. Repeat for more movies. Use repository-relative paths.
+        #[arg(long,value_name="FILE",conflicts_with_all=["indexed","incremental","build_index"])]
+        index_hevc:  Vec<String>,
         /// Trust the previously verified destination tip and skip unchanged
         /// history
         #[arg(long)]
@@ -1765,6 +1769,7 @@ async fn main() {
             force,
             dry_run,
             build_index,
+            index_hevc,
             incremental,
             indexed,
             max_bytes,
@@ -1778,6 +1783,7 @@ async fn main() {
                     force,
                     dry_run,
                     build_index,
+                    index_hevc: &index_hevc,
                     incremental,
                     indexed,
                     max_bytes,

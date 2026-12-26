@@ -3,15 +3,18 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use clap::{Args, ValueEnum};
 use dits_core::{
-    quantize::{atom, jpeg, Scale, Scan, VideoTrack, MAX_JPEG_HEADER, MAX_MOOV},
+    quantize::{jpeg, Scale, Scan, MAX_JPEG_HEADER},
     recipe::Edit,
 };
 
 use super::workspace::Workspace;
-use crate::store::EntryReader;
+use crate::store::{
+    movie::{video_track, Track},
+    EntryReader,
+};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Format {
@@ -69,65 +72,9 @@ fn jpeg_table(mut reader: EntryReader<'_>, scale: &mut Scale) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct Track {
-    pub metadata:  VideoTrack,
-    pub movie:     u64,
-    pub wide_moov: bool,
-    pub at:        u64,
-    pub length:    u64,
-    pub wide:      bool,
-    pub table:     u64,
-}
-
 pub(super) fn prores_track(reader: &mut EntryReader<'_>) -> Result<Track> {
     let size = reader.size();
     video_track(reader, size, false)
-}
-
-pub(super) fn video_track(reader: &mut (impl Read + Seek), size: u64, hevc: bool) -> Result<Track> {
-    let mut at = 0;
-    let mut mdat = None;
-    let mut moov = None;
-    let mut ftyp = false;
-    let mut buf = [0; 156];
-    for _ in 0..4096 {
-        if at == size {
-            break;
-        }
-        reader.seek(SeekFrom::Start(at))?;
-        let left = size - at;
-        let n = left.min(16) as usize;
-        reader.read_exact(&mut buf[..n])?;
-        let item = atom(&buf[..n], left).map_err(anyhow::Error::msg)?;
-        let start = at + item.header as u64;
-        let length = item.length - item.header as u64;
-        match &item.kind {
-            b"moov" if moov.is_none() && length <= MAX_MOOV as u64 => {
-                let mut data = vec![0; length as usize];
-                reader.seek(SeekFrom::Start(start))?;
-                reader.read_exact(&mut data)?;
-                moov = Some((start, data, item.header == 16));
-            },
-            b"ftyp" if !ftyp && length >= 8 => ftyp = true,
-            b"mdat" if mdat.is_none() && length != 0 => {
-                mdat = Some((start, length, item.header == 16))
-            },
-            b"free" | b"wide" | b"skip" => {},
-            _ => bail!("unsupported or repeated MOV atom"),
-        }
-        at += item.length;
-    }
-    ensure!(at == size && ftyp, "expected a complete QuickTime container");
-    let (at, length, wide) = mdat.context("missing mdat")?;
-    let (begin, bytes, wide_moov) = moov.context("missing moov")?;
-    let metadata = if hevc {
-        VideoTrack::prepared_hevc(&bytes, at, length)
-    } else {
-        VideoTrack::parse(&bytes, at, length)
-    }
-    .map_err(anyhow::Error::msg)?;
-    let table = metadata.size_table.map_or(0, |pos| begin + pos as u64);
-    Ok(Track { metadata, at, length, wide, table, movie: begin, wide_moov })
 }
 
 fn prores_tables(mut reader: EntryReader<'_>, scale: &mut Scale) -> Result<()> {

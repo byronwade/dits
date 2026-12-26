@@ -21,62 +21,71 @@ use dits_core::{
 };
 use serde::Serialize;
 
-use super::{matrix_scale::video_track, workspace::Workspace};
+use super::workspace::Workspace;
+use crate::store::movie::video_track;
 
 #[derive(Debug, Args)]
 pub struct RelightArgs {
     /// Trusted video-only MP4 produced by prepare-hevc or the research adapter.
-    file:       String,
+    file:        String,
     #[arg(long, default_value = "HEAD")]
-    from:       String,
+    from:        String,
     /// Create a branch without changing the working movie.
-    #[arg(short, long, required_unless_present = "dry_run", conflicts_with = "dry_run")]
-    branch:     Option<String>,
+    #[arg(short, long, required_unless_present_any = ["dry_run","build_index"], conflicts_with = "dry_run")]
+    branch:      Option<String>,
     /// Absolute signed offset (-128..127). Multiplied by four for 10-bit video.
     #[arg(
         long,
         allow_negative_numbers = true,
-        required_unless_present_any = ["key","gain","contrast","saturation","cb_gain","cr_gain","cb_offset","cr_offset"],
+        required_unless_present_any = ["build_index","key","gain","contrast","saturation","cb_gain","cr_gain","cb_offset","cr_offset"],
         conflicts_with = "key"
     )]
-    offset:     Option<i8>,
+    offset:      Option<i8>,
     /// Linear interpolation between zero-based FRAME:OFFSET keys. Repeat in
     /// order.
     #[arg(long, value_name = "FRAME:OFFSET")]
-    key:        Vec<String>,
+    key:         Vec<String>,
     /// Luma gain at zero. Exact multiple of 1/128, e.g. 1.25 or 5/4. Requires
     /// color preparation.
     #[arg(long, value_parser=gain, value_name="RATIO")]
-    gain:       Option<u8>,
+    gain:        Option<u8>,
     /// Luma gain about midpoint 128. Requires color preparation.
     #[arg(long,value_parser=midpoint,value_name="RATIO",conflicts_with_all=["gain","offset","key"])]
-    contrast:   Option<u8>,
+    contrast:    Option<u8>,
     /// Both chroma gains about midpoint 128. Requires color preparation.
     #[arg(long,value_parser=midpoint,value_name="RATIO",conflicts_with_all=["cb_gain","cr_gain","cb_offset","cr_offset"])]
-    saturation: Option<u8>,
+    saturation:  Option<u8>,
     /// Cb gain at zero, in increments of 1/128.
     #[arg(long,value_parser=gain,value_name="RATIO")]
-    cb_gain:    Option<u8>,
+    cb_gain:     Option<u8>,
     /// Cr gain at zero, in increments of 1/128.
     #[arg(long,value_parser=gain,value_name="RATIO")]
-    cr_gain:    Option<u8>,
+    cr_gain:     Option<u8>,
     /// Signed Cb offset in 8-bit units.
     #[arg(long, allow_negative_numbers = true)]
-    cb_offset:  Option<i8>,
+    cb_offset:   Option<i8>,
     /// Signed Cr offset in 8-bit units.
     #[arg(long, allow_negative_numbers = true)]
-    cr_offset:  Option<i8>,
+    cr_offset:   Option<i8>,
+    /// Replay once and cache authenticated headers locally for future edits.
+    #[arg(long,conflicts_with_all=["indexed","dry_run","branch","message","offset","key","contrast","saturation","gain","cb_gain","cb_offset","cr_gain","cr_offset"])]
+    build_index: bool,
+    /// Verify the change from a previously checked local field index.
+    #[arg(long)]
+    indexed:     bool,
     /// Check sample boundaries and count byte changes only.
     #[arg(long)]
-    dry_run:    bool,
+    dry_run:     bool,
     #[arg(long)]
-    json:       bool,
+    json:        bool,
     #[arg(short, long)]
-    message:    Option<String>,
+    message:     Option<String>,
 }
 
 #[derive(Serialize)]
 struct Report {
+    index_bytes:       u64,
+    retained_bytes:    u64,
     color:             bool,
     gains_128:         [u8; 3],
     offsets_8:         [Option<i8>; 3],
@@ -260,6 +269,8 @@ fn plan(
         offsets[0] = None;
     }
     let mut report = Report {
+        retained_bytes: 0,
+        index_bytes: 0,
         color,
         gains_128: channels.gain,
         offsets_8: offsets,
@@ -319,7 +330,41 @@ pub fn record(args: RelightArgs) -> Result<()> {
         .load_manifest(&manifest)?
         .remove(&path)
         .context("missing recorded movie")?;
-    let (column, mut report) = plan(&mut repo.open_entry(&source)?, source.size, Some(&args))?;
+    if args.build_index {
+        let bytes = repo.build_hevc_index(&source)?;
+        let mut cache = repo.open_field_index(&source)?;
+        let (_, validation) = plan(&mut cache, source.size, None)?;
+        if args.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "content_hash":source.content_hash.to_hex(),"input_bytes":source.size,
+                    "index_bytes":bytes,"retained_bytes":cache.retained_bytes(),
+                    "frames":validation.frames,"color":validation.color,"depth":validation.depth
+                })
+            );
+        } else {
+            println!(
+                "Verified {} bytes. Saved {} bytes of field index locally.",
+                source.size, bytes
+            );
+        }
+        return Ok(());
+    }
+    let mut cache = if args.indexed {
+        Some(repo.open_field_index(&source)?)
+    } else {
+        None
+    };
+    let (column, mut report) = match &mut cache {
+        Some(index) => {
+            let (column, mut result) = plan(index, source.size, Some(&args))?;
+            result.index_bytes = index.cache_bytes();
+            result.retained_bytes = index.retained_bytes();
+            (column, result)
+        },
+        None => plan(&mut repo.open_entry(&source)?, source.size, Some(&args))?,
+    };
     let op = Assembly::column(manifest, path.clone(), source.size, column)
         .map_err(anyhow::Error::msg)?;
     report.recipe_bytes = Recipe::Assembly(op.clone())
@@ -331,7 +376,10 @@ pub fn record(args: RelightArgs) -> Result<()> {
         let message = args
             .message
             .unwrap_or_else(|| format!("Set prepared HEVC display for {path}"));
-        let (commit, entry) = repo.commit_assembly(parent, &branch, op, &message)?;
+        let (commit, entry) = match cache {
+            Some(index) => repo.commit_indexed_column(parent, &branch, op, &message, index)?,
+            None => repo.commit_assembly(parent, &branch, op, &message)?,
+        };
         report.commit = Some(commit.hash.to_hex());
         report.recipe_bytes = entry.chunks[0].size as usize;
         if !args.json {

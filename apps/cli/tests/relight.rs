@@ -135,3 +135,175 @@ fn unknown_profiles_wrong_lengths_and_unrecognized_controls_fail_closed() {
         assert_eq!(fs::read(root.join(FILE)).unwrap(), bytes);
     }
 }
+// Keep the table positions, picture boundaries and prefix syntax of the
+// small fixture, with large opaque payloads. This stresses sparse coverage
+// without requiring a video encoder. This synthetic file is not for playback.
+fn scattered() -> (Vec<u8>, Vec<usize>) {
+    let source = sample(8);
+    let find = |s: &[u8]| source.windows(s.len()).position(|w| w == s).unwrap();
+    let table = find(b"stsz") + 16;
+    let start = find(b"mdat") + 4;
+    let mut at = start;
+    let mut result = source[..start].to_vec();
+    let mut positions = Vec::new();
+    for i in 0..28 {
+        let slot = table + 4 * i;
+        let n = u32::from_be_bytes(source[slot..slot + 4].try_into().unwrap()) as usize;
+        if i % 2 == 0 {
+            let boundary = result.len() + n + 360_000 + (i * 251);
+            let end = if i == 0 {
+                boundary.next_multiple_of(1024) - 10
+            } else {
+                boundary
+            };
+            let size = (end - result.len()) as u32;
+            result[slot..slot + 4].copy_from_slice(&size.to_be_bytes());
+            result.extend((size - 4).to_be_bytes());
+            result.extend(&source[at + 4..at + n]);
+            result.resize(end, 0x55);
+        } else {
+            positions.push(result.len() + 9);
+            result.extend(&source[at..at + n]);
+        }
+        at += n;
+    }
+    assert_eq!(at, source.len());
+    let mdat = (result.len() - start + 8) as u32;
+    result[start - 8..start - 4].copy_from_slice(&mdat.to_be_bytes());
+    assert_eq!(positions[0] % 1024, 1023);
+    (result, positions)
+}
+
+#[tokio::test]
+async fn indexed_fields_match_flat_bytes_after_repeated_sync_and_refuse_damaged_hints() {
+    use dits::store::{Peer, ReceiveMode};
+    let send = tempfile::tempdir().unwrap();
+    let recv = tempfile::tempdir().unwrap();
+    let sender = Repository::init(send.path()).unwrap();
+    let receiver = Repository::init(recv.path()).unwrap();
+    let peer = Peer::Local(&sender);
+    let (bytes, positions) = scattered();
+    let original_hash = Hasher::hash(&bytes).to_hex();
+    fs::write(send.path().join(FILE), &bytes).unwrap();
+    sender.add(FILE).unwrap();
+    let first = sender.commit("base").unwrap().hash;
+    receiver
+        .receive(&peer, "main", "review", ReceiveMode::Advance, None)
+        .await
+        .unwrap();
+    let mode = ReceiveMode::Incremental { indexed: true, plan: false };
+    invoke(send.path(), &["-b", "noindex", "--offset", "17", "--indexed"]).failure();
+    assert!(sender.find_revision("noindex").is_err());
+    let info = cli(send.path(), &["--build-index"]);
+    assert_eq!(info["content_hash"], original_hash);
+    let cost = info["index_bytes"].as_u64().unwrap();
+    assert!(cost < 65536);
+    assert!(info["retained_bytes"].as_u64().unwrap() < cost);
+    let mut parent = "main".to_string();
+    for (i, n) in [17i8, -13, -128, 50, 0, 60, -47].iter().enumerate() {
+        let name = format!("field-{i}");
+        let offset = n.to_string();
+        let data =
+            cli(send.path(), &["--from", &parent, "-b", &name, "--offset", &offset, "--indexed"]);
+        assert_eq!(data["index_bytes"], cost);
+        let source = sender.find_revision(&name).unwrap();
+        let branch = receiver.refs().get_branch("review").unwrap();
+        if i == 0 {
+            assert!(receiver
+                .receive(&peer, &name, "review", mode, None)
+                .await
+                .is_err());
+            assert_eq!(receiver.refs().get_branch("review").unwrap(), Some(first));
+            let dst = cli(recv.path(), &["--from", "review", "--build-index"]);
+            assert_eq!(dst, info);
+        }
+        if i == 3 {
+            let file = receiver
+                .dits_dir()
+                .join("field-index-v1")
+                .join(&original_hash);
+            let clean = fs::read(&file).unwrap();
+            for slot in [0, 8, 17, 30, clean.len() / 2, clean.len() - 1] {
+                let mut bad = clean.clone();
+                bad[slot] ^= 1;
+                fs::write(&file, &bad).unwrap();
+                assert!(receiver
+                    .receive(&peer, &name, "review", mode, None)
+                    .await
+                    .is_err());
+                assert_eq!(receiver.refs().get_branch("review").unwrap(), branch);
+            }
+            cli(recv.path(), &["--from", "review", "--build-index"]);
+            assert_eq!(fs::read(&file).unwrap(), clean);
+        }
+        let report = receiver
+            .receive(&peer, &name, "review", mode, None)
+            .await
+            .unwrap();
+        assert!(report.ref_updated);
+        assert_eq!(report.indexed_files, 1);
+        assert_eq!(report.indexed_file_bytes, bytes.len() as u64);
+        assert_eq!(report.field_index_bytes, cost);
+        assert_eq!(report.verified_file_bytes, 0);
+        assert_eq!(receiver.refs().get_branch("review").unwrap(), Some(source));
+        let mut target = bytes.clone();
+        for &at in &positions {
+            target[at..at + 3].copy_from_slice(&dits_core::weighted::control(*n));
+        }
+        let entry = receiver.manifest_of(&source).unwrap().remove(FILE).unwrap();
+        assert_eq!(entry.content_hash, Hasher::hash(&target));
+        assert!(receiver.reconstruct_entry_bytes(&entry).unwrap() == target);
+        parent = name;
+    }
+    assert!(!recv.path().join(FILE).exists());
+    assert!(fs::read(send.path().join(FILE)).unwrap() == bytes);
+    for repo in [sender, receiver] {
+        assert_eq!(
+            fs::read_dir(repo.dits_dir().join("field-index-v1"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+}
+#[test]
+fn index_while_receiving_only_on_request_and_with_all_files_present() {
+    let send = tempfile::tempdir().unwrap();
+    let recv = tempfile::tempdir().unwrap();
+    let sender = Repository::init(send.path()).unwrap();
+    let receiver = Repository::init(recv.path()).unwrap();
+    let (data, _) = scattered();
+    fs::write(send.path().join(FILE), &data).unwrap();
+    sender.add(FILE).unwrap();
+    let original = sender.commit("raw").unwrap().hash;
+    Command::cargo_bin("dits")
+        .unwrap()
+        .current_dir(recv.path())
+        .args(["remote", "add", "origin"])
+        .arg(send.path())
+        .assert()
+        .success();
+    let sync = |args: &[&str]| {
+        Command::cargo_bin("dits")
+            .unwrap()
+            .current_dir(recv.path())
+            .args(["sync", "origin", "main", "--into", "review", "--json"])
+            .args(args)
+            .assert()
+    };
+    sync(&["--index-hevc", FILE, "--indexed"]).failure();
+    sync(&["--index-hevc", FILE, "--dry-run"]).success();
+    sync(&["--index-hevc", "missing.mp4"]).failure();
+    assert!(receiver.refs().get_branch("review").unwrap().is_none());
+    assert!(!receiver.dits_dir().join("field-index-v1").exists());
+    let answer = sync(&["--index-hevc", FILE]).success();
+    let info: Value = serde_json::from_slice(&answer.get_output().stdout).unwrap();
+    assert_eq!(info["verified_file_bytes"], data.len());
+    assert!(info["built_index_bytes"].as_u64().unwrap() < 65536);
+    assert_eq!(receiver.refs().get_branch("review").unwrap(), Some(original));
+    let report =
+        cli(recv.path(), &["--from", "review", "--indexed", "--offset", "17", "--dry-run"]);
+    assert_eq!(report["index_bytes"], info["built_index_bytes"]);
+    assert_eq!(report["changed_positions"], 42);
+    assert!(!recv.path().join(FILE).exists());
+}

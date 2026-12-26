@@ -186,6 +186,15 @@ impl Index {
         self.column.layout.at
     }
 
+    /// Absolute source positions, in order. Avoid scanning the gaps
+    /// when checking a scattered update against an authenticated cache.
+    pub fn fields(&self) -> impl ExactSizeIterator<Item = (u64, &[u8])> {
+        self.offsets
+            .iter()
+            .zip(&self.slots)
+            .map(|(&offset, &slot)| (self.source_start() + offset, self.column.pattern(slot)))
+    }
+
     /// Patch only the overlap with this window of the record area.
     /// Windows may start or end in the middle of any field.
     pub fn apply(&self, offset: u64, bytes: &mut [u8]) {

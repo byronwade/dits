@@ -78,3 +78,48 @@ can then be read by offset. A program that changes all bytes still needs a
 full digest computation. Content IDs and normal readers remain compatible.
 The cost of opening manifests, checking object availability and storing
 revision metadata is separate from the cost of hashing changed blocks.
+## Scattered field updates
+
+A lookup table per 4 MiB subtree has a poor access pattern for a change
+in every video frame. The optional field index retains complete 1,024-byte
+BLAKE3 input chunks around a sorted set of fields. The first adapter keeps
+MP4 metadata outside the media extent, each hidden picture's first 14 bytes
+and each disposable display picture. Coalesce touching or overlapping
+chunks. Cover the gaps with maximal complete subtrees of the ordinary file
+hash tree, including a possible short rightmost subtree. Use the official
+BLAKE3 library for every computation.
+
+The cache in `.dits/field-index-v1/<source content ID>` is local and
+disposable. It contains **plaintext media fragments**. Disable it for
+encrypted stores. The little-endian representation consists of the seven
+ASCII bytes `DTSFLDI`, version byte 1, u64 logical size, u32 window count
+and u32 sibling count. Next store u64 start and u64 length for each
+retained window, the concatenated windows and one 32-byte chaining value
+per gap subtree in file order. Require aligned windows except the final
+file boundary, positive lengths, canonical order and exact file length.
+Allow at most 2²⁰ windows, 1 GiB of window data and 2²⁴ sibling values.
+The usual 16 TiB logical limit applies and the file must exceed 1 KiB.
+Rebuild an obsolete or corrupt cache from the ordinary verified objects.
+
+During construction, replay the whole immutable file. Both the normal
+digest and a root recomputed from retained windows and siblings must
+equal its recorded content ID. Recompute the original root at every use.
+The selected positions come from the authenticated size table, which
+must itself fit in a window. Before any assignment, check the complete
+write set against the retained windows. Permit only a validated identity
+assembly with one [record column](0011-record-fields.md). Apply existing
+field semantics and compute the new file ID with the same siblings.
+Authenticate the published recipe independently before advancing a ref.
+Any unsupported shape, omitted field or digest mismatch stops the update.
+
+Consecutive absolute assignments of the same layout can all use the same
+pinned source. Reconstruct the direct parent's assigned fields and check
+its ID before editing. Indexed sync accepts a repeated dependency of the
+verified tip on exactly the same file path, source manifest, source size
+and column layout. An unrelated file in that older manifest acquires no
+additional trust. One cache suffices per original, with no cache transfer
+or new peer format. Indexed verification assumes previously verified,
+immutable source storage. It does not detect later disk damage outside
+the covered windows. Use a full replay for a fresh assessment of storage
+integrity. An application independently changing a working file still
+requires a separate working-file check.

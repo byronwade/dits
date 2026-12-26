@@ -19,6 +19,7 @@ pub mod column;
 pub mod combine;
 pub mod compose;
 pub mod delivery;
+pub mod field_index;
 pub mod hash;
 pub mod lighting;
 pub mod look;
