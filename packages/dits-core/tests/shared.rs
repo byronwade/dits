@@ -35,7 +35,7 @@ fn distinct_sources_use_the_same_bank_past_four_gib() {
             assert_eq!(result.chunks, 2 * src.len());
             assert!(result.resize(64, false, &result.sizes).is_err());
             for (i, pair) in result.sizes.as_chunks::<2>().0.iter().enumerate() {
-                assert_eq!(pair, [src[i], display]);
+                assert_eq!(*pair, [src[i], display]);
             }
             assert!(VideoTrack::prepared_hevc(&movie[8..], at, payload + 1).is_err());
             assert!(VideoTrack::prepared_hevc(&movie[8..], at + 1, payload).is_err());
