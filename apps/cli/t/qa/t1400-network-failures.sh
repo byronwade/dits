@@ -31,25 +31,36 @@ test_expect_success 'Handles connection refused during clone' '
 	test_expect_success "local clone works as baseline" true
 '
 
-test_expect_success 'Local-path push fails closed without changing either repository' '
+test_expect_success 'Local push fast-forwards, then refuses diverged history without changing either repository' '
 	test_create_repo push-timeout &&
 	cd push-timeout &&
 	echo "content" > file.txt &&
-	"$DITS_BINARY" add file.txt >/dev/null 2>&1 &&
-	"$DITS_BINARY" commit -m "Test commit" >/dev/null 2>&1 || true &&
+	"$DITS_BINARY" add file.txt &&
+	"$DITS_BINARY" commit -m "Base commit" &&
 	cd .. &&
-
-	"$DITS_BINARY" clone push-timeout push-target >/dev/null 2>&1 &&
+	"$DITS_BINARY" clone push-timeout push-target &&
 	cd push-target &&
-	echo "target-only content" > target.txt &&
-	"$DITS_BINARY" add target.txt >/dev/null 2>&1 &&
-	"$DITS_BINARY" commit -m "Target-only commit" >/dev/null 2>&1 &&
-	# Local clone already configures origin to point at its source.
+	echo "shared" > shared.txt &&
+	"$DITS_BINARY" add shared.txt &&
+	"$DITS_BINARY" commit -m "Shared update" &&
+	"$DITS_BINARY" push origin main &&
+	cmp .dits/refs/heads/main ../push-timeout/.dits/refs/heads/main &&
+	cmp shared.txt ../push-timeout/shared.txt &&
+	echo "local only" > local.txt &&
+	"$DITS_BINARY" add local.txt &&
+	"$DITS_BINARY" commit -m "Local side" &&
+	cd ../push-timeout &&
+	echo "remote only" > remote.txt &&
+	"$DITS_BINARY" add remote.txt &&
+	"$DITS_BINARY" commit -m "Remote side" &&
+	cd ../push-target &&
 	remote_before=$(cat ../push-timeout/.dits/refs/heads/main) &&
 	local_before=$(cat .dits/refs/heads/main) &&
-	! "$DITS_BINARY" push origin >/dev/null 2>&1 &&
+	! "$DITS_BINARY" push origin main >/dev/null 2>&1 &&
 	test "$remote_before" = "$(cat ../push-timeout/.dits/refs/heads/main)" &&
 	test "$local_before" = "$(cat .dits/refs/heads/main)" &&
+	test ! -e ../push-timeout/local.txt &&
+	test ! -e remote.txt &&
 	cd ..
 '
 

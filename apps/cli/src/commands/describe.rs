@@ -45,7 +45,7 @@ pub fn describe(options: &DescribeOptions) -> Result<DescribeResult> {
     // Resolve the starting commit.
     let start = match &options.commit {
         Some(c) => repo
-            .resolve_ref_or_prefix(c)?
+            .resolve_revision(c)?
             .with_context(|| format!("Unknown revision: {}", c))?,
         None => repo
             .head()?
@@ -87,7 +87,8 @@ pub fn describe(options: &DescribeOptions) -> Result<DescribeResult> {
         }
     }
 
-    // No tag reachable: fall back to the abbreviated commit hash (git errors here).
+    // No tag reachable: fall back to the abbreviated commit hash (git errors
+    // here).
     let mut description = found.unwrap_or_else(|| short(&start));
 
     if options.dirty {

@@ -105,13 +105,19 @@ semantics, and produces a separately addressed reproducible rendition.
 
 ## Milestone 4 — verified remote CAS
 
+The [experimental receiver](docs/adr/0007-receiver-driven-sync.md)
+can already verify immutable dependencies and fast-forward a single branch
+from a trusted peer. The [source checkpoint](docs/STATUS.md) includes
+bounded byte recipes and recovery. The remaining gates cover the wider
+interoperability and durability contract.
+
 **Outcome:** two stores can exchange and verify a repository without hidden
 server state.
 
 - [ ] Specify transport-independent capabilities, object negotiation, streaming,
   packs, resume, availability, locks, and ref transactions
   ([#39](https://github.com/byronwade/dits/issues/39)).
-- [ ] Implement an HTTP reference transport first.
+- [x] Implement a read-only HTTP reference transport for one-way receive.
 - [ ] Verify digest and declared size before admitting every received object.
 - [ ] Publish refs only after required objects are durable.
 - [ ] Use compare-and-swap ref updates and return divergence explicitly.

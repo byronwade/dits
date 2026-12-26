@@ -62,7 +62,8 @@ mod tests {
         assert_eq!(names(720), vec!["720p", "480p", "240p"]);
         assert_eq!(names(500), vec!["480p", "240p"]);
         assert_eq!(names(360), vec!["240p"]);
-        // Below the smallest rung -> single source-height fallback (never upscale).
+        // Below the smallest rung -> single source-height fallback (never
+        // upscale).
         assert_eq!(names(120), vec!["120p"]);
     }
 

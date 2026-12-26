@@ -1,110 +1,77 @@
-//! Inspect file deduplication statistics (Phase 4).
-//!
-//! Shows detailed chunk-level deduplication stats for a tracked file.
+//! Snapshot content accounting includes every dependency of a recipe.
 
 use anyhow::{Context, Result};
-use console::style;
 
-use crate::store::Repository;
+use super::workspace::Workspace;
 
-/// Inspect a tracked file's deduplication statistics.
-pub fn inspect_file(path: &str, show_chunks: bool) -> Result<()> {
-    let cwd = std::env::current_dir()?;
-    let repo = Repository::open(&cwd).context("Not a dits repository")?;
-
-    // Get HEAD commit
-    let head = repo
-        .head()?
-        .context("No commits yet - nothing to inspect")?;
-
-    let _commit = repo.load_commit(&head)?;
-
-    // Get file dedup stats
-    let stats = repo
-        .compute_file_dedup_stats(&head, path)
-        .context("Failed to compute file stats")?;
-
-    // Print header
-    println!("{} {}", style("Inspecting:").bold(), style(path).yellow());
-    println!();
-
-    // File info
-    println!("{}", style("File Information:").bold().underlined());
-    println!("  Path:         {}", stats.path);
-    println!("  Commit:       {}", style(&head.to_hex()[..12]).cyan());
-    println!("  Manifest:     {}", style(&stats.manifest_hash.to_hex()[..12]).dim());
-    println!("  Content hash: {}", style(&stats.content_hash.to_hex()[..12]).dim());
-    if stats.is_mp4 {
-        println!("  Type:         {}", style("MP4 (structure-aware)").green());
-    }
-    println!();
-
-    // Size info
-    println!("{}", style("Size:").bold().underlined());
-    println!("  Logical size:          {}", format_bytes(stats.logical_size));
-    println!("  Estimated unique size: {}", format_bytes(stats.estimated_unique_bytes));
-    println!();
-
-    // Chunk breakdown
-    println!("{}", style("Chunk Breakdown:").bold().underlined());
-    println!("  Total chunks:  {}", stats.chunk_count);
+pub fn inspect_file(
+    path: &str,
+    show_chunks: bool,
+    source: &str,
+    compare: Option<&str>,
+) -> Result<()> {
+    let w = Workspace::open_read_only()?;
+    let path = w.path(path)?;
+    let repo = &w.repo;
+    let id = repo.find_revision(source)?;
+    let stats = repo.compute_file_dedup_stats(&id, &path)?;
+    let entry = repo
+        .manifest_of(&id)?
+        .remove(&path)
+        .context("recorded file missing")?;
+    println!("{} at {}", stats.path, id.short());
+    println!("BLAKE3                  {}", stats.content_hash);
+    println!("Logical size            {} bytes", stats.logical_size);
     println!(
-        "  Shared chunks: {} ({:.1}%)",
-        style(stats.shared_chunk_count).green(),
-        stats.shared_percentage()
+        "Required payload        {} bytes in {} objects",
+        stats.payload_bytes, stats.payload_objects
     );
+    println!("Exclusive to this file  {} bytes", stats.estimated_unique_bytes);
     println!(
-        "  Unique chunks: {} ({:.1}%)",
-        style(stats.unique_chunk_count).yellow(),
-        stats.unique_percentage()
+        "Distinct chunks         {} ({} shared with other files)",
+        stats.chunk_count, stats.shared_chunk_count
     );
-    println!();
-
-    // Dedup interpretation
-    println!("{}", style("Deduplication Analysis:").bold().underlined());
-    if stats.shared_chunk_count > 0 {
-        let savings = stats
-            .logical_size
-            .saturating_sub(stats.estimated_unique_bytes);
-        println!(
-            "  This file shares {} chunks with other files in the repo.",
-            style(stats.shared_chunk_count).green()
-        );
-        println!(
-            "  Estimated storage savings: {} ({:.1}% of file)",
-            style(format_bytes(savings)).green(),
-            (savings as f64 / stats.logical_size as f64) * 100.0
-        );
-    } else {
-        println!("  {}", style("All chunks are unique to this file.").yellow());
-        println!("  Consider adding similar files to increase deduplication.");
+    if let Some(recipe) = repo.recipe(&entry)? {
+        use dits_core::recipe::Recipe;
+        let kind = match recipe {
+            Recipe::Blocks(_) => "block map",
+            Recipe::Edit(_) => "edit",
+            Recipe::Assembly(a) if a.column_layout().is_some() => "Record field",
+            Recipe::Assembly(a)
+                if a.pieces
+                    .iter()
+                    .any(|p| matches!(p, dits_core::assemble::Piece::ProRes(_))) =>
+            {
+                "ProRes DC"
+            },
+            Recipe::Assembly(a)
+                if a.pieces
+                    .iter()
+                    .any(|p| matches!(p, dits_core::assemble::Piece::Prefix(_))) =>
+            {
+                "escaped bit prefix"
+            },
+            Recipe::Assembly(a) if a.reversal().is_some() => "fixed-width reversal",
+            Recipe::Assembly(_) => "assembly",
+            Recipe::Residual(_) => "entropy-coded residuals",
+            Recipe::Reapply(_) => "reapplied edit",
+        };
+        println!("Recipe                  {} bytes ({kind})", entry.chunks[0].size);
+    } else if stats.is_mp4 {
+        println!("Structure-aware MP4");
     }
-
-    // Optional: show all chunk hashes
+    if let Some(base) = compare {
+        let different = repo.payload_difference(&repo.find_revision(base)?, &id, Some(&path))?;
+        println!("Payload absent from {base}   {different} bytes");
+    }
+    println!(
+        "Counts raw object bodies including dependencies. Excludes manifests, commits and wire \
+         overhead."
+    );
     if show_chunks {
-        println!();
-        println!("{}", style("Chunk Hashes:").bold().underlined());
-        for (i, hash) in stats.chunk_hashes.iter().enumerate() {
-            println!("  [{:4}] {}", i, hash.to_hex());
+        for hash in stats.chunk_hashes {
+            println!("{hash}");
         }
     }
-
     Ok(())
-}
-
-/// Format bytes as human-readable string.
-fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-
-    if bytes >= GB {
-        format!("{:.2} GiB ({} bytes)", bytes as f64 / GB as f64, bytes)
-    } else if bytes >= MB {
-        format!("{:.2} MiB ({} bytes)", bytes as f64 / MB as f64, bytes)
-    } else if bytes >= KB {
-        format!("{:.2} KiB ({} bytes)", bytes as f64 / KB as f64, bytes)
-    } else {
-        format!("{} bytes", bytes)
-    }
 }

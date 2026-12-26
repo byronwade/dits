@@ -34,7 +34,7 @@ pub fn cherry_pick(commits: &[String], no_commit: bool) -> Result<()> {
 fn cherry_pick_single(repo: &Repository, commit_ref: &str, no_commit: bool) -> Result<()> {
     // Resolve the commit
     let commit_hash = repo
-        .resolve_ref_or_prefix(commit_ref)?
+        .resolve_revision(commit_ref)?
         .with_context(|| format!("Could not resolve '{}' to a commit", commit_ref))?;
 
     let commit = repo.load_commit(&commit_hash)?;

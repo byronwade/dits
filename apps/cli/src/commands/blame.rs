@@ -1,281 +1,258 @@
-//! Blame command - show who changed what in a file.
+//! First-parent provenance at the same path. Text follows equal lines
+//! through insertions. Media attribution compares actual logical bytes at
+//! the selected offsets, never the bytes of a recipe or an MP4 chunk list.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashSet,
+    io::{Read, Seek, SeekFrom, Write},
+    time::{Duration, Instant},
+};
 
-use anyhow::{bail, Context, Result};
-use console::style;
+use anyhow::{bail, ensure, Context, Result};
+use similar::{capture_diff_slices_deadline, Algorithm, DiffOp};
 
-use crate::{core::Hash, store::Repository};
+use super::workspace::Workspace;
+use crate::{
+    core::{Commit, FileType, Hash, ManifestEntry},
+    store::Repository,
+};
 
-/// Show who last modified each part of a file.
-pub fn blame(file: &str, lines: Option<&str>) -> Result<()> {
-    let repo = Repository::open(Path::new("."))
-        .context("Not a Dits repository (or any parent directory)")?;
+const TEXT_LIMIT: u64 = 16 << 20;
+const LINE_LIMIT: usize = 250_000;
+const WINDOW: u64 = 4 << 20;
+const OPEN: usize = usize::MAX;
 
-    // Check if file exists in HEAD
-    let head = repo.head()?.context("No commits yet")?;
-
-    let commit = repo.load_commit(&head)?;
-    let manifest = repo.load_manifest(&commit.manifest)?;
-
-    if !manifest.contains(file) {
-        bail!("File '{}' not found in current commit", file);
+fn author(commit: &Commit) -> String {
+    let mut name = commit.author.name.chars().filter(|ch| !ch.is_control());
+    let mut part = name.by_ref().take(20).collect::<String>();
+    if name.next().is_some() {
+        part.push('…');
     }
+    format!("{} ({} {})", commit.hash.short(), part, commit.timestamp.format("%Y-%m-%d"))
+}
 
-    let entry = manifest.get(file).unwrap();
-
-    // Parse line range if specified
-    let (start_line, end_line) = if let Some(range) = lines {
-        parse_line_range(range)?
+fn parse_lines(range: Option<&str>, count: usize) -> Result<std::ops::Range<usize>> {
+    let Some(s) = range else { return Ok(0..count) };
+    let (a, b) = s.split_once(',').unwrap_or((s, s));
+    ensure!(!a.is_empty() || !b.is_empty(), "expected a one-based line or range");
+    let first = if a.is_empty() { 1 } else { a.parse::<usize>()? };
+    let last = if b.is_empty() {
+        count
     } else {
-        (None, None)
+        b.parse::<usize>()?
     };
-
-    // Check if this is a text file or binary
-    // For simplicity, we'll check by extension and size
-    let is_binary = is_likely_binary(file, entry.size);
-
-    if is_binary {
-        // Show chunk-level blame for binary files
-        show_chunk_blame(&repo, file, &manifest, &head)?;
-    } else {
-        // Show line-level blame for text files
-        show_line_blame(&repo, file, start_line, end_line)?;
-    }
-
-    Ok(())
+    ensure!(first > 0 && first <= count && first <= last, "invalid or empty line range");
+    Ok(first - 1..last.min(count))
 }
 
-/// Parse line range like "1,10" or "5,".
-fn parse_line_range(range: &str) -> Result<(Option<usize>, Option<usize>)> {
-    let parts: Vec<&str> = range.split(',').collect();
-    match parts.len() {
-        1 => {
-            let line = parts[0].parse::<usize>().context("Invalid line number")?;
-            Ok((Some(line), Some(line)))
-        },
-        2 => {
-            let start = if parts[0].is_empty() {
-                None
-            } else {
-                Some(parts[0].parse::<usize>().context("Invalid start line")?)
+struct History<'a> {
+    repo:   &'a Repository,
+    file:   &'a str,
+    commit: Commit,
+    seen:   HashSet<Hash>,
+}
+
+impl History<'_> {
+    fn prior(&mut self) -> Result<Option<(Commit, ManifestEntry)>> {
+        let Some(id) = self.commit.parent else {
+            return Ok(None);
+        };
+        ensure!(self.seen.insert(id), "cyclic history");
+        let parent = self.repo.load_commit(&id)?;
+        let Some(entry) = self.repo.load_manifest(&parent.manifest)?.remove(self.file) else {
+            return Ok(None);
+        };
+        if entry.file_type != FileType::Regular {
+            return Ok(None);
+        }
+        Ok(Some((parent, entry)))
+    }
+
+    fn summary(mut self, entry: &ManifestEntry) -> Result<()> {
+        while let Some((parent, before)) = self.prior()? {
+            if (before.content_hash, before.size) != (entry.content_hash, entry.size) {
+                break;
+            }
+            self.commit = parent;
+        }
+        println!("{} bytes, BLAKE3 {}", entry.size, entry.content_hash);
+        println!("Last content change along the first parent   {}", author(&self.commit));
+        println!("Select logical offsets with --bytes OFFSET:LENGTH (up to 4 MiB).");
+        Ok(())
+    }
+
+    fn bytes(mut self, entry: &ManifestEntry, range: &str) -> Result<()> {
+        let (a, n) = range.split_once(':').context("expected OFFSET:LENGTH")?;
+        let at = a.parse::<u64>()?;
+        let length = n.parse::<u64>()?;
+        ensure!(
+            (1..=WINDOW).contains(&length)
+                && at.checked_add(length).is_some_and(|end| end <= entry.size),
+            "select up to 4 MiB within the file"
+        );
+        let read = |repo: &Repository, item: &ManifestEntry| -> Result<Vec<u8>> {
+            let mut data = vec![0; length.min(item.size.saturating_sub(at)) as usize];
+            if !data.is_empty() {
+                let mut reader = repo.open_entry(item)?;
+                reader.seek(SeekFrom::Start(at))?;
+                reader.read_exact(&mut data)?;
+                if at == 0 && length >= item.size {
+                    reader.verify_to_end()?;
+                }
+            }
+            Ok(data)
+        };
+        let current = read(self.repo, entry)?;
+        let mut owners = vec![OPEN; current.len()];
+        let mut unresolved = owners.len();
+        let mut labels = vec![];
+        let mut id = (entry.content_hash, entry.size);
+        while unresolved > 0 {
+            let Some((parent, before)) = self.prior()? else {
+                break;
             };
-            let end = if parts[1].is_empty() {
-                None
-            } else {
-                Some(parts[1].parse::<usize>().context("Invalid end line")?)
+            if id != (before.content_hash, before.size) {
+                let old = read(self.repo, &before)?;
+                let mut recorded = false;
+                for (i, owner) in owners.iter_mut().enumerate() {
+                    if *owner == OPEN && old.get(i) != Some(&current[i]) {
+                        *owner = labels.len();
+                        recorded = true;
+                        unresolved -= 1;
+                    }
+                }
+                if recorded {
+                    labels.push(author(&self.commit));
+                }
+                id = (before.content_hash, before.size);
+            }
+            self.commit = parent;
+        }
+        let first = author(&self.commit);
+        let mut output = std::io::stdout().lock();
+        writeln!(output, "Byte offset   Length   Last change at this offset (first parent)")?;
+        let mut i = 0;
+        while i < owners.len() {
+            let start = i;
+            while i < owners.len() && owners[start] == owners[i] {
+                i += 1;
+            }
+            writeln!(
+                output,
+                "{}   {}   {}",
+                at + start as u64,
+                i - start,
+                labels.get(owners[start]).unwrap_or(&first)
+            )?;
+        }
+        Ok(())
+    }
+
+    fn lines(mut self, entry: &ManifestEntry, text: String, range: Option<&str>) -> Result<()> {
+        let lines = text.lines().take(LINE_LIMIT + 1).collect::<Vec<_>>();
+        ensure!(lines.len() <= LINE_LIMIT, "too many lines for text history. Use --bytes");
+        let selected = parse_lines(range, lines.len())?;
+        let mut owners = vec![OPEN; selected.len()];
+        let mut index = selected.clone().collect::<Vec<_>>();
+        let mut labels = vec![];
+        let mut newer = text.clone();
+        let mut id = (entry.content_hash, entry.size);
+        while index.iter().any(|v| *v != OPEN) {
+            let Some((parent, before)) = self.prior()? else {
+                break;
             };
-            Ok((start, end))
-        },
-        _ => bail!("Invalid line range format. Use: LINE or START,END"),
+            if id != (before.content_hash, before.size) {
+                ensure!(before.size <= TEXT_LIMIT, "earlier text exceeds 16 MiB. Use --bytes");
+                let Some(older) = read_text(self.repo, &before)? else {
+                    break;
+                };
+                let old = older.lines().take(LINE_LIMIT + 1).collect::<Vec<_>>();
+                ensure!(old.len() <= LINE_LIMIT, "too many lines for text history. Use --bytes");
+                let new = newer.lines().collect::<Vec<_>>();
+                let mut origins = vec![OPEN; new.len()];
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let ops =
+                    capture_diff_slices_deadline(Algorithm::Patience, &old, &new, Some(deadline));
+                ensure!(Instant::now() < deadline, "diff time limit exceeded. Use --bytes");
+                for op in ops {
+                    if let DiffOp::Equal { old_index, new_index, len } = op {
+                        for (i, slot) in origins[new_index..new_index + len].iter_mut().enumerate()
+                        {
+                            *slot = old_index + i;
+                        }
+                    }
+                }
+                let mut recorded = false;
+                for (i, position) in index.iter_mut().enumerate() {
+                    if *position == OPEN {
+                        continue;
+                    }
+                    *position = origins[*position];
+                    if *position == OPEN {
+                        owners[i] = labels.len();
+                        recorded = true;
+                    }
+                }
+                if recorded {
+                    labels.push(author(&self.commit));
+                }
+                newer = older;
+                id = (before.content_hash, before.size);
+            }
+            self.commit = parent;
+        }
+        let first = author(&self.commit);
+        let mut output = std::io::stdout().lock();
+        for (line, idx) in selected.zip(owners) {
+            writeln!(
+                output,
+                "{} {:>4}: {}",
+                labels.get(idx).unwrap_or(&first),
+                line + 1,
+                lines[line]
+            )?;
+        }
+        Ok(())
     }
 }
 
-/// Check if file is likely binary.
-fn is_likely_binary(path: &str, size: u64) -> bool {
-    let path = Path::new(path);
-    if let Some(ext) = path.extension() {
-        let ext = ext.to_string_lossy().to_lowercase();
-        matches!(
-            ext.as_str(),
-            "mp4"
-                | "mov"
-                | "mkv"
-                | "avi"
-                | "mxf"
-                | "m4v"
-                | "webm"
-                | "mp3"
-                | "wav"
-                | "aac"
-                | "flac"
-                | "ogg"
-                | "jpg"
-                | "jpeg"
-                | "png"
-                | "gif"
-                | "bmp"
-                | "tiff"
-                | "psd"
-                | "zip"
-                | "tar"
-                | "gz"
-                | "7z"
-                | "rar"
-                | "pdf"
-                | "doc"
-                | "docx"
-                | "xls"
-                | "xlsx"
-                | "exe"
-                | "dll"
-                | "so"
-                | "dylib"
-                | "bin"
-                | "dat"
-                | "db"
-        )
+fn read_text(repo: &Repository, entry: &ManifestEntry) -> Result<Option<String>> {
+    let data = repo.reconstruct_entry_bytes(entry)?;
+    Ok(if data.contains(&0) {
+        None
     } else {
-        // If no extension and large, assume binary
-        size > 1024 * 1024
-    }
+        String::from_utf8(data).ok()
+    })
 }
 
-/// Show chunk-level blame for binary files.
-fn show_chunk_blame(
-    repo: &Repository,
-    file: &str,
-    manifest: &crate::core::Manifest,
-    _head_hash: &Hash,
-) -> Result<()> {
-    println!("{}", style("Chunk-level blame for binary file:").bold());
-    println!("{}", style(file).cyan());
-    println!();
-
-    let entry = manifest.get(file).unwrap();
-
-    // Build a map of chunk -> first commit that introduced it
-    let mut chunk_origins: HashMap<Hash, (Hash, String, String)> = HashMap::new();
-
-    // Walk through commit history to find chunk origins
-    let commits = repo.log(100)?; // Check last 100 commits
-
-    for commit in commits.iter().rev() {
-        let commit_manifest = repo.load_manifest(&commit.manifest)?;
-        if let Some(file_entry) = commit_manifest.get(file) {
-            for chunk_ref in &file_entry.chunks {
-                chunk_origins.entry(chunk_ref.hash).or_insert((
-                    commit.hash,
-                    commit.author.name.clone(),
-                    commit.timestamp.format("%Y-%m-%d").to_string(),
-                ));
+pub fn blame(file: &str, source: &str, lines: Option<&str>, bytes: Option<&str>) -> Result<()> {
+    let work = Workspace::open_read_only()?;
+    let file = work.path(file)?;
+    let repo = &work.repo;
+    let id = repo.find_revision(source)?;
+    let commit = repo.load_commit(&id)?;
+    let entry = repo
+        .load_manifest(&commit.manifest)?
+        .remove(&file)
+        .context("path is absent from this revision")?;
+    ensure!(entry.file_type == FileType::Regular, "expected a regular file");
+    let history = History { repo, file: &file, commit, seen: HashSet::from([id]) };
+    if let Some(range) = bytes {
+        return history.bytes(&entry, range);
+    }
+    if entry.size <= TEXT_LIMIT
+        && (entry.is_git_text()
+            || lines.is_some()
+            || std::path::Path::new(&file).extension().is_none())
+    {
+        if let Some(text) = read_text(repo, &entry)? {
+            if text.lines().take(LINE_LIMIT + 1).count() <= LINE_LIMIT {
+                return history.lines(&entry, text, lines);
             }
         }
     }
-
-    // Print header
-    println!(
-        "{:<12} {:<8} {:<15} {:<12} {}",
-        style("Offset").bold(),
-        style("Size").bold(),
-        style("Commit").bold(),
-        style("Author").bold(),
-        style("Date").bold()
-    );
-    println!("{}", "-".repeat(70));
-
-    let mut offset: u64 = 0;
-    for chunk_ref in &entry.chunks {
-        let chunk = repo.objects().load_chunk(&chunk_ref.hash)?;
-        let size = chunk.data.len() as u64;
-
-        let (commit_hash, author, date) = chunk_origins
-            .get(&chunk_ref.hash)
-            .map(|(h, a, d)| (h.to_hex()[..7].to_string(), a.clone(), d.clone()))
-            .unwrap_or_else(|| {
-                ("???????".to_string(), "unknown".to_string(), "????-??-??".to_string())
-            });
-
-        let size_str = if size >= 1024 * 1024 {
-            format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
-        } else if size >= 1024 {
-            format!("{:.1} KB", size as f64 / 1024.0)
-        } else {
-            format!("{} B", size)
-        };
-
-        let offset_str = if offset >= 1024 * 1024 {
-            format!("{:.1} MB", offset as f64 / (1024.0 * 1024.0))
-        } else if offset >= 1024 {
-            format!("{:.1} KB", offset as f64 / 1024.0)
-        } else {
-            format!("{} B", offset)
-        };
-
-        // Truncate author name if too long
-        let author_display = if author.len() > 12 {
-            format!("{}...", &author[..9])
-        } else {
-            author
-        };
-
-        println!(
-            "{:<12} {:<8} {} {:<12} {}",
-            offset_str,
-            size_str,
-            style(&commit_hash).yellow(),
-            author_display,
-            date
-        );
-
-        offset += size;
+    if lines.is_some() {
+        bail!("expected UTF-8 text up to 16 MiB and 250000 lines. Use --bytes for media");
     }
-
-    println!();
-    println!(
-        "Total: {} chunks, {}",
-        entry.chunks.len(),
-        if entry.size >= 1024 * 1024 * 1024 {
-            format!("{:.1} GB", entry.size as f64 / (1024.0 * 1024.0 * 1024.0))
-        } else if entry.size >= 1024 * 1024 {
-            format!("{:.1} MB", entry.size as f64 / (1024.0 * 1024.0))
-        } else {
-            format!("{:.1} KB", entry.size as f64 / 1024.0)
-        }
-    );
-
-    Ok(())
-}
-
-/// Show line-level blame for text files.
-fn show_line_blame(
-    repo: &Repository,
-    file: &str,
-    start_line: Option<usize>,
-    end_line: Option<usize>,
-) -> Result<()> {
-    // Get file content from HEAD
-    let head = repo.head()?.context("No commits yet")?;
-    let commit = repo.load_commit(&head)?;
-    let manifest = repo.load_manifest(&commit.manifest)?;
-
-    let entry = manifest.get(file).context("File not found")?;
-
-    // Reconstruct file content (strategy-aware: GitText -> git engine, else
-    // chunks). Chunk-only reconstruction blanked git-text files, so blame
-    // showed nothing.
-    let content = repo.reconstruct_entry_bytes(entry)?;
-
-    // Try to decode as UTF-8
-    let text = String::from_utf8(content).context("File is not valid UTF-8 text")?;
-
-    let lines: Vec<&str> = text.lines().collect();
-
-    // Build line-to-commit mapping
-    // For simplicity, show all lines as from HEAD commit
-    // A full implementation would track line changes across commits
-
-    let start = start_line.unwrap_or(1).saturating_sub(1);
-    let end = end_line.unwrap_or(lines.len()).min(lines.len());
-
-    let commit_short = &commit.hash.to_hex()[..7];
-    let author_short = if commit.author.name.len() > 15 {
-        format!("{}...", &commit.author.name[..12])
-    } else {
-        commit.author.name.clone()
-    };
-
-    for (i, line) in lines.iter().enumerate().skip(start).take(end - start) {
-        let line_num = i + 1;
-        println!(
-            "{} ({} {}) {:>4}: {}",
-            style(commit_short).yellow(),
-            author_short,
-            commit.timestamp.format("%Y-%m-%d"),
-            line_num,
-            line
-        );
-    }
-
-    Ok(())
+    history.summary(&entry)
 }

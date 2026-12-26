@@ -19,6 +19,8 @@ mod telemetry;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+#[cfg(feature = "fuser")]
+pub(crate) use dits::vfs;
 pub(crate) use dits::{config, core, facr, mp4, segment, store, stream, util};
 use tokio::sync::Mutex;
 
@@ -41,6 +43,53 @@ enum Commands {
         path: String,
     },
 
+    /// Record an exact, locally reproducible FFmpeg export receipt
+    Derive(commands::delivery::DeriveArgs),
+    /// Recreate a recorded export locally and verify its full byte identity
+    Reproduce(commands::delivery::ReproduceArgs),
+    /// Grade raw pixels, Y4M, BMP, PGM or PPM with constant or keyframed
+    /// lighting
+    Grade(commands::grade::GradeArgs),
+    /// Shift luma in a progressive ProRes 422 MOV with a chosen byte budget
+    DcShift(commands::dc_shift::DcShiftArgs),
+
+    /// Prepare a new lossless, video-only MP4 for relight (FFmpeg and libx265)
+    PrepareHevc(commands::prepare_hevc::PrepareArgs),
+
+    /// Set brightness or color on an experimentally prepared HEVC MP4
+    Relight(commands::relight::RelightArgs),
+    /// Change output gain on an existing Ogg Opus stream without transcoding
+    OpusGain(commands::opus_gain::OpusGainArgs),
+    /// Scale PCM audio or 3D coordinates, or edit a repeated binary field
+    Samples(commands::samples::SampleArgs),
+    /// Mirror a photo or reverse complete PCM frames or fixed-width records
+    Reverse(commands::reverse::ReverseArgs),
+    /// Prepare a fresh coefficient-preserving JPEG for fixed-width shifts
+    PrepareJpeg(commands::jpeg::PrepareJpegArgs),
+    /// Shift luma in an existing or prepared baseline JPEG
+    JpegShift(commands::jpeg::JpegShiftArgs),
+    /// Scale JPEG or ProRes luma matrices for a header-only contrast effect
+    MatrixScale(commands::matrix_scale::MatrixScaleArgs),
+    /// Commit an RGB color table alongside an unchanged master
+    Look(commands::look::LookArgs),
+    /// Apply a recorded color table to raw pixels or decode a trusted source
+    /// locally
+    Render(commands::look::RenderArgs),
+    /// Capture a known-length stream from stdin on a new branch
+    Capture(commands::capture::CaptureArgs),
+
+    /// Record an exact raw transform, trim, loop or byte splice on a new branch
+    Edit(commands::media_edit::EditArgs),
+
+    /// Compare two sibling edits and merge them only if both orders agree
+    Combine(commands::combine::CombineArgs),
+
+    /// Stream a recorded file or byte range without checking it out
+    Cat(commands::media_edit::CatArgs),
+
+    /// Serve one seekable file from a pinned revision on loopback
+    View(commands::view::ViewArgs),
+
     /// Add files to the staging area
     Add {
         /// Files or directories to add
@@ -53,85 +102,73 @@ enum Commands {
 
     /// Create a commit from staged changes
     Commit {
-        /// Commit message
+        /// Commit message (optional when finishing a merge, cherry-pick, or
+        /// rebase)
         #[arg(short, long)]
-        message: String,
+        message: Option<String>,
     },
 
     /// Show commit history
-    Log {
-        /// Number of commits to show
-        #[arg(short = 'n', long, default_value = "10")]
-        limit:   usize,
-        /// Show each commit on a single line
-        #[arg(long)]
-        oneline: bool,
-        /// Draw ASCII graph of branch structure
-        #[arg(long)]
-        graph:   bool,
-        /// Show commits from all branches
-        #[arg(long)]
-        all:     bool,
-    },
+    Log(commands::LogArgs),
 
     /// Checkout a commit or branch
     Checkout {
-        /// Commit hash or branch name
+        /// Branch, tag, or commit
         target: String,
-        /// Checkout mode: full (default) or proxy
-        #[arg(short, long, default_value = "full")]
-        mode:   String,
+        /// What to restore
+        #[arg(short, long, value_enum, default_value = "full")]
+        mode:   commands::CheckoutMode,
+        /// Discard local changes that are in the way
+        #[arg(short, long)]
+        force:  bool,
     },
 
     /// List, create, or delete branches
-    Branch {
-        /// Branch name to create or delete
-        name:   Option<String>,
-        /// Delete the branch
-        #[arg(short, long)]
-        delete: bool,
-    },
+    Branch(commands::BranchArgs),
 
     /// Switch to a different branch
     Switch {
         /// Branch name to switch to
         branch: String,
+        /// Create the branch first
+        #[arg(short, long)]
+        create: bool,
+        /// Discard local changes that are in the way
+        #[arg(short, long)]
+        force:  bool,
     },
 
     /// Show changes between commits, working tree, etc.
-    Diff {
-        /// Show staged changes
-        #[arg(long)]
-        staged: bool,
-        /// Compare against specific commit
-        #[arg(short, long)]
-        commit: Option<String>,
-        /// Specific file to diff
-        file:   Option<String>,
-    },
+    Diff(commands::DiffArgs),
 
     /// List, create, or delete tags
     Tag {
         /// Tag name to create or delete
         name:   Option<String>,
         /// Commit to tag (default: HEAD)
-        #[arg(short, long)]
+        #[arg(conflicts_with = "delete")]
+        target: Option<String>,
+        /// The same as TARGET
+        #[arg(short, long, conflicts_with_all = ["target", "delete"], hide = true)]
         commit: Option<String>,
         /// Delete the tag
         #[arg(short, long)]
         delete: bool,
-        /// Sort order for listing tags: name, created, version
-        #[arg(long, default_value = "name")]
-        sort:   String,
+        /// Sort order for listing tags
+        #[arg(long, value_enum, default_value = "name")]
+        sort:   commands::TagSort,
     },
 
     /// Merge a branch into the current branch
     Merge {
-        /// Branch to merge into current branch
-        branch:  String,
+        /// Branch, tag, or commit to merge into the current branch
+        #[arg(conflicts_with = "Resume")]
+        branch:  Option<String>,
         /// Merge commit message (used when a merge commit is created)
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "Resume")]
         message: Option<String>,
+        #[command(flatten)]
+        resume:  commands::Resume,
     },
 
     /// Show details of a commit
@@ -155,11 +192,17 @@ enum Commands {
 
     /// Show who changed what in a file
     Blame {
-        /// File to blame
-        file:  String,
+        /// File to blame along the first parent
+        file:   String,
+        /// Source branch, tag or revision
+        #[arg(short, long, default_value = "HEAD")]
+        source: String,
+        /// Compare logical byte positions at this path, up to 4 MiB
+        #[arg(long, value_name = "OFFSET:LENGTH", conflicts_with = "lines")]
+        bytes:  Option<String>,
         /// Line range (e.g., "1,10" or "5,")
         #[arg(short = 'L')]
-        lines: Option<String>,
+        lines:  Option<String>,
     },
 
     /// Show reference history (undo safety net)
@@ -174,75 +217,47 @@ enum Commands {
 
     /// Binary search to find bug-introducing commit
     Bisect {
-        /// Action: start, good, bad, reset, status
-        action: Option<String>,
+        /// Action: start, good, bad, current, status, resume or reset
+        action:      Option<String>,
         /// Commit to mark (for good/bad)
-        commit: Option<String>,
+        commit:      Option<String>,
+        /// Start a search without changing HEAD, staged or working files
+        #[arg(long)]
+        no_checkout: bool,
     },
 
     /// Reapply commits on top of another base
     Rebase {
         /// Upstream branch to rebase onto
-        upstream:        Option<String>,
-        /// Rebase onto specific commit
-        #[arg(long)]
-        onto:            Option<String>,
-        /// Continue rebase after resolving conflicts
-        #[arg(long, name = "continue")]
-        continue_rebase: bool,
-        /// Abort current rebase
-        #[arg(long)]
-        abort:           bool,
-        /// Skip the current commit
-        #[arg(long)]
-        skip:            bool,
+        #[arg(conflicts_with = "ResumeSequence")]
+        upstream: Option<String>,
+        /// Place the commits on this commit instead of on the upstream branch
+        #[arg(long, requires = "upstream")]
+        onto:     Option<String>,
+        #[command(flatten)]
+        resume:   commands::ResumeSequence,
     },
 
     /// Apply specific commits to current branch
     CherryPick {
         /// Commits to apply
+        #[arg(conflicts_with = "ResumeSequence")]
         commits:   Vec<String>,
-        /// Apply without committing
-        #[arg(long)]
+        /// Stage the changes without committing
+        #[arg(long, requires = "commits")]
         no_commit: bool,
+        #[command(flatten)]
+        resume:    commands::ResumeSequence,
     },
 
     /// Reset HEAD to a specific state
-    Reset {
-        /// Commit to reset to (default: HEAD)
-        target: Option<String>,
-        /// Soft reset (only move HEAD)
-        #[arg(long)]
-        soft:   bool,
-        /// Hard reset (reset HEAD, index, and working tree)
-        #[arg(long)]
-        hard:   bool,
-        /// Paths to unstage (reset specific files)
-        #[arg(last = true)]
-        paths:  Vec<String>,
-    },
+    Reset(commands::ResetArgs),
 
     /// Restore working tree files or unstage
-    Restore {
-        /// Paths to restore
-        #[arg(required = true)]
-        paths:    Vec<String>,
-        /// Restore staged files (unstage)
-        #[arg(long)]
-        staged:   bool,
-        /// Restore working tree (default)
-        #[arg(long)]
-        worktree: bool,
-        /// Source commit to restore from
-        #[arg(short, long)]
-        source:   Option<String>,
-        /// Use "ours" version during merge conflict
-        #[arg(long)]
-        ours:     bool,
-        /// Use "theirs" version during merge conflict
-        #[arg(long)]
-        theirs:   bool,
-    },
+    Restore(commands::RestoreArgs),
+
+    /// Roll back interrupted in-place updates in this working tree
+    Recover,
 
     /// Get and set repository or global options
     Config {
@@ -273,13 +288,17 @@ enum Commands {
         index:   Option<usize>,
     },
 
-    /// Inspect MP4 file structure (Phase 2)
+    /// Inspect MP4 file structure and optionally compare the complete
+    /// reconstruction
     Inspect {
         /// Path to MP4 file
-        file: String,
+        file:   String,
+        /// Stream the reconstruction and check every byte
+        #[arg(long)]
+        verify: bool,
     },
 
-    /// Test MP4 deconstruct/reconstruct roundtrip (Phase 2)
+    /// Stream and verify an MP4 reconstruction to a new file
     Roundtrip {
         /// Input MP4 file
         input:  String,
@@ -307,7 +326,7 @@ enum Commands {
         output:       String,
     },
 
-    /// Mount repository as a virtual filesystem (Phase 4)
+    /// Mount a recorded tree read-only, rendering edited ranges on demand
     #[cfg(feature = "fuser")]
     Mount {
         /// Mount point path
@@ -315,7 +334,7 @@ enum Commands {
         /// Commit to mount (default: HEAD)
         #[arg(short, long)]
         commit:      Option<String>,
-        /// L1 (RAM) cache size in MB
+        /// Logical page cache limit in MiB (0 disables caching)
         #[arg(long, default_value = "256")]
         cache_mb:    u64,
     },
@@ -529,17 +548,29 @@ enum Commands {
         store:    Option<String>,
     },
 
-    /// Inspect a tracked file's deduplication statistics (Phase 4)
+    /// Inspect one file and its complete payload dependencies
     InspectFile {
-        /// Path to tracked file (relative to repo root)
-        path:   String,
+        /// Source branch, tag or commit
+        #[arg(short, long, default_value = "HEAD")]
+        source:  String,
+        /// Measure payload missing from this snapshot
+        #[arg(long)]
+        compare: Option<String>,
+        /// Path to tracked file
+        path:    String,
         /// Show all chunk hashes
         #[arg(long)]
-        chunks: bool,
+        chunks:  bool,
     },
 
-    /// Show repository deduplication statistics (Phase 4)
+    /// Show distinct raw payload bytes required for a snapshot
     RepoStats {
+        /// Source branch, tag or commit
+        #[arg(short, long, default_value = "HEAD")]
+        source:  String,
+        /// Measure payload missing from this snapshot
+        #[arg(long)]
+        compare: Option<String>,
         /// Show verbose per-file breakdown
         #[arg(short, long)]
         verbose: bool,
@@ -810,27 +841,27 @@ enum Commands {
         push:    bool,
     },
 
-    /// Push to a remote (fail-closed in this alpha; no objects/refs change)
+    /// Fast-forward one branch in a local repository
     Push {
         /// Remote name (default: origin)
         remote: Option<String>,
         /// Branch to push (default: current branch)
         branch: Option<String>,
-        /// Force push (overwrite remote)
+        /// Unsupported. Non-fast-forward pushes are refused
         #[arg(short, long)]
         force:  bool,
-        /// Push all branches
+        /// Unsupported. Push one named branch at a time
         #[arg(long)]
         all:    bool,
     },
 
-    /// Pull from a remote (fail-closed in this alpha; no objects/refs change)
+    /// Receive one named branch by verified fast-forward
     Pull {
         /// Remote name (default: origin)
         remote: Option<String>,
         /// Branch to pull
         branch: Option<String>,
-        /// Rebase instead of merge
+        /// Unsupported. Inspect the branch before rebasing
         #[arg(short, long)]
         rebase: bool,
     },
@@ -849,8 +880,8 @@ enum Commands {
         prune:  bool,
     },
 
-    /// Copy missing content-addressed objects from another local repository
-    /// (additive only; does not update refs or the working tree)
+    /// Fetch a local or HTTP source HEAD and its dependencies without changing
+    /// refs
     #[command(name = "fetch-objects")]
     FetchObjects {
         /// Path to the source dits repository
@@ -912,7 +943,7 @@ enum Commands {
         /// Actually remove files
         #[arg(short, long)]
         force:          bool,
-        /// Remove untracked directories
+        /// Descend into untracked directories and remove them if empty
         #[arg(short = 'd')]
         directories:    bool,
         /// Remove ignored files as well
@@ -960,10 +991,12 @@ enum Commands {
         action: String,
         /// Path or argument for action
         path:   Option<String>,
-        /// Branch name (for add)
+        /// Check out an existing branch. The default creates one named for the
+        /// folder
         #[arg(short, long)]
         branch: Option<String>,
-        /// Force operation
+        /// Reuse an empty folder on add, or delete verified clean copies on
+        /// remove
         #[arg(short, long)]
         force:  bool,
     },
@@ -1076,7 +1109,8 @@ enum Commands {
         #[arg(short, long, default_value = "8080")]
         port:     u16,
         /// Address to bind (default: loopback). Non-loopback binds expose
-        /// repository bytes with no authentication — trusted/isolated networks only.
+        /// repository bytes with no authentication — trusted/isolated networks
+        /// only.
         #[arg(long, default_value = "127.0.0.1")]
         bind:     String,
         /// Base directory containing repositories
@@ -1084,20 +1118,43 @@ enum Commands {
         base_dir: Option<String>,
     },
 
-    /// Synchronize with a remote (fail-closed in this alpha; no objects/refs
-    /// change)
+    /// Receive missing objects and fast-forward one branch from a trusted path
+    /// or URL
     Sync {
         /// Remote name (default: origin)
         #[arg(default_value = "origin")]
-        remote:  String,
+        remote:      String,
         /// Branch to sync (default: current branch)
-        branch:  Option<String>,
-        /// Force sync (resolve conflicts automatically)
+        branch:      Option<String>,
+        /// Destination branch. Use a fresh name to leave the working tree alone
         #[arg(long)]
-        force:   bool,
+        into:        Option<String>,
+        /// Stop before downloading more than this many object bytes
+        #[arg(long)]
+        max_bytes:   Option<u64>,
+        /// During full verification, index tip files over 4 MiB for later edits
+        #[arg(long, conflicts_with_all = ["indexed", "incremental"])]
+        build_index: bool,
+        /// Retain local verification data for this prepared HEVC path at
+        /// the tip. Repeat for more movies. Use repository-relative paths.
+        #[arg(long,value_name="FILE",conflicts_with_all=["indexed","incremental","build_index"])]
+        index_hevc:  Vec<String>,
+        /// Trust the previously verified destination tip and skip unchanged
+        /// history
+        #[arg(long)]
+        incremental: bool,
+        /// Incremental sync requiring local proofs for changed files over 4 MiB
+        #[arg(long)]
+        indexed:     bool,
+        /// Print machine-readable transfer counts
+        #[arg(long)]
+        json:        bool,
+        /// Unsupported. Divergent histories are refused
+        #[arg(long)]
+        force:       bool,
         /// Dry run - show what would be synced
         #[arg(long)]
-        dry_run: bool,
+        dry_run:     bool,
     },
 }
 
@@ -1111,8 +1168,24 @@ enum TelemetryCommands {
     Status,
 }
 
+/// Stop without a panic report when nothing reads our output any more, as in
+/// `dits log | head`.
+fn stop_when_output_closes() {
+    /// What a shell reports for a program that was ended by a closed pipe.
+    const CLOSED_PIPE: i32 = 128 + 13;
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info.payload().downcast_ref::<String>();
+        if message.is_some_and(|message| message.starts_with("failed printing to stdout")) {
+            std::process::exit(CLOSED_PIPE);
+        }
+        report(info);
+    }));
+}
+
 #[tokio::main]
 async fn main() {
+    stop_when_output_closes();
     let cli = Cli::parse();
 
     // Initialize telemetry (async operation)
@@ -1140,6 +1213,25 @@ async fn main() {
     let command_name = match &cli.command {
         Commands::Init { .. } => "init",
         Commands::Add { .. } => "add",
+        Commands::Derive(_) => "derive",
+        Commands::Reproduce(_) => "reproduce",
+        Commands::Grade(_) => "grade",
+        Commands::DcShift(_) => "dc-shift",
+        Commands::PrepareHevc(_) => "prepare-hevc",
+        Commands::Relight(_) => "relight",
+        Commands::OpusGain(_) => "opus-gain",
+        Commands::Samples(_) => "samples",
+        Commands::Reverse(_) => "reverse",
+        Commands::PrepareJpeg(_) => "prepare-jpeg",
+        Commands::JpegShift(_) => "jpeg-shift",
+        Commands::MatrixScale(_) => "matrix-scale",
+        Commands::Look(_) => "look",
+        Commands::Render(_) => "render",
+        Commands::Capture(_) => "capture",
+        Commands::Combine(_) => "combine",
+        Commands::Edit(_) => "edit",
+        Commands::Cat(_) => "cat",
+        Commands::View(_) => "view",
         Commands::Status => "status",
         Commands::Commit { .. } => "commit",
         Commands::Log { .. } => "log",
@@ -1148,8 +1240,9 @@ async fn main() {
         Commands::Switch { .. } => "switch",
         Commands::Diff { .. } => "diff",
         Commands::Tag { .. } => "tag",
-        Commands::Reset { .. } => "reset",
+        Commands::Reset(..) => "reset",
         Commands::Restore { .. } => "restore",
+        Commands::Recover => "recover",
         Commands::Stash { .. } => "stash",
         Commands::Clone { .. } => "clone",
         Commands::Push { .. } => "push",
@@ -1240,67 +1333,64 @@ async fn main() {
     let result: anyhow::Result<()> = match cli.command {
         Commands::Init { path } => commands::init(&path),
         Commands::Add { files } => commands::add(&files),
+        Commands::Derive(args) => commands::delivery::derive(args).await,
+        Commands::Reproduce(args) => commands::delivery::reproduce(args).await,
+        Commands::Grade(args) => commands::grade::record(args),
+        Commands::DcShift(args) => commands::dc_shift::record(args),
+        Commands::PrepareHevc(args) => commands::prepare_hevc::run(args),
+        Commands::Relight(args) => commands::relight::record(args),
+        Commands::OpusGain(args) => commands::opus_gain::record(args),
+        Commands::Samples(args) => commands::samples::record(args),
+        Commands::Reverse(args) => commands::reverse::record(args),
+        Commands::PrepareJpeg(args) => commands::jpeg::prepare(args),
+        Commands::JpegShift(args) => commands::jpeg::record(args),
+        Commands::MatrixScale(args) => commands::matrix_scale::record(args),
+        Commands::Look(args) => commands::look::record(args),
+        Commands::Render(args) => commands::look::render(args).await,
+        Commands::Capture(args) => commands::capture::capture(args),
+        Commands::Combine(args) => commands::combine::combine(args),
+        Commands::Edit(args) => commands::media_edit::edit(args),
+        Commands::Cat(args) => commands::media_edit::cat(args),
+        Commands::View(args) => commands::view::view(args).await,
         Commands::Status => commands::status(),
-        Commands::Commit { message } => commands::commit(&message),
-        Commands::Log { limit, oneline, graph, all } => commands::log(limit, oneline, graph, all),
-        Commands::Checkout { target, mode } => {
-            let checkout_mode =
-                commands::CheckoutMode::from_str(&mode).unwrap_or(commands::CheckoutMode::Full);
-            commands::checkout(&target, checkout_mode)
+        Commands::Commit { message } => commands::commit(message.as_deref()),
+        Commands::Log(args) => commands::log(&args),
+        Commands::Checkout { target, mode, force } => commands::checkout(&target, mode, force),
+        Commands::Branch(args) => commands::branch(&args),
+        Commands::Switch { branch, create, force } => commands::switch(&branch, create, force),
+        Commands::Diff(args) => commands::diff(&args),
+        Commands::Tag { name, target, commit, delete, sort } => {
+            commands::tag(name.as_deref(), target.or(commit).as_deref(), delete, sort)
         },
-        Commands::Branch { name, delete } => commands::branch(name.as_deref(), delete),
-        Commands::Switch { branch } => commands::switch(&branch),
-        Commands::Diff { staged, commit, file } => {
-            commands::diff(staged, commit.as_deref(), file.as_deref())
+        Commands::Merge { branch, message, resume } => {
+            commands::merge(branch.as_deref(), message.as_deref(), &resume)
         },
-        Commands::Tag { name, commit, delete, sort } => {
-            let sort_mode = match sort.as_str() {
-                "name" => commands::TagSort::Name,
-                "created" => commands::TagSort::CreatedAt,
-                "version" => commands::TagSort::Version,
-                _ => {
-                    eprintln!(
-                        "Invalid sort option '{}'. Valid options: name, created, version",
-                        sort
-                    );
-                    std::process::exit(1);
-                },
-            };
-            commands::tag(name.as_deref(), commit.as_deref(), delete, sort_mode)
-        },
-        Commands::Merge { branch, message } => commands::merge(&branch, message.as_deref()),
         Commands::Show { object, stat, name_only, name_status, no_patch } => {
             commands::show(&object, stat, name_only, name_status, no_patch)
         },
-        Commands::Blame { file, lines } => commands::blame(&file, lines.as_deref()),
+        Commands::Blame { file, source, lines, bytes } => {
+            commands::blame(&file, &source, lines.as_deref(), bytes.as_deref())
+        },
         Commands::Reflog { ref_name, limit } => commands::reflog(ref_name.as_deref(), limit),
-        Commands::Bisect { action, commit } => {
-            commands::bisect(action.as_deref(), commit.as_deref())
+        Commands::Bisect { action, commit, no_checkout } => {
+            commands::bisect(action.as_deref(), commit.as_deref(), no_checkout)
         },
-        Commands::Rebase { upstream, onto, continue_rebase, abort, skip } => {
-            commands::rebase(upstream.as_deref(), onto.as_deref(), continue_rebase, abort, skip)
+        Commands::Rebase { upstream, onto, resume } => {
+            commands::rebase(upstream.as_deref(), onto.as_deref(), &resume)
         },
-        Commands::CherryPick { commits, no_commit } => commands::cherry_pick(&commits, no_commit),
-        Commands::Reset { target, soft, hard, paths } => {
-            let mode = if soft {
-                commands::ResetMode::Soft
-            } else if hard {
-                commands::ResetMode::Hard
-            } else {
-                commands::ResetMode::Mixed
-            };
-            commands::reset(target.as_deref(), mode, &paths)
+        Commands::CherryPick { commits, no_commit, resume } => {
+            commands::cherry_pick(&commits, no_commit, &resume)
         },
-        Commands::Restore { paths, staged, worktree, source, ours, theirs } => {
-            commands::restore(&paths, staged, worktree, source.as_deref(), ours, theirs)
-        },
+        Commands::Reset(args) => commands::reset(&args),
+        Commands::Restore(args) => commands::restore(&args),
+        Commands::Recover => commands::recover(),
         Commands::Config { key, value, global, list, unset } => {
             commands::config(key.as_deref(), value.as_deref(), global, list, unset)
         },
         Commands::Stash { action, message, index } => {
             commands::stash(action.as_deref(), message.as_deref(), index)
         },
-        Commands::Inspect { file } => commands::inspect(&file),
+        Commands::Inspect { file, verify } => commands::inspect(&file, verify),
         Commands::Roundtrip { input, output } => commands::roundtrip(&input, &output),
         Commands::Segment { file, output, duration } => {
             commands::segment(&file, output.as_deref(), duration)
@@ -1390,8 +1480,12 @@ async fn main() {
         Commands::PhotoRender { manifest, output, store } => {
             commands::photo_render(&manifest, &output, store.as_deref())
         },
-        Commands::InspectFile { path, chunks } => commands::inspect_file(&path, chunks),
-        Commands::RepoStats { verbose } => commands::repo_stats(verbose),
+        Commands::InspectFile { path, chunks, source, compare } => {
+            commands::inspect_file(&path, chunks, &source, compare.as_deref())
+        },
+        Commands::RepoStats { verbose, source, compare } => {
+            commands::repo_stats(verbose, &source, compare.as_deref())
+        },
         Commands::Fsck { verbose } => commands::fsck(verbose),
         Commands::MetaScan { verbose } => commands::meta_scan(verbose),
         Commands::MetaShow { path } => commands::meta_show(&path),
@@ -1436,7 +1530,7 @@ async fn main() {
         Commands::AuditExport { output } => commands::audit_export(output.as_deref()),
         Commands::P2p { command } => commands::handle_p2p_command(command),
         Commands::Clone { source, dest, branch } => {
-            commands::clone(&source, dest.as_deref(), branch.as_deref())
+            commands::clone(&source, dest.as_deref(), branch.as_deref()).await
         },
         Commands::Remote { action, name, url, verbose, push } => {
             commands::remote(action.as_deref(), name.as_deref(), url.as_deref(), verbose, push)
@@ -1475,7 +1569,7 @@ async fn main() {
                 exclude,
                 paths,
             };
-            commands::clean::clean(&options).map(|result| {
+            commands::clean::clean(options).map(|result| {
                 commands::clean::print_results(&result, dry_run);
             })
         },
@@ -1499,19 +1593,16 @@ async fn main() {
                 fixed_strings,
                 paths,
             };
-            commands::grep::grep(&options).map(|result| {
-                commands::grep::print_results(&result, &options);
-            })
+            commands::grep::grep(&options)
         },
         Commands::Worktree { action, path, branch, force } => match action.as_str() {
             "list" => commands::worktree::list().map(|wts| {
                 commands::worktree::print_list(&wts, false);
             }),
             "add" => match path {
-                Some(p) => commands::worktree::add(&p, branch.as_deref(), branch.is_none(), force)
-                    .map(|wt| {
-                        println!("Created worktree at {}", wt.path.display());
-                    }),
+                Some(p) => commands::worktree::add(&p, branch.as_deref(), force).map(|wt| {
+                    println!("Created worktree at {}", wt.display());
+                }),
                 None => Err(anyhow::anyhow!("Path required for worktree add")),
             },
             "remove" | "rm" => match path {
@@ -1543,7 +1634,7 @@ async fn main() {
         Commands::SparseCheckout { action, patterns, cone } => match action.as_str() {
             "init" => commands::sparse_checkout::init(cone),
             "set" => commands::sparse_checkout::set(&patterns, cone),
-            "add" => commands::sparse_checkout::add(&patterns),
+            "add" => commands::sparse_checkout::add(&patterns, cone),
             "list" => commands::sparse_checkout::list().map(|patterns| {
                 for p in patterns {
                     println!("{}", p);
@@ -1690,8 +1781,35 @@ async fn main() {
             }
             .await
         },
-        Commands::Sync { remote, branch, force, dry_run } => {
-            commands::sync(&remote, branch.as_deref(), force, dry_run).await
+        Commands::Sync {
+            remote,
+            branch,
+            into,
+            force,
+            dry_run,
+            build_index,
+            index_hevc,
+            incremental,
+            indexed,
+            max_bytes,
+            json,
+        } => {
+            commands::sync(
+                &remote,
+                branch.as_deref(),
+                commands::repo::sync::SyncOptions {
+                    into: into.as_deref(),
+                    force,
+                    dry_run,
+                    build_index,
+                    index_hevc: &index_hevc,
+                    incremental,
+                    indexed,
+                    max_bytes,
+                    json,
+                },
+            )
+            .await
         },
     };
 

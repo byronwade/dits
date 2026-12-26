@@ -28,7 +28,8 @@ fn stash_resets_text_file_to_committed_content() {
     fs::write(dir.join("f.txt"), b"one\ntwo\n").unwrap();
     dits(dir).arg("stash").assert().success();
 
-    // After stash, the working file must hold the committed content — not be empty.
+    // After stash, the working file must hold the committed content — not be
+    // empty.
     let after = fs::read(dir.join("f.txt")).unwrap();
     assert_eq!(
         after,

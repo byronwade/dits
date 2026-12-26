@@ -11,7 +11,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{chunk::ChunkRef, hash::Hash, storage_strategy::StorageStrategy};
+use crate::core::{
+    chunk::ChunkRef,
+    hash::Hash,
+    manifest::{FileMode, ManifestEntry},
+    storage_strategy::StorageStrategy,
+};
 
 /// Status of a file in the working directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +245,63 @@ impl IndexEntry {
             mp4_metadata: None,
             storage,
             git_oid,
+        }
+    }
+
+    /// Create the entry for a tracked file with no staged changes.
+    ///
+    /// Every field that says how the content is stored is carried over.
+    /// Building an entry from selected fields instead loses the Git blob or the
+    /// MP4 structure, and the next commit then records a file nobody can
+    /// restore.
+    pub fn from_manifest_entry(entry: &ManifestEntry) -> Self {
+        Self {
+            path:           entry.path.clone(),
+            content_hash:   entry.content_hash,
+            size:           entry.size,
+            mtime:          0,
+            mode:           match entry.mode {
+                FileMode::Regular => 0o100_644,
+                FileMode::Executable => 0o100_755,
+                FileMode::Symlink => 0o120_777,
+            },
+            file_type:      entry.file_type,
+            symlink_target: entry.symlink_target.clone(),
+            chunks:         entry.chunks.clone(),
+            status:         FileStatus::Unchanged,
+            mp4_metadata:   entry.mp4_metadata.clone(),
+            storage:        entry.storage,
+            git_oid:        entry.git_oid.clone(),
+        }
+    }
+
+    /// The manifest entry a commit records for this file.
+    pub fn to_manifest_entry(&self) -> ManifestEntry {
+        ManifestEntry {
+            path:           self.path.clone(),
+            mode:           self.manifest_mode(),
+            file_type:      self.file_type,
+            symlink_target: self.symlink_target.clone(),
+            size:           self.size,
+            content_hash:   self.content_hash,
+            chunks:         self.chunks.clone(),
+            mp4_metadata:   self.mp4_metadata.clone(),
+            storage:        self.storage,
+            git_oid:        self.git_oid.clone(),
+        }
+    }
+
+    /// The part of the file mode that is versioned.
+    ///
+    /// Like Git, Dits records whether a file is executable and nothing else.
+    /// Group and other permissions depend on the machine's umask.
+    pub fn manifest_mode(&self) -> FileMode {
+        if self.mode & 0o111 != 0 && self.file_type != FileType::Symlink {
+            FileMode::Executable
+        } else if self.file_type == FileType::Symlink {
+            FileMode::Symlink
+        } else {
+            FileMode::Regular
         }
     }
 

@@ -23,8 +23,10 @@ The canonical root workspace currently provides:
 - local fsck and read-only garbage-collection reporting; and
 - bounded, experimental media, proxy, FACR, and feature-gated VFS paths.
 
-Remote `push`, `pull`, `fetch`, and `sync` intentionally exit nonzero without
-changing repository data. Only local-filesystem clone is current.
+Network `push`, `fetch`, and network clone remain disabled. Experimental
+source builds can push to a local path. They can receive one branch with
+`sync` or `pull` from a trusted path or HTTP(S) source. Use independent
+backups and check the [command reference](cli-reference.md) before testing.
 
 ## Install
 
@@ -137,7 +139,7 @@ dits clone ./dits-evaluation ./dits-evaluation-copy
 
 This copies the Dits objects and embedded Git data needed by the selected local
 branch. It is not a substitute for an independent backup. Network URLs are not
-supported by clone, and configured remotes do not transfer repository data.
+supported by clone. Receiving into the checked-out branch can change files.
 
 The embedded `dits serve` object server and `dits fetch-objects` are low-level
 utilities, not complete remote version control. `dits serve` is unauthenticated

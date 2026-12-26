@@ -95,8 +95,8 @@ mod tests {
         let iv = derive_iv(&Hash::from_slice(blake3::hash(&pt).as_bytes()));
         let ct = encrypt_segment(&pt, &key(), &iv);
         let wrong = SegmentKey::from_passphrase("other");
-        // Wrong key usually yields a padding error; if it happens to validate, bytes
-        // differ.
+        // Wrong key usually yields a padding error; if it happens to validate,
+        // bytes differ.
         match decrypt_segment(&ct, &wrong, &iv) {
             Err(_) => {},
             Ok(out) => assert_ne!(out, pt),

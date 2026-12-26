@@ -9,7 +9,7 @@ pub mod status;
 
 pub use add::add;
 pub use commit::commit;
-pub use diff::diff;
-pub use log::log;
+pub use diff::{diff, DiffArgs};
+pub use log::{log, LogArgs};
 pub use show::show;
 pub use status::status;

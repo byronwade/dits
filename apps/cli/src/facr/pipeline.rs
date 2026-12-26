@@ -47,8 +47,9 @@ mod tests {
     fn frames(n: usize, regraded: &[usize]) -> Vec<RawFrame> {
         (0..n)
             .map(|i| {
-                // Originals use values 0..n; re-graded frames use a disjoint band
-                // (150+i) so each changed frame is distinct from every other frame.
+                // Originals use values 0..n; re-graded frames use a disjoint
+                // band (150+i) so each changed frame is distinct from every
+                // other frame.
                 let v = if regraded.contains(&i) {
                     (150 + i) as u8
                 } else {

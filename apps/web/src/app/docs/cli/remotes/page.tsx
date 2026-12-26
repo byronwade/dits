@@ -8,7 +8,7 @@ import { generateMetadata as genMeta } from "@/lib/seo";
 export const metadata: Metadata = genMeta({
   title: "Dits Remote Commands - Alpha Status",
   description:
-    "Current alpha behavior for Dits remote configuration, local clone, and disabled transfer commands.",
+    "Configure a local remote, preview an incoming branch and receive verified objects from a trusted source.",
   canonical: "https://dits.byronwade.com/docs/cli/remotes",
 });
 
@@ -18,21 +18,20 @@ export default function RemoteCommandsPage() {
       <DocPageHeader
         eyebrow="CLI Reference"
         title="Remote commands: alpha status"
-        description="Remote configuration is available, local-path clone works, and repository transfer is disabled."
+        description="Source builds support local clones, local pushes and experimental one-way transfers from trusted sources. Check your installed version with dits sync --help."
       />
 
-      <Callout type="warning" title="Transfer commands fail closed" className="not-prose my-6">
-        <code>push</code>, <code>pull</code>, <code>fetch</code>, and <code>sync</code>{" "}
-        return a nonzero exit status for both local-path and network remotes. They do
-        not transfer data or change the repository. For additive object copy from
-        another local repository, use <code>dits fetch-objects &lt;path&gt;</code>.
-        For a full local repository copy, use <code>dits clone</code>.
+      <Callout type="warning" title="A transfer can update working files" className="not-prose my-6">
+        Receiving into the current branch or pushing to a checked-out branch can
+        change files at the destination. Back up first. The HTTP server has no
+        authentication. Keep <code>dits serve</code> on loopback or an isolated
+        network you trust.
       </Callout>
 
       <h2>Remote configuration</h2>
       <p>
-        You can store and inspect remote names and URLs. This configuration does not
-        make transfer commands operational.
+        A remote name points to a path or URL. Adding or renaming it only edits
+        the configuration.
       </p>
       <CodeBlock
         language="bash"
@@ -45,8 +44,7 @@ dits remote remove archive`}
       />
       <p>
         Configuration is stored as JSON in <code>.dits/remotes</code>. If that file
-        is malformed, remote reads, edits, and disabled transfer commands return an
-        error without replacing it; repair or restore the file explicitly.
+        is malformed, repair or restore it before using a named remote.
       </p>
 
       <h2>Local clone</h2>
@@ -60,17 +58,28 @@ dits remote remove archive`}
 dits clone --help`}
       />
 
-      <h2>Disabled commands</h2>
-      <ul>
-        <li><code>dits push</code> does not upload commits or objects.</li>
-        <li><code>dits pull</code> does not fetch or merge remote state.</li>
-        <li><code>dits fetch</code> does not download objects or update refs.</li>
-        <li><code>dits sync</code> does not perform bidirectional synchronization.</li>
-      </ul>
+      <h2>Inspect an incoming branch</h2>
       <p>
-        Follow the <Link href="/docs/roadmap">roadmap</Link> for planned remote
-        transport work. Scripts should treat a nonzero result from these commands as
-        a hard failure.
+        <code>sync</code> and <code>pull</code> receive one branch from a trusted
+        local path or HTTP(S) source. They require a fast-forward. Preview the
+        change, then choose a fresh branch name to keep working files untouched.
+      </p>
+      <CodeBlock
+        language="bash"
+        code={`dits remote add review /path/to/another-repository
+dits sync review main --into review-main --dry-run
+dits sync review main --into review-main --json`}
+      />
+      <p>
+        To import only the objects reachable from the source HEAD, use{" "}
+        <code>dits fetch-objects &lt;source&gt;</code>. This leaves branch tips
+        and working files unchanged.
+      </p>
+      <h2>Local pushes and limits</h2>
+      <p>
+        <code>dits push</code> can fast-forward a branch at a local path.
+        Network push, network clone and <code>dits fetch</code> remain disabled.
+        See the <Link href="/docs/roadmap">roadmap</Link> for planned collaboration work.
       </p>
     </div>
   );

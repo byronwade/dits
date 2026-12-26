@@ -93,8 +93,8 @@ pub async fn stream_demo(
     if let Some(kind) = edit.as_deref() {
         return cdc_edit_demo(kind, &v1m, &store, &origin, layout.fps).await;
     }
-    // P4 #3: reconstruct an edit from an OpenTimelineIO timeline (generated, or a
-    // real --import file).
+    // P4 #3: reconstruct an edit from an OpenTimelineIO timeline (generated, or
+    // a real --import file).
     if otio || import.is_some() {
         return otio_demo(&v1m, import.as_deref(), &work).await;
     }
@@ -269,8 +269,8 @@ async fn encrypt_demo(
     let n = v1m.frames.len();
     let seg_count = layout.segment_count(n);
 
-    // Build + encrypt each segment; keep the first segment's init + ciphertext for
-    // verification.
+    // Build + encrypt each segment; keep the first segment's init + ciphertext
+    // for verification.
     let mut entries: Vec<(crate::core::Hash, u64, String)> = Vec::new();
     let mut total_ct = 0u64;
     let mut sample: Option<(Vec<u8>, Vec<u8>, [u8; 16])> = None; // (init, ciphertext, iv)
@@ -310,8 +310,8 @@ async fn encrypt_demo(
     );
     let reuse_stable = ct0_hash == first_ct_hash;
 
-    // Objective verification: decrypt the sample segment and confirm init+plaintext
-    // probes as h264.
+    // Objective verification: decrypt the sample segment and confirm
+    // init+plaintext probes as h264.
     let (init, ct, iv) = sample.context("no segments")?;
     let pt = decrypt_segment(&ct, &key, &iv)?;
     let tmp = std::env::temp_dir().join(format!("dits-encdec-{}.mp4", uuid::Uuid::new_v4()));
@@ -394,15 +394,16 @@ async fn otio_demo(
     };
 
     let clips = parse_otio(&doc).context("parse OTIO")?;
-    // Map every referenced source name onto the single ingested source (demo uses
-    // one source).
+    // Map every referenced source name onto the single ingested source (demo
+    // uses one source).
     let mut sources: HashMap<String, &crate::facr::manifest::ClipManifest> = HashMap::new();
     for c in &clips {
         sources.insert(c.source.clone(), source);
     }
     let edited = timeline_to_manifest(&clips, &sources)?;
 
-    // Zero new content: how many output frame hashes are absent from the source?
+    // Zero new content: how many output frame hashes are absent from the
+    // source?
     let src_hashes: std::collections::HashSet<_> = source.frames.iter().map(|f| f.hash).collect();
     let new_frames = edited
         .frames
@@ -474,8 +475,8 @@ async fn cdc_edit_demo(
     let params = CdcParams::default();
     let ext = crate::facr::video::frame_ext(&v1m.codec);
 
-    // Encode one content-defined segment and store its media; returns (media_hash,
-    // bytes).
+    // Encode one content-defined segment and store its media; returns
+    // (media_hash, bytes).
     let encode_seg = |range: std::ops::Range<usize>,
                       m: &crate::facr::manifest::ClipManifest|
      -> Result<(crate::core::Hash, u64)> {
@@ -510,7 +511,8 @@ async fn cdc_edit_demo(
     let v2m = match kind {
         "trim" => crate::stream::edit::trim_range(v1m, mid..mid + k)?,
         _ => {
-            // Insert a short clip (a copy of the opening frames) at the midpoint.
+            // Insert a short clip (a copy of the opening frames) at the
+            // midpoint.
             let inserted: Vec<_> = v1m.frames[0..k.min(v1m.frames.len())].to_vec();
             crate::stream::edit::insert_frames(v1m, mid, &inserted)?
         },

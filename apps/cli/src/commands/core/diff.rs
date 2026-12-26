@@ -1,336 +1,261 @@
-//! Diff command implementation.
+//! Diff command - show changes to files.
 
-use std::{fs, path::Path};
+use std::{
+    fs::{self, File},
+    io::Read,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
+use clap::Args;
 use console::style;
 use similar::{ChangeTag, TextDiff};
 
-use crate::{store::Repository, util::format_bytes};
+use crate::{
+    commands::workspace::Workspace,
+    core::{FileMode, Hasher, Manifest, ManifestEntry, StorageStrategy, TreeChanges},
+    store::Repository,
+    util::{format_bytes, format_size_change, path_is_within},
+};
 
-/// Show differences between working tree and staged/committed changes.
-pub fn diff(staged: bool, commit: Option<&str>, file: Option<&str>) -> Result<()> {
-    let repo = Repository::open(Path::new("."))
-        .context("Not a Dits repository (or any parent directory)")?;
+/// Larger files are compared as a whole instead of line by line.
+const LARGEST_TEXT: u64 = 16 * 1024 * 1024;
+/// Files without common lines take quadratic time to compare exactly. After
+/// this long the comparison settles for an approximation.
+const PATIENCE: Duration = Duration::from_secs(3);
 
-    if staged {
-        diff_staged(&repo, file)?;
-    } else if let Some(commit_ref) = commit {
-        diff_commit(&repo, commit_ref, file)?;
-    } else {
-        diff_working(&repo, file)?;
-    }
-
-    Ok(())
+/// Arguments of `dits diff`.
+#[derive(Args, Debug)]
+pub struct DiffArgs {
+    /// Show what is staged instead of what is not
+    #[arg(long)]
+    staged: bool,
+    /// Compare with this commit, or compare two commits with FROM..TO
+    #[arg(short, long)]
+    commit: Option<String>,
+    /// Only these files or folders
+    files:  Vec<String>,
 }
 
-/// Show unstaged changes (working tree vs index/HEAD).
-fn diff_working(repo: &Repository, file_filter: Option<&str>) -> Result<()> {
-    let status = repo.status()?;
-    let mut has_changes = false;
-
-    for path in &status.modified {
-        if let Some(filter) = file_filter {
-            if path != filter {
-                continue;
-            }
-        }
-        show_file_diff(repo, path, DiffSource::WorkingVsHead)?;
-        has_changes = true;
-    }
-
-    for path in &status.deleted {
-        if let Some(filter) = file_filter {
-            if path != filter {
-                continue;
-            }
-        }
-        show_file_diff(repo, path, DiffSource::WorkingVsHead)?;
-        has_changes = true;
-    }
-
-    if !has_changes {
-        println!("{}", style("No unstaged changes").dim());
-    }
-
-    Ok(())
+/// One side of a comparison.
+enum Version<'a> {
+    Missing,
+    /// A version in the repository.
+    Recorded(&'a ManifestEntry),
+    /// The file in the working tree.
+    Working,
 }
 
-/// Show staged changes (index vs HEAD).
-fn diff_staged(repo: &Repository, file_filter: Option<&str>) -> Result<()> {
-    let status = repo.status()?;
-    let mut has_changes = false;
+/// Show changes between the working tree, the index, and commits.
+pub fn diff(args: &DiffArgs) -> Result<()> {
+    let workspace = Workspace::open_read_only()?;
+    let repo = &workspace.repo;
+    let scopes = workspace.paths(&args.files)?;
+    let selected =
+        |path: &str| scopes.is_empty() || scopes.iter().any(|scope| path_is_within(path, scope));
 
-    // Handle renamed files
-    for (old_path, new_path) in &status.staged_renamed {
-        if let Some(filter) = file_filter {
-            if old_path != filter && new_path != filter {
-                continue;
-            }
-        }
-        show_rename_diff(repo, old_path, new_path)?;
-        has_changes = true;
-    }
-
-    // Handle type changed files
-    for path in &status.staged_type_changed {
-        if let Some(filter) = file_filter {
-            if path != filter {
-                continue;
-            }
-        }
-        show_type_change_diff(repo, path)?;
-        has_changes = true;
-    }
-
-    // Handle mode changed files
-    for path in &status.staged_mode_changed {
-        if let Some(filter) = file_filter {
-            if path != filter {
-                continue;
-            }
-        }
-        show_mode_change_diff(repo, path)?;
-        has_changes = true;
-    }
-
-    // Combine all other staged files
-    let staged_files: Vec<&String> = status
-        .staged_new
-        .iter()
-        .chain(status.staged_modified.iter())
-        .chain(status.staged_deleted.iter())
-        .collect();
-
-    for path in staged_files {
-        if let Some(filter) = file_filter {
-            if path != filter {
-                continue;
-            }
-        }
-        show_staged_file_diff(repo, path)?;
-        has_changes = true;
-    }
-
-    if !has_changes {
-        println!("{}", style("No staged changes").dim());
-    }
-
-    Ok(())
-}
-
-/// Show diff between working tree and a specific commit.
-fn diff_commit(repo: &Repository, commit_ref: &str, file_filter: Option<&str>) -> Result<()> {
-    let _hash = repo
-        .resolve_ref_or_prefix(commit_ref)?
-        .with_context(|| format!("Could not resolve '{}' to a commit", commit_ref))?;
-
-    // For now, show working tree vs HEAD (similar to git diff HEAD)
-    diff_working(repo, file_filter)
-}
-
-#[derive(Clone, Copy)]
-enum DiffSource {
-    WorkingVsHead,
-}
-
-/// Show diff for a specific file.
-fn show_file_diff(repo: &Repository, path: &str, _source: DiffSource) -> Result<()> {
-    let full_path = repo.resolve_worktree_path(path)?;
-
-    if !full_path.exists() {
-        println!("{} {} (deleted)", style("---").red(), style(path).bold());
-        return Ok(());
-    }
-
-    // Check if binary
-    let is_binary = is_binary_file(&full_path)?;
-
-    if is_binary {
-        show_binary_diff(repo, path, &full_path)?;
-    } else {
-        show_text_diff(repo, path, &full_path)?;
-    }
-
-    Ok(())
-}
-
-/// Show diff for a staged file.
-fn show_staged_file_diff(_repo: &Repository, path: &str) -> Result<()> {
-    println!("{} {}", style("diff --dits").cyan(), style(format!("a/{} b/{}", path, path)).bold());
-    println!("{}", style("(staged for commit)").dim());
-    println!();
-    Ok(())
-}
-
-/// Show diff for a renamed file.
-fn show_rename_diff(_repo: &Repository, old_path: &str, new_path: &str) -> Result<()> {
-    println!("{}", style("diff --dits").cyan());
-    println!("{} {}", style("rename from").red(), style(old_path).bold());
-    println!("{} {}", style("rename to").green(), style(new_path).bold());
-    println!("{}", style("(staged for commit)").dim());
-    println!();
-    Ok(())
-}
-
-/// Show diff for a type-changed file.
-fn show_type_change_diff(_repo: &Repository, path: &str) -> Result<()> {
-    println!("{}", style("diff --dits").cyan());
-    println!("{} {}", style("type changed").yellow(), style(path).bold());
-    println!("{}", style("(staged for commit)").dim());
-    println!();
-    Ok(())
-}
-
-/// Show diff for a mode-changed file.
-fn show_mode_change_diff(_repo: &Repository, path: &str) -> Result<()> {
-    println!("{}", style("diff --dits").cyan());
-    println!("{} {}", style("mode changed").yellow(), style(path).bold());
-    println!("{}", style("(staged for commit)").dim());
-    println!();
-    Ok(())
-}
-
-/// Check if a file is binary.
-fn is_binary_file(path: &Path) -> Result<bool> {
-    // Check by extension first
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let binary_extensions = [
-            "mp4", "mov", "avi", "mkv", "webm", "flv", // Video
-            "mp3", "wav", "aac", "flac", "ogg", // Audio
-            "png", "jpg", "jpeg", "gif", "bmp", "tiff", "webp", // Image
-            "pdf", "doc", "docx", "xls", "xlsx", // Documents
-            "zip", "tar", "gz", "7z", "rar", // Archives
-            "exe", "dll", "so", "dylib", // Executables
-            "blend", "psd", "ai", "sketch", // Design files
-            "fbx", "obj", "stl", "gltf", "glb", // 3D models
-        ];
-
-        if binary_extensions.contains(&ext.to_lowercase().as_str()) {
-            return Ok(true);
-        }
-    }
-
-    // Check content for null bytes
-    let content = fs::read(path)?;
-    let sample = &content[..content.len().min(8192)];
-    Ok(sample.contains(&0))
-}
-
-/// Show diff for binary file.
-fn show_binary_diff(repo: &Repository, path: &str, full_path: &Path) -> Result<()> {
-    println!("{} {}", style("diff --dits").cyan(), style(format!("a/{} b/{}", path, path)).bold());
-    println!("{}", style("Binary file changed").yellow());
-
-    // Get current file size
-    let current_size = fs::metadata(full_path)?.len();
-
-    // Try to get original size from last commit
-    if let Ok(Some(original_size)) = get_original_size(repo, path) {
-        let size_diff = current_size as i64 - original_size as i64;
-        let size_str = if size_diff >= 0 {
-            format!("+{}", format_bytes(size_diff as u64))
-        } else {
-            format!("-{}", format_bytes((-size_diff) as u64))
-        };
-
-        println!(
-            "  Size: {} -> {} ({})",
-            format_bytes(original_size),
-            format_bytes(current_size),
-            if size_diff >= 0 {
-                style(size_str).green()
-            } else {
-                style(size_str).red()
-            }
-        );
-    } else {
-        println!("  Size: {}", format_bytes(current_size));
-    }
-
-    // For MP4 files, show additional metadata
-    if let Some(ext) = full_path.extension().and_then(|e| e.to_str()) {
-        if ["mp4", "mov", "m4v"].contains(&ext.to_lowercase().as_str()) {
-            // MP4 metadata display is skipped for now - the parser doesn't
-            // expose duration/codec/resolution This can be
-            // implemented later with ffprobe or enhanced MP4 parsing
-        }
-    }
-
-    println!();
-    Ok(())
-}
-
-/// Show diff for text file.
-fn show_text_diff(repo: &Repository, path: &str, full_path: &Path) -> Result<()> {
-    let current_content = fs::read_to_string(full_path)?;
-
-    // Get original content from last commit
-    let original_content = get_original_content(repo, path).unwrap_or_default();
-
-    if current_content == original_content {
-        return Ok(());
-    }
-
-    println!("{} {}", style("diff --dits").cyan(), style(format!("a/{} b/{}", path, path)).bold());
-    println!("{} a/{}", style("---").red(), path);
-    println!("{} b/{}", style("+++").green(), path);
-
-    let diff = TextDiff::from_lines(&original_content, &current_content);
-
-    for (idx, group) in diff.grouped_ops(3).iter().enumerate() {
-        if idx > 0 {
-            println!("{}", style("...").dim());
-        }
-
-        for op in group {
-            for change in diff.iter_changes(op) {
-                let (sign, s) = match change.tag() {
-                    ChangeTag::Delete => ("-", style(change.value().to_string()).red()),
-                    ChangeTag::Insert => ("+", style(change.value().to_string()).green()),
-                    ChangeTag::Equal => (" ", style(change.value().to_string()).dim()),
-                };
-
-                print!("{}{}", sign, s);
-                if change.missing_newline() {
-                    println!();
-                }
-            }
-        }
-    }
-
-    println!();
-    Ok(())
-}
-
-/// Get original file size from last commit.
-fn get_original_size(repo: &Repository, path: &str) -> Result<Option<u64>> {
-    let head_hash = match repo.refs().resolve_head()? {
-        Some(h) => h,
-        None => return Ok(None),
+    let (old, new) = match args.commit.as_deref() {
+        Some(range) if range.contains("..") => {
+            let (from, to) = range.split_once("..").expect("the range contains two dots");
+            let tree = |name: &str| -> Result<Manifest> {
+                let name = if name.is_empty() { "HEAD" } else { name };
+                Ok(repo.manifest_of(&repo.find_revision(name)?)?)
+            };
+            (tree(from)?, Some(tree(to)?))
+        },
+        Some(commit) => {
+            let tree = repo.manifest_of(&repo.find_revision(commit)?)?;
+            (tree, args.staged.then(|| repo.staged()).transpose()?)
+        },
+        None if args.staged => (repo.head_tree()?, Some(repo.staged()?)),
+        None => (repo.staged()?, None),
     };
 
-    let commit = repo.objects().load_commit(&head_hash)?;
-    let manifest = repo.objects().load_manifest(&commit.manifest)?;
-
-    if let Some(entry) = manifest.entries.get(path) {
-        Ok(Some(entry.size))
-    } else {
-        Ok(None)
+    let mut found = false;
+    match &new {
+        Some(new) => {
+            for change in &TreeChanges::between(&old, new).0 {
+                if selected(change.path) || change.from.is_some_and(selected) {
+                    found = true;
+                    let version = |entry| match entry {
+                        Some(entry) => Version::Recorded(entry),
+                        None => Version::Missing,
+                    };
+                    print_file(
+                        repo,
+                        change.from.unwrap_or(change.path),
+                        change.path,
+                        &version(change.old),
+                        &version(change.new),
+                    )?;
+                }
+            }
+        },
+        None => {
+            for path in repo.changed_files(&old)? {
+                if selected(&path) {
+                    found = true;
+                    let before = match old.get(&path) {
+                        Some(entry) => Version::Recorded(entry),
+                        None => Version::Missing,
+                    };
+                    let present = repo.resolve_worktree_path(&path)?.is_file();
+                    let after = if present {
+                        Version::Working
+                    } else {
+                        Version::Missing
+                    };
+                    print_file(repo, &path, &path, &before, &after)?;
+                }
+            }
+        },
     }
+    if !found {
+        println!("{}", style("No changes").dim());
+    }
+    Ok(())
 }
 
-/// Get original file content from last commit.
-fn get_original_content(repo: &Repository, path: &str) -> Option<String> {
-    let head_hash = repo.refs().resolve_head().ok()??;
-    let commit = repo.objects().load_commit(&head_hash).ok()?;
-    let manifest = repo.objects().load_manifest(&commit.manifest).ok()?;
+fn print_file(
+    repo: &Repository,
+    old_path: &str,
+    path: &str,
+    old: &Version,
+    new: &Version,
+) -> Result<()> {
+    println!("{} a/{old_path} b/{path}", style("diff --dits").cyan().bold());
+    match (old, new) {
+        (Version::Missing, _) => println!("{}", style("new file").green()),
+        (_, Version::Missing) => println!("{}", style("deleted file").red()),
+        _ if old_path != path => println!("{}", style("moved file").cyan()),
+        _ => {},
+    }
+    if let Some(change) = mode_change(repo, path, old, new)? {
+        println!("{}", style(change).yellow());
+    }
 
-    let entry = manifest.entries.get(path)?;
+    if let (Some(before), Some(after)) = (text(repo, old_path, old)?, text(repo, path, new)?) {
+        print_lines(old_path, path, &before, &after);
+    } else if !same_content(repo, path, old, new)? {
+        let size = |path: &str, version: &Version| -> Result<Option<u64>> {
+            Ok(match version {
+                Version::Missing => None,
+                Version::Recorded(entry) => Some(entry.size),
+                Version::Working => Some(fs::metadata(repo.resolve_worktree_path(path)?)?.len()),
+            })
+        };
+        let sizes = match (size(old_path, old)?, size(path, new)?) {
+            (Some(old), Some(new)) => format_size_change(new, old),
+            (Some(size), None) | (None, Some(size)) => format_bytes(size),
+            (None, None) => String::new(),
+        };
+        println!("{} {sizes}", style("Binary content differs:").yellow());
+    }
+    println!();
+    Ok(())
+}
 
-    // Reconstruct content honoring the storage strategy (GitText reads from the git
-    // engine; otherwise reassemble from chunks). Reconstructing from chunks alone
-    // blanked git-text files, making diff show every line as newly added.
-    let content = repo.reconstruct_entry_bytes(entry).ok()?;
-    String::from_utf8(content).ok()
+/// The content of a version, if it can be compared line by line.
+fn text(repo: &Repository, path: &str, version: &Version) -> Result<Option<Vec<u8>>> {
+    let content = match version {
+        Version::Missing => Vec::new(),
+        Version::Recorded(entry) => {
+            // Media is not worth loading just to find out that it is not text.
+            let small = entry.size <= 64 * 1024 && entry.mp4_metadata.is_none();
+            if entry.size > LARGEST_TEXT || !(small || entry.storage == StorageStrategy::GitText) {
+                return Ok(None);
+            }
+            repo.reconstruct_entry_bytes(entry)
+                .with_context(|| format!("reading '{path}'"))?
+        },
+        Version::Working => {
+            let mut file = File::open(repo.resolve_worktree_path(path)?)?;
+            if file.metadata()?.len() > LARGEST_TEXT {
+                return Ok(None);
+            }
+            let mut content = Vec::new();
+            (&mut file).take(8 * 1024).read_to_end(&mut content)?;
+            if content.contains(&0) {
+                return Ok(None);
+            }
+            file.read_to_end(&mut content)?;
+            content
+        },
+    };
+    let binary = content.iter().take(8 * 1024).any(|byte| *byte == 0);
+    Ok((!binary).then_some(content))
+}
+
+fn same_content(repo: &Repository, path: &str, old: &Version, new: &Version) -> Result<bool> {
+    Ok(match (old, new) {
+        (Version::Recorded(old), Version::Recorded(new)) => old.content_hash == new.content_hash,
+        (Version::Recorded(old), Version::Working) => {
+            let mut file = File::open(repo.resolve_worktree_path(path)?)?;
+            if file.metadata()?.len() != old.size {
+                return Ok(false);
+            }
+            let mut hasher = Hasher::new();
+            let mut buffer = vec![0; 1024 * 1024];
+            loop {
+                match file.read(&mut buffer)? {
+                    0 => break,
+                    count => hasher.update(&buffer[..count]),
+                };
+            }
+            hasher.finalize() == old.content_hash
+        },
+        _ => false,
+    })
+}
+
+fn mode_change(
+    repo: &Repository,
+    path: &str,
+    old: &Version,
+    new: &Version,
+) -> Result<Option<&'static str>> {
+    let executable = |version: &Version| -> Result<Option<bool>> {
+        Ok(match version {
+            Version::Missing => None,
+            Version::Recorded(entry) => Some(entry.mode == FileMode::Executable),
+            Version::Working => repo.is_file_executable(path)?,
+        })
+    };
+    Ok(match (executable(old)?, executable(new)?) {
+        (Some(false), Some(true)) => Some("now executable"),
+        (Some(true), Some(false)) => Some("no longer executable"),
+        _ => None,
+    })
+}
+
+fn print_lines(old_path: &str, path: &str, old: &[u8], new: &[u8]) {
+    if old == new {
+        return;
+    }
+    // Text in other encodings is shown as well as possible.
+    let (before, after) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
+    if before == after {
+        println!("{}", style("Only characters that are not valid UTF-8 differ").yellow());
+        return;
+    }
+    println!("{}", style(format!("--- a/{old_path}")).red());
+    println!("{}", style(format!("+++ b/{path}")).green());
+    let diff = TextDiff::configure()
+        .timeout(PATIENCE)
+        .diff_lines(before.as_ref(), after.as_ref());
+    for hunk in diff.unified_diff().context_radius(3).iter_hunks() {
+        println!("{}", style(hunk.header()).cyan());
+        for change in hunk.iter_changes() {
+            let line = change.value();
+            let line = line.strip_suffix('\n').unwrap_or(line);
+            match change.tag() {
+                ChangeTag::Delete => println!("{}", style(format!("-{line}")).red()),
+                ChangeTag::Insert => println!("{}", style(format!("+{line}")).green()),
+                ChangeTag::Equal => println!(" {line}"),
+            }
+            if change.missing_newline() {
+                println!("\\ No newline at end of file");
+            }
+        }
+    }
 }

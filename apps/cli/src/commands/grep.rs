@@ -1,132 +1,159 @@
-//! Search tracked file contents for a pattern (`dits grep`).
+//! Search tracked working files, including additions. Never follow links.
+//! Validate before printing so a text prefix on a binary file cannot leak
+//! arbitrary data. Keep a single line regardless of file or match count.
 
-use std::path::Path;
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
+};
 
 use anyhow::{Context, Result};
-use console::style;
 use regex::RegexBuilder;
 
-use crate::store::Repository;
+use super::workspace::Workspace;
+use crate::{
+    core::{FileStatus, FileType},
+    util::path_is_within,
+};
 
-/// Options controlling a grep search.
 #[derive(Clone, Debug, Default)]
 pub struct GrepOptions {
-    /// Pattern to search for (regex unless `fixed_strings`).
     pub pattern:            String,
-    /// Show 1-based line numbers.
     pub line_number:        bool,
-    /// Case-insensitive search.
     pub ignore_case:        bool,
-    /// Match whole words only.
     pub word_regexp:        bool,
-    /// Show only a per-file match count.
     pub count:              bool,
-    /// Show only the names of files containing matches.
     pub files_with_matches: bool,
-    /// Treat the pattern as a literal string (no regex).
     pub fixed_strings:      bool,
-    /// Restrict the search to these path prefixes (relative to repo root).
     pub paths:              Vec<String>,
 }
 
-/// A single matching line.
-#[derive(Clone, Debug)]
-pub struct GrepMatch {
-    pub path:        String,
-    pub line_number: usize,
-    pub line:        String,
+const MAX_LINE: u64 = 8 << 20;
+
+fn lines(
+    reader: &mut impl BufRead,
+    mut visit: impl FnMut(u64, &str) -> io::Result<()>,
+) -> io::Result<bool> {
+    let mut data = Vec::new();
+    let mut number = 0;
+    // Avoid searching a binary prefix for its first newline.
+    if reader.fill_buf()?.contains(&0) {
+        return Ok(false);
+    }
+    loop {
+        data.clear();
+        let n = reader
+            .by_ref()
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut data)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        if n as u64 > MAX_LINE || data.contains(&0) {
+            return Ok(false);
+        }
+        let Ok(text) = std::str::from_utf8(&data) else {
+            return Ok(false);
+        };
+        let line = match text.strip_suffix('\n') {
+            Some(s) => s.strip_suffix('\r').unwrap_or(s),
+            None => text,
+        };
+        number += 1;
+        visit(number, line)?;
+    }
 }
 
-/// Result of a grep search.
-#[derive(Clone, Debug, Default)]
-pub struct GrepResult {
-    pub matches: Vec<GrepMatch>,
-}
-
-/// Search tracked files for `options.pattern`.
-pub fn grep(options: &GrepOptions) -> Result<GrepResult> {
-    let repo = Repository::open(Path::new("."))
-        .context("Not a Dits repository (or any parent directory)")?;
-
-    // Build the matcher. Literal patterns are escaped; word matching wraps in \b.
+pub fn grep(options: &GrepOptions) -> Result<()> {
+    let work = Workspace::open_read_only()?;
+    let index = work.repo.load_index_read_only()?;
+    let paths = if options.paths.is_empty() {
+        vec![work.path(".")?]
+    } else {
+        work.paths(&options.paths)?
+    };
     let mut pattern = if options.fixed_strings {
         regex::escape(&options.pattern)
     } else {
         options.pattern.clone()
     };
     if options.word_regexp {
-        pattern = format!(r"\b(?:{})\b", pattern);
+        pattern = format!(r"\b(?:{pattern})\b");
     }
     let re = RegexBuilder::new(&pattern)
         .case_insensitive(options.ignore_case)
         .build()
-        .with_context(|| format!("Invalid pattern: {}", options.pattern))?;
-
-    let work_dir = repo.work_dir().to_path_buf();
-    let mut result = GrepResult::default();
-
-    for rel_path in repo.list_files()? {
-        if !options.paths.is_empty()
-            && !options.paths.iter().any(|p| {
-                rel_path == *p || rel_path.starts_with(&format!("{}/", p.trim_end_matches('/')))
-            })
+        .context("invalid search pattern")?;
+    let mut output = io::stdout().lock();
+    for (path, entry) in &index.entries {
+        if entry.file_type != FileType::Regular
+            || matches!(entry.status, FileStatus::Deleted | FileStatus::Untracked)
+            || !paths.iter().any(|prefix| path_is_within(path, prefix))
         {
             continue;
         }
-
-        let abs = work_dir.join(&rel_path);
-        // Only text files are searchable; skip anything that isn't valid UTF-8.
-        let bytes = match std::fs::read(&abs) {
-            Ok(b) => b,
-            Err(_) => continue,
+        let full = match work.repo.resolve_worktree_path(path) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("Skipping unsafe working path {path} ({e})");
+                continue;
+            },
         };
-        let text = match String::from_utf8(bytes) {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-
-        for (idx, line) in text.lines().enumerate() {
-            if re.is_match(line) {
-                result.matches.push(GrepMatch {
-                    path:        rel_path.clone(),
-                    line_number: idx + 1,
-                    line:        line.to_string(),
-                });
-            }
+        match fs::symlink_metadata(&full) {
+            Ok(info) if !info.is_file() => continue,
+            Err(e)
+                if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) =>
+            {
+                continue
+            },
+            Err(e) => return Err(e.into()),
+            _ => {},
         }
-    }
-
-    Ok(result)
-}
-
-/// Print grep results honoring the output-mode flags.
-pub fn print_results(result: &GrepResult, options: &GrepOptions) {
-    if options.files_with_matches {
-        let mut seen = std::collections::BTreeSet::new();
-        for m in &result.matches {
-            if seen.insert(m.path.clone()) {
-                println!("{}", style(&m.path).magenta());
-            }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        return;
-    }
-
-    if options.count {
-        let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-        for m in &result.matches {
-            *counts.entry(m.path.as_str()).or_insert(0) += 1;
+        let f = opts
+            .open(&full)
+            .with_context(|| format!("opening {path}"))?;
+        let info = f.metadata()?;
+        if !info.is_file() {
+            continue;
         }
-        for (path, n) in counts {
-            println!("{}:{}", style(path).magenta(), n);
+        let mut reader = BufReader::with_capacity(128 << 10, f.take(info.len()));
+        let mut count = 0u64;
+        if !lines(&mut reader, |_, text| {
+            count += u64::from(re.is_match(text));
+            Ok(())
+        })? || count == 0
+        {
+            continue;
         }
-        return;
-    }
-
-    for m in &result.matches {
-        if options.line_number {
-            println!("{}:{}:{}", style(&m.path).magenta(), style(m.line_number).green(), m.line);
+        let display = work.display(path);
+        if options.files_with_matches {
+            writeln!(output, "{display}")?;
+        } else if options.count {
+            writeln!(output, "{display}:{count}")?;
         } else {
-            println!("{}:{}", style(&m.path).magenta(), m.line);
+            let mut f = reader.into_inner().into_inner();
+            f.rewind()?;
+            let mut reader = BufReader::with_capacity(128 << 10, f.take(info.len()));
+            let valid = lines(&mut reader, |number, text| {
+                if re.is_match(text) {
+                    if options.line_number {
+                        writeln!(output, "{display}:{number}:{text}")?;
+                    } else {
+                        writeln!(output, "{display}:{text}")?;
+                    }
+                }
+                Ok(())
+            })?;
+            anyhow::ensure!(valid, "{display} changed during search");
         }
     }
+    output.flush()?;
+    Ok(())
 }

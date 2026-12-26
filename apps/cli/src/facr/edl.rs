@@ -149,7 +149,8 @@ FCM: NON-DROP FRAME
         let out = build_manifest_from_edl(&events, &sources).unwrap();
 
         assert_eq!(out.frames.len(), 15, "10 + 5 frames");
-        // The frames are exactly the source's frames at those indices (same hashes).
+        // The frames are exactly the source's frames at those indices (same
+        // hashes).
         assert_eq!(out.frames[0].hash, src.frames[10].hash);
         assert_eq!(out.frames[10].hash, src.frames[50].hash);
         // Output pts is renumbered from 0.

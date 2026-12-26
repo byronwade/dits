@@ -173,7 +173,8 @@ pub fn frame_duration_ticks(media: &[u8]) -> Option<u32> {
     let moof = &media[..moof_end];
     let i = find_tag(moof, b"tfhd")?;
     let flags = u32::from_be_bytes([0, moof[i + 5], moof[i + 6], moof[i + 7]]);
-    let mut q = i + 8 + 4; // skip version+flags(4) already counted from tag, then track_ID(4)
+    let mut q = i + 8 + 4; // skip version+flags(4) already counted from tag,
+                           // then track_ID(4)
     if flags & 0x000001 != 0 {
         q += 8; // base_data_offset
     }
@@ -329,7 +330,8 @@ mod tests {
             eprintln!("skipping: no ffmpeg");
             return;
         }
-        // 64x48 source frames; a rung at height 24 should produce a 24-high segment.
+        // 64x48 source frames; a rung at height 24 should produce a 24-high
+        // segment.
         let frames = make_png_frames(10);
         let profile =
             EncodeProfile { height: Some(24), bitrate_kbps: Some(100), crf: None };
@@ -343,8 +345,8 @@ mod tests {
             eprintln!("skipping: no ffmpeg");
             return;
         }
-        // The shared-init + reuse model depends on this: same frames -> identical init
-        // AND media.
+        // The shared-init + reuse model depends on this: same frames ->
+        // identical init AND media.
         let frames = make_png_frames(20);
         let a = encode_cmaf_segment(&frames, "10/1", "png", &EncodeProfile::source()).unwrap();
         let b = encode_cmaf_segment(&frames, "10/1", "png", &EncodeProfile::source()).unwrap();
@@ -405,10 +407,10 @@ mod tests {
             eprintln!("skipping: no ffmpeg");
             return;
         }
-        // Two independent 10-frame segments. Without patching they both sit at t=0 and
-        // overlap (only 10 frames decode). Patching segment 1's bMDT to 10
-        // frames places it after segment 0 -> the concatenation decodes to the
-        // full 20 frames.
+        // Two independent 10-frame segments. Without patching they both sit at
+        // t=0 and overlap (only 10 frames decode). Patching segment 1's bMDT to
+        // 10 frames places it after segment 0 -> the concatenation decodes to
+        // the full 20 frames.
         let f0 = make_png_frames(10);
         let f1 = make_png_frames(10);
         let s0 = encode_cmaf_segment(&f0, "10/1", "png", &EncodeProfile::source()).unwrap();
@@ -435,7 +437,8 @@ mod tests {
             eprintln!("skipping: no ffmpeg");
             return;
         }
-        // The reuse guarantee: same frames + same position -> identical patched bytes.
+        // The reuse guarantee: same frames + same position -> identical patched
+        // bytes.
         let frames = make_png_frames(10);
         let mut a = encode_cmaf_segment(&frames, "10/1", "png", &EncodeProfile::source()).unwrap();
         let mut b = encode_cmaf_segment(&frames, "10/1", "png", &EncodeProfile::source()).unwrap();

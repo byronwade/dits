@@ -1,16 +1,17 @@
 //! Show command - display commit details.
 
-use std::path::Path;
+use std::collections::HashSet;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use console::style;
 
 use crate::{
-    store::Repository,
+    commands::workspace::Workspace,
+    core::{FileMode, Hash, Manifest, TreeChange, TreeChanges},
     util::{format_bytes, format_size_change},
 };
 
-/// Show details of a commit or object.
+/// Show a commit and what it changed.
 pub fn show(
     object: &str,
     stat: bool,
@@ -18,162 +19,129 @@ pub fn show(
     name_status: bool,
     no_patch: bool,
 ) -> Result<()> {
-    let repo = Repository::open(Path::new("."))
-        .context("Not a Dits repository (or any parent directory)")?;
+    let repo = Workspace::open()?.repo;
+    let commit = repo.load_commit(&repo.find_revision(object)?)?;
 
-    // Resolve the object reference
-    let hash = repo
-        .resolve_ref_or_prefix(object)?
-        .with_context(|| format!("Could not resolve '{}' to a commit", object))?;
-
-    let commit = repo.load_commit(&hash)?;
-    let manifest = repo.load_manifest(&commit.manifest)?;
-
-    // Print commit header
     println!("{} {}", style("commit").yellow(), style(commit.hash.to_hex()).yellow());
-
-    // Show parent if exists
-    if let Some(parent) = commit.parent {
-        println!("Parent: {}", &parent.to_hex()[..12]);
+    let parents: Vec<Hash> = commit.all_parents();
+    if !parents.is_empty() {
+        let label = if parents.len() > 1 {
+            "Merge: "
+        } else {
+            "Parent:"
+        };
+        let short: Vec<String> = parents.iter().map(Hash::short).collect();
+        println!("{label} {}", short.join(" "));
     }
-
     println!("Author: {} <{}>", commit.author.name, commit.author.email);
     println!("Date:   {}", commit.timestamp.format("%a %b %d %H:%M:%S %Y %z"));
     println!();
-    println!("    {}", commit.message);
+    for line in commit.message.lines() {
+        println!("    {line}");
+    }
     println!();
-
     if no_patch {
         return Ok(());
     }
 
-    // Get parent manifest for diff
-    let parent_manifest = if let Some(parent_hash) = commit.parent {
-        let parent_commit = repo.load_commit(&parent_hash)?;
-        Some(repo.load_manifest(&parent_commit.manifest)?)
-    } else {
-        None
+    let new = repo.load_manifest(&commit.manifest)?;
+    let old = match parents.first() {
+        Some(parent) => repo.manifest_of(parent)?,
+        None => Manifest::new(),
     };
-
-    // Show changed files
-    if stat || name_only || name_status {
+    let changes = TreeChanges::between(&old, &new);
+    if parents.len() > 1 {
+        println!("{}", style("Changes compared with the first parent:").bold());
+    } else if !name_only {
         println!("{}", style("Changed files:").bold());
-
-        let mut added_files = Vec::new();
-        let mut modified_files = Vec::new();
-        let mut deleted_files = Vec::new();
-
-        // Find added/modified files
-        for (path, entry) in manifest.iter() {
-            if let Some(ref parent) = parent_manifest {
-                if let Some(parent_entry) = parent.get(path) {
-                    if parent_entry.content_hash != entry.content_hash {
-                        modified_files.push((path.clone(), entry.size, parent_entry.size));
-                    }
-                } else {
-                    added_files.push((path.clone(), entry.size));
-                }
-            } else {
-                // No parent, all files are new
-                added_files.push((path.clone(), entry.size));
-            }
+    }
+    if name_only {
+        for change in &changes.0 {
+            println!("{}", change.path);
         }
-
-        // Find deleted files
-        if let Some(ref parent) = parent_manifest {
-            for (path, entry) in parent.iter() {
-                if !manifest.contains(path) {
-                    deleted_files.push((path.clone(), entry.size));
-                }
-            }
-        }
-
-        // Display results
-        for (path, size) in &added_files {
-            if name_only {
-                println!("{}", path);
-            } else if name_status {
-                println!("{}\t{}", style("A").green(), path);
-            } else {
-                println!(
-                    " {} {} | {} (new file)",
-                    style("A").green(),
-                    style(path).cyan(),
-                    format_bytes(*size)
-                );
-            }
-        }
-
-        for (path, new_size, old_size) in &modified_files {
-            if name_only {
-                println!("{}", path);
-            } else if name_status {
-                println!("{}\t{}", style("M").yellow(), path);
-            } else {
-                println!(
-                    " {} {} | {}",
-                    style("M").yellow(),
-                    style(path).cyan(),
-                    format_size_change(*new_size, *old_size)
-                );
-            }
-        }
-
-        for (path, _size) in &deleted_files {
-            if name_only {
-                println!("{}", path);
-            } else if name_status {
-                println!("{}\t{}", style("D").red(), path);
-            } else {
-                println!(" {} {} | (deleted)", style("D").red(), style(path).cyan());
-            }
-        }
-
-        if stat {
-            println!();
-            let total = added_files.len() + modified_files.len() + deleted_files.len();
-            println!(
-                " {} file{} changed, {} addition{}, {} deletion{}",
-                total,
-                if total == 1 { "" } else { "s" },
-                style(added_files.len()).green(),
-                if added_files.len() == 1 { "" } else { "s" },
-                style(deleted_files.len()).red(),
-                if deleted_files.len() == 1 { "" } else { "s" }
-            );
+    } else if name_status {
+        for change in &changes.0 {
+            println!("{}\t{}", letter(change), names(change, "\t"));
         }
     } else {
-        // Default: show chunk-level diff info
-        println!("{}", style("Changed files:").bold());
-
-        for (path, entry) in manifest.iter() {
-            let status = if let Some(ref parent) = parent_manifest {
-                if let Some(parent_entry) = parent.get(path) {
-                    if parent_entry.content_hash != entry.content_hash {
-                        style("M").yellow()
-                    } else {
-                        continue; // Unchanged
-                    }
-                } else {
-                    style("A").green()
-                }
-            } else {
-                style("A").green()
-            };
-
-            println!(" {} {}", status, style(path).cyan());
-            println!("   Chunks: {} total, Size: {}", entry.chunks.len(), format_bytes(entry.size));
-        }
-
-        // Show deleted files
-        if let Some(ref parent) = parent_manifest {
-            for (path, _) in parent.iter() {
-                if !manifest.contains(path) {
-                    println!(" {} {}", style("D").red(), style(path).cyan());
-                }
-            }
+        print_changes(&changes);
+        if stat {
+            print_totals(&changes);
         }
     }
-
     Ok(())
+}
+
+fn letter(change: &TreeChange) -> console::StyledObject<char> {
+    let letter = style(change.letter());
+    match change.letter() {
+        'A' => letter.green(),
+        'D' => letter.red(),
+        'R' => letter.cyan(),
+        _ => letter.yellow(),
+    }
+}
+
+fn names(change: &TreeChange, separator: &str) -> String {
+    match change.from {
+        Some(from) => format!("{from}{separator}{}", change.path),
+        None => change.path.to_string(),
+    }
+}
+
+/// One line per changed file: what happened, and how much of it is new.
+pub fn print_changes(changes: &TreeChanges) {
+    for change in &changes.0 {
+        let detail = match (change.old, change.new) {
+            (None, Some(new)) => format!("{} (new file)", format_bytes(new.size)),
+            (Some(_), None) => "(deleted)".to_string(),
+            (Some(_), Some(new)) if change.from.is_some() => {
+                format!("{} (moved)", format_bytes(new.size))
+            },
+            (Some(_), Some(new)) if change.is_mode_only() => match new.mode {
+                FileMode::Executable => "now executable".to_string(),
+                _ => "no longer executable".to_string(),
+            },
+            (Some(old), Some(new)) => {
+                let known: HashSet<Hash> = old.chunks.iter().map(|chunk| chunk.hash).collect();
+                let fresh: Vec<u64> = new
+                    .chunks
+                    .iter()
+                    .filter(|chunk| !known.contains(&chunk.hash))
+                    .map(|chunk| chunk.size)
+                    .collect();
+                let mut detail = format_size_change(new.size, old.size);
+                if !new.chunks.is_empty() {
+                    detail.push_str(&format!(
+                        ", {} of {} chunks new ({})",
+                        fresh.len(),
+                        new.chunks.len(),
+                        format_bytes(fresh.iter().sum())
+                    ));
+                }
+                detail
+            },
+            (None, None) => continue,
+        };
+        println!(" {} {} | {detail}", letter(change), style(names(change, " -> ")).cyan());
+    }
+}
+
+fn print_totals(changes: &TreeChanges) {
+    let count = |letters: &str| {
+        changes
+            .0
+            .iter()
+            .filter(|change| letters.contains(change.letter()))
+            .count()
+    };
+    println!();
+    println!(
+        " {} file(s) changed: {} added, {} modified, {} deleted, {} moved",
+        changes.0.len(),
+        style(count("A")).green(),
+        style(count("M")).yellow(),
+        style(count("D")).red(),
+        style(count("R")).cyan()
+    );
 }

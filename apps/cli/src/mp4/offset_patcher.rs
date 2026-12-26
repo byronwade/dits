@@ -205,7 +205,8 @@ pub fn create_mdat_header(data_size: u64) -> Vec<u8> {
     if total_size > u32::MAX as u64 {
         // Need 64-bit size (extended header)
         let mut header = Vec::with_capacity(16);
-        header.extend_from_slice(&1u32.to_be_bytes()); // size = 1 means extended
+        header.extend_from_slice(&1u32.to_be_bytes()); // size = 1 means
+                                                       // extended
         header.extend_from_slice(b"mdat");
         header.extend_from_slice(&(data_size + 16).to_be_bytes()); // 64-bit size
         header

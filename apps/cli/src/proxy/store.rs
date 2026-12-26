@@ -2,12 +2,16 @@
 
 use std::{
     collections::HashMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
 use super::variant::{ProxyVariant, VariantType};
-use crate::core::Hash;
+use crate::{
+    core::Hash,
+    store::{hash_file, replace_file},
+    util::safe_join_repo_path,
+};
 
 /// Storage for proxy variants.
 pub struct ProxyStore {
@@ -23,10 +27,93 @@ impl ProxyStore {
 
     /// Initialize the proxy store directory structure.
     pub fn init(&self) -> std::io::Result<()> {
-        fs::create_dir_all(&self.base_dir)?;
-        fs::create_dir_all(self.base_dir.join("variants"))?;
-        fs::create_dir_all(self.base_dir.join("data"))?;
+        for name in ["variants", "data"] {
+            fs::create_dir_all(self.checked(&self.base_dir.join(name))?)?;
+        }
         Ok(())
+    }
+
+    /// Copy cached renditions to a fresh directory excluded from all working
+    /// trees. A view never moves HEAD or substitutes a rendition for a master.
+    pub fn export_view(&self, tree: &crate::Manifest) -> io::Result<(PathBuf, usize)> {
+        let directory = self.checked(&self.base_dir.join("views"))?;
+        fs::create_dir_all(&directory)?;
+        let view = tempfile::Builder::new()
+            .prefix("view-")
+            .tempdir_in(directory)?;
+        let mut count = 0;
+        for (path, entry) in tree.iter() {
+            for kind in [
+                VariantType::Proxy1080p,
+                VariantType::Proxy720p,
+                VariantType::Proxy540p,
+                VariantType::ProxyHalf,
+                VariantType::ProxyQuarter,
+            ] {
+                let Some(variant) = self.load(&entry.content_hash, kind)? else {
+                    continue;
+                };
+                let source = self.checked(&self.data_path(&variant.content_hash))?;
+                if !source.symlink_metadata()?.is_file() {
+                    return Err(io::Error::other("expected a regular proxy file"));
+                }
+                let ext = match variant.codec.as_deref() {
+                    Some("dnxhd") => "mxf",
+                    Some("prores_ks") => "mov",
+                    _ => "mp4",
+                };
+                let target = safe_join_repo_path(view.path(), &format!("{path}.proxy.{ext}"))?;
+                fs::create_dir_all(target.parent().unwrap())?;
+                let mut out = fs::File::create_new(&target)?;
+                io::copy(&mut fs::File::open(source)?, &mut out)?;
+                drop(out);
+                if hash_file(&target)? != (variant.content_hash, variant.size) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("the cached proxy for '{path}' is corrupt"),
+                    ));
+                }
+                count += 1;
+                break;
+            }
+        }
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no cached proxies for this revision. Run 'dits proxy-generate' on the matching \
+                 sources first",
+            ));
+        }
+        Ok((view.keep(), count))
+    }
+
+    fn checked(&self, path: &Path) -> io::Result<PathBuf> {
+        let root = self.base_dir.parent().expect("proxies has a parent");
+        let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+        safe_join_repo_path(root, &crate::util::normalize_separators(&relative.to_string_lossy()))
+    }
+
+    /// Import only verified proxy bytes, publishing metadata last. The caller
+    /// owns the generated file and removes it with its temporary directory.
+    pub fn import(&self, result: &super::ProxyResult) -> io::Result<()> {
+        let mut variant = result.variant.clone();
+        let path = self.checked(&self.data_path(&variant.content_hash))?;
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        io::copy(&mut fs::File::open(&result.proxy_path)?, &mut staged)?;
+        if hash_file(staged.path())? != (variant.content_hash, variant.size) {
+            return Err(io::Error::other("generated proxy changed during import"));
+        }
+        staged.as_file().sync_data()?;
+        staged.persist(path).map_err(|error| error.error)?;
+        if let Some(thumbnail) = &result.thumbnail_path {
+            let data = fs::read(thumbnail)?;
+            let hash = crate::Hasher::hash(&data);
+            self.store_data(&hash, &data)?;
+            variant.thumbnail_hash = Some(hash);
+        }
+        self.store(&variant)
     }
 
     /// Get the path to a variant's metadata file.
@@ -50,7 +137,7 @@ impl ProxyStore {
 
     /// Store a proxy variant.
     pub fn store(&self, variant: &ProxyVariant) -> std::io::Result<()> {
-        let path = self.variant_path(&variant.parent_hash, variant.variant_type);
+        let path = self.checked(&self.variant_path(&variant.parent_hash, variant.variant_type))?;
 
         // Create parent directory
         if let Some(parent) = path.parent() {
@@ -59,20 +146,23 @@ impl ProxyStore {
 
         // Write variant metadata
         let json = variant.to_json();
-        fs::write(&path, json)?;
+        replace_file(path.parent().unwrap(), &path, json.as_bytes())?;
 
         Ok(())
     }
 
     /// Store proxy data (the actual proxy file content).
     pub fn store_data(&self, content_hash: &Hash, data: &[u8]) -> std::io::Result<()> {
-        let path = self.data_path(content_hash);
+        let path = self.checked(&self.data_path(content_hash))?;
 
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
 
-        fs::write(&path, data)?;
+        if crate::Hasher::hash(data) != *content_hash {
+            return Err(io::Error::other("proxy content hash mismatch"));
+        }
+        replace_file(path.parent().unwrap(), &path, data)?;
         Ok(())
     }
 
@@ -82,28 +172,38 @@ impl ProxyStore {
         parent_hash: &Hash,
         variant_type: VariantType,
     ) -> std::io::Result<Option<ProxyVariant>> {
-        let path = self.variant_path(parent_hash, variant_type);
+        let path = self.checked(&self.variant_path(parent_hash, variant_type))?;
 
         if !path.exists() {
             return Ok(None);
         }
 
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
+            return Err(io::Error::other("invalid proxy metadata file"));
+        }
         let json = fs::read_to_string(&path)?;
         let variant = ProxyVariant::from_json(&json)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
+        if variant.parent_hash != *parent_hash || variant.variant_type != variant_type {
+            return Err(io::Error::other("proxy does not belong to this source and variant"));
+        }
         Ok(Some(variant))
     }
 
     /// Load proxy data.
     pub fn load_data(&self, content_hash: &Hash) -> std::io::Result<Option<Vec<u8>>> {
-        let path = self.data_path(content_hash);
+        let path = self.checked(&self.data_path(content_hash))?;
 
         if !path.exists() {
             return Ok(None);
         }
 
         let data = fs::read(&path)?;
+        if crate::Hasher::hash(&data) != *content_hash {
+            return Err(io::Error::other("proxy content hash mismatch"));
+        }
         Ok(Some(data))
     }
 
@@ -115,7 +215,7 @@ impl ProxyStore {
     /// List all variants for a parent asset.
     pub fn list_variants(&self, parent_hash: &Hash) -> std::io::Result<Vec<ProxyVariant>> {
         let hash_hex = parent_hash.to_hex();
-        let dir = self.base_dir.join("variants").join(&hash_hex[..2]);
+        let dir = self.checked(&self.base_dir.join("variants").join(&hash_hex[..2]))?;
 
         if !dir.exists() {
             return Ok(Vec::new());
@@ -128,7 +228,10 @@ impl ProxyStore {
             let entry = entry?;
             let file_name = entry.file_name().to_string_lossy().to_string();
 
-            if file_name.starts_with(prefix) && file_name.ends_with(".json") {
+            if entry.file_type()?.is_file()
+                && file_name.starts_with(prefix)
+                && file_name.ends_with(".json")
+            {
                 if let Ok(json) = fs::read_to_string(entry.path()) {
                     if let Ok(variant) = ProxyVariant::from_json(&json) {
                         variants.push(variant);
@@ -142,7 +245,7 @@ impl ProxyStore {
 
     /// List all proxies in the store.
     pub fn list_all(&self) -> std::io::Result<Vec<ProxyVariant>> {
-        let variants_dir = self.base_dir.join("variants");
+        let variants_dir = self.checked(&self.base_dir.join("variants"))?;
 
         if !variants_dir.exists() {
             return Ok(Vec::new());
@@ -161,7 +264,9 @@ impl ProxyStore {
                 let file_entry = file_entry?;
                 let path = file_entry.path();
 
-                if path.extension().is_some_and(|e| e == "json") {
+                if file_entry.file_type()?.is_file()
+                    && path.extension().is_some_and(|e| e == "json")
+                {
                     if let Ok(json) = fs::read_to_string(&path) {
                         if let Ok(variant) = ProxyVariant::from_json(&json) {
                             variants.push(variant);
@@ -176,22 +281,28 @@ impl ProxyStore {
 
     /// Delete a proxy variant.
     pub fn delete(&self, parent_hash: &Hash, variant_type: VariantType) -> std::io::Result<bool> {
-        let path = self.variant_path(parent_hash, variant_type);
+        let path = self.checked(&self.variant_path(parent_hash, variant_type))?;
 
         if !path.exists() {
             return Ok(false);
         }
 
-        // Load variant to get content hash for data cleanup
-        if let Ok(json) = fs::read_to_string(&path) {
-            if let Ok(variant) = ProxyVariant::from_json(&json) {
-                // Remove data file
-                let data_path = self.data_path(&variant.content_hash);
-                let _ = fs::remove_file(&data_path);
+        let Some(variant) = self.load(parent_hash, variant_type)? else {
+            return Ok(false);
+        };
+        let others = self.list_all()?;
+        fs::remove_file(&path)?;
+        for hash in [Some(variant.content_hash), variant.thumbnail_hash]
+            .into_iter()
+            .flatten()
+        {
+            if !others.iter().any(|other| {
+                (other.parent_hash != *parent_hash || other.variant_type != variant_type)
+                    && (other.content_hash == hash || other.thumbnail_hash == Some(hash))
+            }) {
+                let _ = fs::remove_file(self.checked(&self.data_path(&hash))?);
             }
         }
-
-        fs::remove_file(&path)?;
         Ok(true)
     }
 
@@ -199,7 +310,7 @@ impl ProxyStore {
     pub fn stats(&self) -> std::io::Result<ProxyStoreStats> {
         let mut stats = ProxyStoreStats::default();
 
-        let data_dir = self.base_dir.join("data");
+        let data_dir = self.checked(&self.base_dir.join("data"))?;
         if data_dir.exists() {
             for dir_entry in fs::read_dir(&data_dir)? {
                 let dir_entry = dir_entry?;

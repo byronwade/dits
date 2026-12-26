@@ -7,7 +7,7 @@ use std::fmt;
 pub const HASH_SIZE: usize = 32;
 
 /// A content-addressable hash using BLAKE3.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Hash([u8; HASH_SIZE]);
 
 impl Hash {

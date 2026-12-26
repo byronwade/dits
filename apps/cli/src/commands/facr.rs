@@ -53,7 +53,8 @@ pub fn facr_add(
     let input_path = Path::new(input);
     anyhow::ensure!(input_path.exists(), "input not found: {}", input);
 
-    // Default to WebP-lossless (smaller than PNG, still lossless + deterministic).
+    // Default to WebP-lossless (smaller than PNG, still lossless +
+    // deterministic).
     let codec = match frame_codec {
         Some(name) => crate::facr::FrameImageCodec::from_name(name)
             .with_context(|| format!("unknown frame codec '{name}' (use: png, webp)"))?,
@@ -376,8 +377,8 @@ pub fn facr_checkout(
     let manifest_path = Path::new(manifest);
     anyhow::ensure!(manifest_path.exists(), "manifest not found: {}", manifest);
 
-    // Output codec: H.264 by default; ProRes/DNxHR for an editor-ready mezzanine
-    // deliverable.
+    // Output codec: H.264 by default; ProRes/DNxHR for an editor-ready
+    // mezzanine deliverable.
     let out_codec = match codec {
         Some(name) => crate::facr::OutputCodec::from_name(name)
             .with_context(|| format!("unknown output codec '{name}' (use: h264, prores, dnxhr)"))?,

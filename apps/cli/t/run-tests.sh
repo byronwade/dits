@@ -130,12 +130,6 @@ do
 	echo ""
 	echo "Running $script..."
 
-	# Make script executable if not already
-	if test ! -x "$script"
-	then
-		chmod +x "$script"
-	fi
-
 	# Extract test description from script
 	test_description=""
 	if test -f "$script"
@@ -150,7 +144,7 @@ do
 
 	# Run the test with timing
 	start_time=$(date +%s)
-	if "$script" "$@"
+	if sh "$script" "$@"
 	then
 		end_time=$(date +%s)
 		duration=$((end_time - start_time))

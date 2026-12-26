@@ -40,7 +40,8 @@ impl FrameStore {
         }
         let parent = path.parent().expect("sharded path always has a parent");
         std::fs::create_dir_all(parent)?;
-        // Write to a temp file then rename, so a reader never sees a partial object.
+        // Write to a temp file then rename, so a reader never sees a partial
+        // object.
         let tmp = parent.join(format!(".{}.tmp", hash.to_hex()));
         std::fs::write(&tmp, data)?;
         std::fs::rename(&tmp, &path)?;

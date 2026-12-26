@@ -19,7 +19,7 @@ categories = ["algorithms", "data-structures", "filesystem"]
 
 [dependencies]
 fastcdc = "3.1"
-blake3 = "1.5"
+blake3 = "1.8.5"
 serde = { version = "1.0", features = ["derive"] }
 hex = "0.4"
 rayon = { version = "1.10", optional = true }

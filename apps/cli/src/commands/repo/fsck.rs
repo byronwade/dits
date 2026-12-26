@@ -329,6 +329,17 @@ fn check_manifest_content(
     result: &mut FsckResult,
 ) {
     for (_, entry) in manifest.iter() {
+        if entry.storage == crate::core::StorageStrategy::RecipeV1 {
+            if let Err(error) = repo.materialize(entry, &mut crate::store::VerifyOnly) {
+                result.errors.push(format!(
+                    "Manifest {} recipe '{}': {}",
+                    manifest_hash.short(),
+                    entry.path,
+                    error
+                ));
+            }
+            continue;
+        }
         let chunk_content = check_chunk_references(repo, manifest_hash, entry, result);
         let git_content = check_git_reference(repo, manifest_hash, entry, result);
 
@@ -350,6 +361,14 @@ fn check_manifest_content(
                             content.size
                         ));
                     }
+                }
+                if let Err(error) = repo.materialize(entry, &mut crate::store::VerifyOnly) {
+                    result.errors.push(format!(
+                        "Manifest {} MP4 '{}': {}",
+                        manifest_hash.short(),
+                        entry.path,
+                        error
+                    ));
                 }
                 continue;
             }

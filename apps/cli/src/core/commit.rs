@@ -123,6 +123,31 @@ impl Commit {
         commit
     }
 
+    /// Create the commit that repeats this one's change on top of `parent`.
+    ///
+    /// The author stays the person who made the change. Whoever repeats it is
+    /// recorded as the committer.
+    pub fn reapplied(
+        &self,
+        parent: Hash,
+        manifest: Hash,
+        message: impl Into<String>,
+        committer: Author,
+    ) -> Self {
+        let mut commit = Self {
+            hash: Hash::ZERO,
+            parent: Some(parent),
+            parents: Vec::new(),
+            manifest,
+            message: message.into(),
+            author: self.author.clone(),
+            committer,
+            timestamp: Utc::now(),
+        };
+        commit.hash = commit.compute_hash();
+        commit
+    }
+
     /// Check if this is a merge commit (has multiple parents).
     pub fn is_merge(&self) -> bool {
         !self.parents.is_empty()

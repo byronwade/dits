@@ -1,276 +1,107 @@
-//! Checkout commits or branches.
-
-use std::path::Path;
+//! Check out commits or branches.
 
 use anyhow::{Context, Result};
 use console::style;
-use dits::proxy::{ProxyStore, VariantType};
+use dits::proxy::ProxyStore;
 
-use crate::{commands::branching::reflog::record_reflog, core::Hash, store::Repository};
+use super::outcome::{summarize, warn_if_detached};
+use crate::{
+    commands::workspace::Workspace,
+    core::Hash,
+    store::{OverwritePolicy, Repository},
+};
 
 /// Checkout mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum CheckoutMode {
-    /// Full quality - restore original files (default)
+    /// Restore the original files
+    #[value(alias = "original")]
     Full,
-    /// Proxy mode - restore proxy files where available
+    /// Export cached proxies to a separate view without moving HEAD
+    #[value(alias = "proxies")]
     Proxy,
 }
 
-impl CheckoutMode {
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "full" | "original" => Some(Self::Full),
-            "proxy" | "proxies" => Some(Self::Proxy),
-            _ => None,
-        }
-    }
-}
-
-/// Checkout a commit or branch.
-pub fn checkout(target: &str, mode: CheckoutMode) -> Result<()> {
-    let repo = Repository::open(Path::new("."))
-        .context("Not a Dits repository (or any parent directory)")?;
-
-    let mode_str = match mode {
-        CheckoutMode::Full => "",
-        CheckoutMode::Proxy => " (proxy mode)",
-    };
-
-    let previous = repo.head()?;
-
-    // Resolve the symbolic HEAD ref to the current commit (git's `checkout HEAD`).
-    if target == "HEAD" || target == "@" {
-        if let Some(hash) = repo.head()? {
-            let result = repo.checkout(&hash)?;
-            if mode == CheckoutMode::Proxy {
-                apply_proxy_checkout(&repo)?;
-            }
-            let _ = record_reflog(&repo, "HEAD", &hash, previous, "checkout: HEAD");
-            println!(
-                "{} HEAD is now at {}{}",
-                style("✓").green().bold(),
-                style(&hash.to_hex()[..8]).yellow(),
-                mode_str
-            );
-            println!(
-                "  Restored {} file(s), {}",
-                result.files_restored,
-                format_bytes(result.bytes_restored)
-            );
-            return Ok(());
-        }
-        anyhow::bail!("HEAD does not point to a commit yet (no commits in this repository)");
-    }
-
-    // Try as branch first
-    if let Ok(result) = repo.checkout_branch(target) {
-        let proxy_result = if mode == CheckoutMode::Proxy {
-            apply_proxy_checkout(&repo)?
-        } else {
-            (0, 0)
-        };
-        if let Some(hash) = repo.head()? {
-            let _ = record_reflog(
-                &repo,
-                &format!("refs/heads/{target}"),
-                &hash,
-                previous,
-                &format!("checkout: moving to {target}"),
-            );
-            let _ = record_reflog(
-                &repo,
-                "HEAD",
-                &hash,
-                previous,
-                &format!("checkout: moving to {target}"),
-            );
-        }
-
-        println!(
-            "{} Switched to branch '{}'{}",
-            style("✓").green().bold(),
-            style(target).cyan(),
-            mode_str
-        );
-        println!(
-            "  Restored {} file(s), {}",
-            result.files_restored,
-            format_bytes(result.bytes_restored)
-        );
-        if proxy_result.0 > 0 {
-            println!(
-                "  {} video(s) replaced with proxies (saved {})",
-                style(proxy_result.0).cyan(),
-                format_bytes(proxy_result.1)
-            );
-        }
-        return Ok(());
-    }
-
-    // Try as commit hash
-    if let Ok(hash) = Hash::from_hex(target) {
-        let result = repo.checkout(&hash)?;
-        let proxy_result = if mode == CheckoutMode::Proxy {
-            apply_proxy_checkout(&repo)?
-        } else {
-            (0, 0)
-        };
-        let _ = record_reflog(
-            &repo,
-            "HEAD",
-            &hash,
-            previous,
-            &format!("checkout: moving to {}", hash.short()),
-        );
-
-        println!(
-            "{} HEAD is now at {}{}",
-            style("✓").green().bold(),
-            style(&target[..8.min(target.len())]).yellow(),
-            mode_str
-        );
-        println!(
-            "  Restored {} file(s), {}",
-            result.files_restored,
-            format_bytes(result.bytes_restored)
-        );
-        if proxy_result.0 > 0 {
-            println!(
-                "  {} video(s) replaced with proxies (saved {})",
-                style(proxy_result.0).cyan(),
-                format_bytes(proxy_result.1)
-            );
-        }
-        return Ok(());
-    }
-
-    // Try as short hash (find matching commit)
-    let commits = repo.log(100)?;
-    for commit in commits {
-        if commit.hash.to_hex().starts_with(target) {
-            let result = repo.checkout(&commit.hash)?;
-            let proxy_result = if mode == CheckoutMode::Proxy {
-                apply_proxy_checkout(&repo)?
-            } else {
-                (0, 0)
-            };
-            let _ = record_reflog(
-                &repo,
-                "HEAD",
-                &commit.hash,
-                previous,
-                &format!("checkout: moving to {}", commit.short_hash()),
-            );
-
-            println!(
-                "{} HEAD is now at {} {}{}",
-                style("✓").green().bold(),
-                style(commit.short_hash()).yellow(),
-                commit.message.lines().next().unwrap_or(""),
-                mode_str
-            );
-            println!(
-                "  Restored {} file(s), {}",
-                result.files_restored,
-                format_bytes(result.bytes_restored)
-            );
-            if proxy_result.0 > 0 {
-                println!(
-                    "  {} video(s) replaced with proxies (saved {})",
-                    style(proxy_result.0).cyan(),
-                    format_bytes(proxy_result.1)
-                );
-            }
-            return Ok(());
-        }
-    }
-
-    anyhow::bail!("pathspec '{}' did not match any branch or commit", target);
-}
-
-/// Apply proxy checkout - replace video files with their proxies where
-/// available. Returns (files_replaced, bytes_saved).
-fn apply_proxy_checkout(repo: &Repository) -> Result<(usize, u64)> {
-    use dits::core::Hash as DitsHash;
-
-    let proxy_store = ProxyStore::new(repo.dits_dir());
-
-    // Get HEAD manifest to find video files
-    let head = match repo.head()? {
-        Some(h) => h,
-        None => return Ok((0, 0)),
-    };
-    let commit = repo.load_commit(&head)?;
-    let manifest = repo.load_manifest(&commit.manifest)?;
-
-    let video_extensions = ["mp4", "mov", "mkv", "avi", "mxf", "m4v", "webm"];
-
-    let mut files_replaced = 0;
-    let mut bytes_saved: u64 = 0;
-
-    for (path, entry) in manifest.entries.iter() {
-        let path_lower = path.to_lowercase();
-        if !video_extensions.iter().any(|ext| path_lower.ends_with(ext)) {
-            continue;
-        }
-
-        // Convert the hash to the library type via hex string
-        let content_hash_hex = entry.content_hash.to_hex();
-        let content_hash = match DitsHash::from_hex(&content_hash_hex) {
-            Ok(h) => h,
-            Err(_) => continue,
-        };
-
-        // Look for a proxy variant for this file
-        // Try different resolutions in order of preference
-        let variant_types = [
-            VariantType::Proxy1080p,
-            VariantType::Proxy720p,
-            VariantType::Proxy540p,
-            VariantType::ProxyHalf,
-            VariantType::ProxyQuarter,
-        ];
-
-        for variant_type in &variant_types {
-            if let Ok(Some(variant)) = proxy_store.load(&content_hash, *variant_type) {
-                // Found a proxy - load and write it
-                if let Ok(Some(proxy_data)) = proxy_store.load_data(&variant.content_hash) {
-                    let file_path = repo.resolve_worktree_path(path)?;
-                    let original_size = entry.size;
-
-                    // Write proxy in place of original
-                    if let Err(e) = std::fs::write(&file_path, &proxy_data) {
-                        eprintln!("  Warning: Failed to write proxy for {}: {}", path, e);
-                        continue;
-                    }
-
-                    files_replaced += 1;
-                    if original_size > proxy_data.len() as u64 {
-                        bytes_saved += original_size - proxy_data.len() as u64;
-                    }
-                }
-                break; // Found a proxy, don't try other resolutions
-            }
-        }
-    }
-
-    Ok((files_replaced, bytes_saved))
-}
-
-/// Format bytes as human-readable string.
-fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-
-    if bytes >= GB {
-        format!("{:.2} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.2} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.2} KB", bytes as f64 / KB as f64)
+/// The policy selected by a command's `--force` flag.
+pub fn overwrite_policy(force: bool) -> OverwritePolicy {
+    if force {
+        OverwritePolicy::Discard
     } else {
-        format!("{} bytes", bytes)
+        OverwritePolicy::Preserve
     }
+}
+
+/// Check out a branch or commit.
+pub fn checkout(target: &str, mode: CheckoutMode, force: bool) -> Result<()> {
+    if mode == CheckoutMode::Proxy {
+        let workspace = Workspace::open_read_only()?;
+        let repo = &workspace.repo;
+        let _guard = repo.lock()?;
+        let commit = repo.load_commit(&repo.find_revision(target)?)?;
+        let tree = repo.load_manifest(&commit.manifest)?;
+        let (view, count) = ProxyStore::new(repo.dits_dir()).export_view(&tree)?;
+        println!("Exported {count} proxy file(s) to {}", view.display());
+        println!("HEAD, staged files and working files are unchanged.");
+        return Ok(());
+    }
+    let workspace = Workspace::open()?;
+    let repo = &workspace.repo;
+    let policy = overwrite_policy(force);
+    let left = lone_commit(repo)?;
+    let result = if matches!(target, "HEAD" | "@") {
+        // Brings back missing files. The current branch stays checked out.
+        let head = repo
+            .head()?
+            .context("HEAD does not point to a commit yet (no commits in this repository)")?;
+        let result = repo.checkout_head(policy)?;
+        println!("{} HEAD is now at {}", style("✓").green().bold(), style(head.short()).yellow());
+        result
+    } else if is_branch(repo, target)? {
+        let result = repo.checkout_branch_with(target, policy)?;
+        println!("{} Switched to branch '{}'", style("✓").green().bold(), style(target).cyan());
+        result
+    } else {
+        let hash = repo.find_revision(target)?;
+        let commit = repo.load_commit(&hash)?;
+        let result = repo.checkout_with(&hash, policy)?;
+        println!(
+            "{} HEAD is now at {} {}",
+            style("✓").green().bold(),
+            style(hash.short()).yellow(),
+            commit.message.lines().next().unwrap_or("")
+        );
+        result
+    };
+    summarize(&result);
+    warn_about_lone_commit(repo, left)?;
+    warn_if_detached(&workspace)
+}
+
+fn is_branch(repo: &Repository, name: &str) -> Result<bool> {
+    Ok(crate::store::validate_ref_name(name).is_ok()
+        && (repo.branch_exists(name)? || repo.current_branch()?.as_deref() == Some(name)))
+}
+
+/// The detached commit that is checked out, if no branch or tag contains it.
+pub fn lone_commit(repo: &Repository) -> Result<Option<Hash>> {
+    if repo.current_branch()?.is_some() {
+        return Ok(None);
+    }
+    let Some(head) = repo.head()? else {
+        return Ok(None);
+    };
+    Ok((!repo.is_named(&head)?).then_some(head))
+}
+
+/// Tell the user how to get back to a commit that nothing else refers to.
+pub fn warn_about_lone_commit(repo: &Repository, left: Option<Hash>) -> Result<()> {
+    if let Some(hash) = left.filter(|hash| repo.head().ok().flatten() != Some(*hash)) {
+        println!(
+            "{} No branch or tag contains the commit you left. Keep it with \"dits branch <name> \
+             {}\".",
+            style("!").yellow().bold(),
+            hash.short()
+        );
+    }
+    Ok(())
 }

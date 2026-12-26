@@ -1,39 +1,6 @@
-//! Virtual File System (VFS) layer for on-demand file hydration.
-//!
-//! This module implements the "Phantom Drive" concept from the Hybrid
-//! Architecture:
-//! - Mount a repository as a virtual filesystem
-//! - Files appear with full size but are fetched on-demand
-//! - Chunks are cached locally for fast repeated access
-//!
-//! ## Architecture
-//!
-//! ```text
-//! User Application (VLC, Premiere, etc.)
-//!         │
-//!         ▼
-//! ┌─────────────────────┐
-//! │   FUSE Mount Point  │  ← /mnt/dits or Z: drive
-//! └─────────────────────┘
-//!         │
-//!         ▼
-//! ┌─────────────────────┐
-//! │     DitsFS          │  ← FUSE handler
-//! │  ├── read()         │
-//! │  ├── getattr()      │
-//! │  └── readdir()      │
-//! └─────────────────────┘
-//!         │
-//!         ▼
-//! ┌─────────────────────┐
-//! │   ChunkCache        │  ← L1: RAM, L2: Disk, L3: Remote
-//! └─────────────────────┘
-//!         │
-//!         ▼
-//! ┌─────────────────────┐
-//! │   ObjectStore       │  ← Content-addressable chunks
-//! └─────────────────────┘
-//! ```
+//! Read-only Unix views over the repository range reader. The optional
+//! mount caches logical pages in memory. The separate chunk cache is
+//! available to library callers and is not required for mounting.
 
 mod cache;
 mod entry;

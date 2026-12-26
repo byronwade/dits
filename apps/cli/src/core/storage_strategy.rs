@@ -39,6 +39,8 @@ pub enum StorageStrategy {
     ///
     /// Uses Git for XML/JSON metadata and Dits for embedded binary payload.
     Hybrid,
+    /// Exact recipe. A single chunk holds the versioned replay program.
+    RecipeV1,
 }
 
 impl StorageStrategy {
@@ -48,6 +50,7 @@ impl StorageStrategy {
             StorageStrategy::GitText => "Git (text)",
             StorageStrategy::DitsChunk => "Dits (binary)",
             StorageStrategy::Hybrid => "Hybrid (Git+Dits)",
+            StorageStrategy::RecipeV1 => "Dits (exact recipe v1)",
         }
     }
 
@@ -57,6 +60,7 @@ impl StorageStrategy {
             StorageStrategy::GitText => "text",
             StorageStrategy::DitsChunk => "binary",
             StorageStrategy::Hybrid => "hybrid",
+            StorageStrategy::RecipeV1 => "recipe-v1",
         }
     }
 
@@ -223,7 +227,8 @@ impl FileClassifier {
             // BINARY FILES (Dits)
             // ===================
 
-            // Video (Note: "ts" TypeScript is handled above, "mts" video is .m2ts)
+            // Video (Note: "ts" TypeScript is handled above, "mts" video is
+            // .m2ts)
             "mp4" | "m4v" | "mov" | "mkv" | "avi" | "webm" | "wmv" | "flv" | "mxf" | "r3d"
             | "braw" | "ari" | "dpx" | "exr" | "prores" | "3gp" | "3g2" | "m2ts" | "vob"
             | "ogv" | "m2v" | "mpg" | "mpeg" => Some(StorageStrategy::DitsChunk),

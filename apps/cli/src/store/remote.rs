@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::{BufReader, BufWriter},
+    io::{self, BufReader, Read},
     path::{Path, PathBuf},
 };
 
@@ -63,19 +63,50 @@ impl RemoteStore {
 
     /// Load remotes from disk.
     fn load(path: &Path) -> Result<HashMap<String, Remote>, RemoteError> {
-        if !path.exists() {
-            return Ok(HashMap::new());
+        const LIMIT: u64 = 1 << 20;
+        match path.symlink_metadata() {
+            Ok(m) if !m.is_file() || m.len() > LIMIT => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid or oversized remotes file",
+                )
+                .into())
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(e) => return Err(e.into()),
+            _ => {},
         }
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        Ok(serde_json::from_reader(reader)?)
+        let reader = BufReader::new(File::open(path)?.take(LIMIT));
+        let remotes: HashMap<String, Remote> = serde_json::from_reader(reader)?;
+        if remotes
+            .iter()
+            .any(|(name, remote)| name != &remote.name || name.is_empty() || remote.url.is_empty())
+        {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "invalid remote name or URL").into()
+            );
+        }
+        Ok(remotes)
     }
 
     /// Save remotes to disk.
     pub fn save(&self) -> std::io::Result<()> {
-        let file = File::create(&self.config_path)?;
-        let writer = BufWriter::new(file);
-        serde_json::to_writer_pretty(writer, &self.remotes).map_err(std::io::Error::other)
+        let data = serde_json::to_vec_pretty(&self.remotes).map_err(io::Error::other)?;
+        if data.len() > 1 << 20
+            || self.remotes.iter().any(|(name, remote)| {
+                name != &remote.name || name.is_empty() || remote.url.is_empty()
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid remotes configuration",
+            ));
+        }
+        let parent = self
+            .config_path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing metadata directory"))?;
+        super::replace_file(parent, &self.config_path, &data)
     }
 
     /// Add a new remote.

@@ -32,26 +32,26 @@ impl LifecyclePolicy {
         Self::new("default")
             // Hot -> Warm after 30 days of inactivity
             .with_rule(PolicyRule {
-                name: "hot-to-warm".to_string(),
-                from_tier: StorageTier::Hot,
-                to_tier: StorageTier::Warm,
-                condition: TransitionCondition::InactiveDays(30),
+                name:              "hot-to-warm".to_string(),
+                from_tier:         StorageTier::Hot,
+                to_tier:           StorageTier::Warm,
+                condition:         TransitionCondition::InactiveDays(30),
                 exclude_protected: true,
             })
             // Warm -> Cold after 180 days of inactivity
             .with_rule(PolicyRule {
-                name: "warm-to-cold".to_string(),
-                from_tier: StorageTier::Warm,
-                to_tier: StorageTier::Cold,
-                condition: TransitionCondition::InactiveDays(180),
+                name:              "warm-to-cold".to_string(),
+                from_tier:         StorageTier::Warm,
+                to_tier:           StorageTier::Cold,
+                condition:         TransitionCondition::InactiveDays(180),
                 exclude_protected: true,
             })
             // Cold -> Archive after 730 days (2 years) of inactivity
             .with_rule(PolicyRule {
-                name: "cold-to-archive".to_string(),
-                from_tier: StorageTier::Cold,
-                to_tier: StorageTier::Archive,
-                condition: TransitionCondition::InactiveDays(730),
+                name:              "cold-to-archive".to_string(),
+                from_tier:         StorageTier::Cold,
+                to_tier:           StorageTier::Archive,
+                condition:         TransitionCondition::InactiveDays(730),
                 exclude_protected: true,
             })
     }

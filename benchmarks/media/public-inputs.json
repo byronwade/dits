@@ -1,0 +1,114 @@
+{
+  "FourPeople.y4m": {
+    "size": 41475000,
+    "sha256": "3e1de7d2917748405eda98fd4fdc19ec24d59edc8eae516775194034f5c435ab",
+    "url": "https://media.xiph.org/video/derf/y4m/FourPeople_1280x720_60.y4m",
+    "prefix": true,
+    "license": "Public domain per Xiph test sequence catalog"
+  },
+  "Johnny.y4m": {
+    "size": 41475000,
+    "sha256": "b8d463be6026c78e17615a7f6cad159485fcc719e75ee3bb0ffef8d2d2086d3b",
+    "url": "https://media.xiph.org/video/derf/y4m/Johnny_1280x720_60.y4m",
+    "prefix": true,
+    "license": "Public domain per Xiph test sequence catalog"
+  },
+  "KristenAndSara.y4m": {
+    "size": 41475000,
+    "sha256": "ff969393dfb2e0cb3705c1c4c78ce9c937097071b9a506727200688b07fd06e8",
+    "url": "https://media.xiph.org/video/derf/y4m/KristenAndSara_1280x720_60.y4m",
+    "prefix": true,
+    "license": "Public domain per Xiph test sequence catalog"
+  },
+  "camera.png": {
+    "size": 139512,
+    "sha256": "b0793d2adda0fa6ae899c03989482bff9a42d3d5690fc7e3648f2795d730c23a",
+    "wheel_member": "skimage/data/camera.png",
+    "license": "CC0",
+    "credit": "Lav Varshney, via scikit-image 0.26.0"
+  },
+  "coffee.png": {
+    "size": 466706,
+    "sha256": "cc02f8ca188b167c775a7101b5d767d1e71792cf762c33d6fa15a4599b5a8de7",
+    "wheel_member": "skimage/data/coffee.png",
+    "license": "CC0",
+    "credit": "Rachel Michetti, via scikit-image 0.26.0"
+  },
+  "rocket.jpg": {
+    "size": 112525,
+    "sha256": "c2dd0de7c538df8d111e479619b129464d0269d0ae5fd18ca91d33a7fdfea95c",
+    "wheel_member": "skimage/data/rocket.jpg",
+    "license": "Public domain",
+    "credit": "SpaceX, via scikit-image 0.26.0"
+  },
+  "brick.png": {
+    "size": 106634,
+    "sha256": "7966caf324f6ba843118d98f7a07746d22f6a343430add0233eca5f6eaaa8fcf",
+    "wheel_member": "skimage/data/brick.png",
+    "license": "CC0",
+    "credit": "CC0Textures, via scikit-image 0.26.0"
+  },
+  "gravel.png": {
+    "size": 194247,
+    "sha256": "c48615b451bf1e606fbd72c0aa9f8cc0f068ab7111ef7d93bb9b0f2586440c12",
+    "wheel_member": "skimage/data/gravel.png",
+    "license": "CC0",
+    "credit": "CC0Textures, via scikit-image 0.26.0"
+  },
+  "hubble_deep_field.jpg": {
+    "size": 527940,
+    "sha256": "3a19c5dd8a927a9334bb1229a6d63711b1c0c767fb27e2286e7c84a3e2c2f5f4",
+    "wheel_member": "skimage/data/hubble_deep_field.jpg",
+    "license": "Public domain",
+    "credit": "NASA, via scikit-image 0.26.0"
+  },
+  "198-209-0000.ogg": {
+    "size": 74044,
+    "sha256": "0473ba9613befa1026db5e254546f105aeffba8366b5468fc5e8d474d844ca1d",
+    "url": "https://librosa.org/data/audio/198-209-0000.ogg",
+    "license": "CC BY 4.0",
+    "credit": "Sense and Sensibility / Chapter 18 / Jane Austen / Read by Heather Barnett (LibriSpeech SLR12 via librosa)"
+  },
+  "3436-172162-0000.ogg": {
+    "size": 84298,
+    "sha256": "780e482b52f2c8a500356babf60178ce005449cc171a8537eb3ef2961eb3e855",
+    "url": "https://librosa.org/data/audio/3436-172162-0000.ogg",
+    "license": "CC BY 4.0",
+    "credit": "The Age of Chivalry / Chapter 18: Perceval / Read by Anders Lankford (LibriSpeech SLR12 via librosa)"
+  },
+  "5703-47212-0000.ogg": {
+    "size": 82670,
+    "sha256": "a284612b46af0535f7e1873758c4387bb8369f6dbbe192ffdec1f171108f98dd",
+    "url": "https://librosa.org/data/audio/5703-47212-0000.ogg",
+    "license": "CC BY 4.0",
+    "credit": "Ashiel Mystery - A Detective Story, chapter 2, narrated by Garth Comira (LibriSpeech SLR12 via librosa)"
+  },
+  "Avocado.glb": {
+    "size": 8110040,
+    "sha256": "ccc9c3ce56423720b09399c2351537207cd5a65f859f9e6e2f30922762f3abd4",
+    "url": "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/Avocado/glTF-Binary/Avocado.glb",
+    "license": "CC0",
+    "credit": "Microsoft, 2017, via Khronos glTF Sample Assets"
+  },
+  "WaterBottle.glb": {
+    "size": 8966700,
+    "sha256": "b337e526fd6a162013c2984aeec163f5fbb4f717252724dfc3f3458bd51df94b",
+    "url": "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/WaterBottle/glTF-Binary/WaterBottle.glb",
+    "license": "CC0",
+    "credit": "Microsoft, 2017, via Khronos glTF Sample Assets"
+  },
+  "bunny.tar.gz": {
+    "size": 4894286,
+    "sha256": "a5720bd96d158df403d153381b8411a727a1d73cff2f33dc9b212d6f75455b84",
+    "url": "https://graphics.stanford.edu/pub/3Dscanrep/bunny.tar.gz",
+    "license": "Noncommercial research only in this study. See https://graphics.stanford.edu/data/3Dscanrep/#acknowledge",
+    "credit": "Stanford University Computer Graphics Laboratory"
+  },
+  "FourPeople-full.y4m": {
+    "size": 830826065,
+    "sha256": "c8877dab4220847942eba4ab57ac36b4a0509694d25c42fe67a641ddbfa5cfe8",
+    "url": "https://media.xiph.org/video/derf/y4m/FourPeople_1280x720_60.y4m",
+    "whole_clip": true,
+    "license": "Public domain per Xiph test sequence catalog"
+  }
+}

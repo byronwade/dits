@@ -303,7 +303,8 @@ impl AccessTracker {
                                 self.records.entry(hash)
                             {
                                 let mut record = AccessRecord::new(hash, size);
-                                // Set created time from file metadata if possible
+                                // Set created time from file metadata if
+                                // possible
                                 if let Ok(created) = metadata.created() {
                                     if let Ok(duration) = created.duration_since(UNIX_EPOCH) {
                                         record.created_at = duration.as_secs();

@@ -31,8 +31,8 @@ fn gc_preserves_referenced_text_and_binary() {
     dits(dir).args(["add", "."]).assert().success();
     dits(dir).args(["commit", "-m", "c1"]).assert().success();
 
-    // Commit 2 changes a.txt, orphaning version one's object — gc has real work to
-    // do.
+    // Commit 2 changes a.txt, orphaning version one's object — gc has real work
+    // to do.
     fs::write(dir.join("a.txt"), b"version two\n").unwrap();
     dits(dir).args(["add", "a.txt"]).assert().success();
     dits(dir).args(["commit", "-m", "c2"]).assert().success();

@@ -109,7 +109,8 @@ pub fn build_incremental(
     let mut segments = Vec::with_capacity(seg_count);
     for s in 0..seg_count {
         if plan.reused.contains(&s) {
-            // Reuse v1's exact segment (same hash => already served, zero re-transfer).
+            // Reuse v1's exact segment (same hash => already served, zero
+            // re-transfer).
             let reused = v1_version
                 .segments
                 .iter()
@@ -123,8 +124,8 @@ pub fn build_incremental(
             segments.push(SegmentRef { index: s, hash: media_hash, duration_ms: dur });
         }
     }
-    // The init is shared and constant across same-resolution encodes within this
-    // rung, so v2 reuses v1's (already in the origin from the v1 build).
+    // The init is shared and constant across same-resolution encodes within
+    // this rung, so v2 reuses v1's (already in the origin from the v1 build).
     Ok(StreamVersion {
         width: v1_version.width,
         height: v1_version.height,
@@ -154,8 +155,8 @@ fn encode_and_store(
     }
     let fps = parse_fps(&manifest.frame_rate);
     let ext = crate::facr::video::frame_ext(&manifest.codec);
-    // VMAF mode: pick this segment's CRF to hit the quality target (deterministic
-    // -> hash-stable).
+    // VMAF mode: pick this segment's CRF to hit the quality target
+    // (deterministic -> hash-stable).
     let used_profile = match vmaf_target {
         Some(t) => {
             let (crf, _vmaf) =
@@ -165,11 +166,11 @@ fn encode_and_store(
         None => *profile,
     };
     let mut seg = encode_cmaf_segment(&pngs, &manifest.frame_rate, ext, &used_profile)?;
-    // Place this fragment at its true position on a continuous timeline by patching
-    // tfdt.baseMediaDecodeTime = (frames before this segment) * per-frame ticks.
-    // The position is the segment INDEX (range.start), which is identical for
-    // an unchanged segment across versions, so the patched bytes stay
-    // hash-stable and reuse is preserved.
+    // Place this fragment at its true position on a continuous timeline by
+    // patching tfdt.baseMediaDecodeTime = (frames before this segment) *
+    // per-frame ticks. The position is the segment INDEX (range.start), which
+    // is identical for an unchanged segment across versions, so the patched
+    // bytes stay hash-stable and reuse is preserved.
     let per_frame = crate::stream::encode::frame_duration_ticks(&seg.media)
         .context("media fragment has no default_sample_duration")?;
     let bmdt = range.start as u64 * per_frame as u64;

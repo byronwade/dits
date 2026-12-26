@@ -13,9 +13,9 @@ use crate::facr::{commit_clip, diff_manifests, DeflateRawCodec, FrameCodec, RawF
 fn synthetic_frames(n: usize, regraded: &[usize]) -> Vec<RawFrame> {
     (0..n)
         .map(|i| {
-            // Each frame gets unique content (its index in the first 4 bytes). A
-            // re-graded frame keeps its index but flips a marker byte, so it differs
-            // from the original frame i AND from every other frame.
+            // Each frame gets unique content (its index in the first 4 bytes).
+            // A re-graded frame keeps its index but flips a marker byte, so it
+            // differs from the original frame i AND from every other frame.
             let mut data = vec![0u8; 8 * 8 * 4];
             data[0..4].copy_from_slice(&(i as u32).to_le_bytes());
             if regraded.contains(&i) {
@@ -42,7 +42,8 @@ pub fn facr_demo(frames: usize, regrade: usize) -> Result<()> {
     let v1 = commit_clip(&synthetic_frames(frames, &[]), &codec, &store, 24)?;
     let after_v1 = store.count()?;
 
-    // Version 2: re-grade a handful of frames (everything else is byte-identical).
+    // Version 2: re-grade a handful of frames (everything else is
+    // byte-identical).
     let v2 = commit_clip(&synthetic_frames(frames, &regraded), &codec, &store, 24)?;
     let after_v2 = store.count()?;
 

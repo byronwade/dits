@@ -138,9 +138,9 @@ impl VfsEntry {
         let mut result = Vec::new();
         let end = offset.saturating_add(size);
 
-        // Chunk references are stored in file-offset order. Skip directly to the
-        // first chunk whose end is after the requested offset instead of scanning
-        // from chunk zero on every range read.
+        // Chunk references are stored in file-offset order. Skip directly to
+        // the first chunk whose end is after the requested offset instead of
+        // scanning from chunk zero on every range read.
         let first = self
             .chunks
             .partition_point(|chunk| chunk.offset.saturating_add(chunk.size) <= offset);

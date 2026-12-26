@@ -11,13 +11,11 @@ use crate::{
 
 /// Mount a repository commit as a FUSE filesystem.
 pub fn mount(mount_point: &str, commit: Option<&str>, cache_mb: u64) -> Result<()> {
-    let repo = Repository::open(Path::new("."))?;
+    let repo = Repository::open_read_only(Path::new("."))?;
 
     // Resolve commit
     let commit_hash = match commit {
-        Some(ref_str) => repo
-            .resolve_ref(ref_str)?
-            .ok_or_else(|| anyhow::anyhow!("Cannot resolve: {}", ref_str))?,
+        Some(ref_str) => repo.find_revision(ref_str)?,
         None => repo
             .head()?
             .ok_or_else(|| anyhow::anyhow!("No HEAD commit. Create a commit first."))?,
@@ -31,16 +29,18 @@ pub fn mount(mount_point: &str, commit: Option<&str>, cache_mb: u64) -> Result<(
 
     // Configure cache
     let cache_config = CacheConfig {
-        l1_max_bytes: cache_mb * 1024 * 1024,
+        l1_max_bytes: cache_mb
+            .checked_mul(1 << 20)
+            .ok_or_else(|| anyhow::anyhow!("invalid cache size"))?,
         l2_path: repo.dits_dir().join("cache"),
         ..Default::default()
     };
 
     // Mount (blocks until unmounted)
     let mount_path = Path::new(mount_point);
-    let object_store = Arc::new(repo.into_object_store());
+    let repository = Arc::new(repo);
 
-    fuse_mount(&manifest, object_store, mount_path, cache_config)?;
+    fuse_mount(&manifest, repository, mount_path, cache_config)?;
 
     println!("Unmounted.");
     Ok(())

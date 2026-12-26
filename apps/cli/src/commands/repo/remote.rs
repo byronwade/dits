@@ -42,7 +42,7 @@ pub fn remote_add(name: &str, url: &str) -> Result<()> {
         }
     }
 
-    let remote = Remote::new(name, url);
+    let remote = Remote::new(name, resolve_url(url)?);
     store
         .add(remote)
         .context(format!("Failed to add remote '{}'", name))?;
@@ -104,12 +104,12 @@ pub fn remote_set_url(name: &str, url: &str, push: bool) -> Result<()> {
         let remote = store
             .get_mut(name)
             .ok_or_else(|| anyhow::anyhow!("Remote '{}' not found", name))?;
-        remote.push_url = Some(url.to_string());
+        remote.push_url = Some(resolve_url(url)?);
         store.save()?;
         println!("Updated push URL for '{}' to: {}", name, url);
     } else {
         store
-            .set_url(name, url)
+            .set_url(name, &resolve_url(url)?)
             .context(format!("Failed to set URL for remote '{}'", name))?;
         println!("Updated URL for '{}' to: {}", name, url);
     }
@@ -157,27 +157,23 @@ pub fn remote(
     }
 }
 
-/// Find the .dits directory.
+/// A linked working tree stores shared remotes in the common directory.
 fn find_dits_dir() -> Result<std::path::PathBuf> {
-    let current = std::env::current_dir()?;
-
-    let dits_dir = current.join(".dits");
-    if dits_dir.exists() {
-        return Ok(dits_dir);
-    }
-
-    // Search parent directories
-    let mut dir = current.as_path();
-    while let Some(parent) = dir.parent() {
-        let dits = parent.join(".dits");
-        if dits.exists() {
-            return Ok(dits);
-        }
-        dir = parent;
-    }
-
-    bail!("Not a dits repository (or any parent up to mount point)")
+    Ok(crate::store::Repository::open_read_only(std::path::Path::new("."))?
+        .dits_dir()
+        .to_owned())
 }
 
-#[cfg(test)]
-mod tests {}
+fn resolve_url(url: &str) -> Result<String> {
+    if let RemoteType::Local(path) = RemoteType::parse(url) {
+        anyhow::ensure!(!url.trim().is_empty(), "empty path");
+        let absolute = std::path::absolute(path)?;
+        return Ok(absolute
+            .canonicalize()
+            .unwrap_or(absolute)
+            .to_str()
+            .context("remote path is not UTF-8")?
+            .to_string());
+    }
+    Ok(url.to_string())
+}

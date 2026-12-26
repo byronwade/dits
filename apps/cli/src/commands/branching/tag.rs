@@ -1,27 +1,24 @@
 //! Tag management commands.
 
-use std::path::Path;
-
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use console::style;
 
-use crate::store::Repository;
+use crate::{commands::workspace::Workspace, store::Repository};
 
 /// How to sort tags when listing.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
 pub enum TagSort {
-    /// Sort alphabetically by name
+    /// Alphabetically by name
     Name,
-    /// Sort by creation date (newest first)
-    CreatedAt,
-    /// Sort by semantic version (v1.0.0, v1.1.0, v1.10.0, v2.0.0, etc.)
+    /// By the date of the tagged commit, newest first
+    Created,
+    /// By semantic version (v1.0.0, v1.1.0, v1.10.0, v2.0.0, etc.)
     Version,
 }
 
 /// List, create, or delete tags.
 pub fn tag(name: Option<&str>, commit: Option<&str>, delete: bool, sort: TagSort) -> Result<()> {
-    let repo = Repository::open(Path::new("."))
-        .context("Not a Dits repository (or any parent directory)")?;
+    let repo = Workspace::open()?.repo;
 
     if let Some(tag_name) = name {
         if delete {
@@ -53,10 +50,19 @@ fn list_tags(repo: &Repository, sort: TagSort) -> Result<()> {
         TagSort::Name => {
             // Already sorted alphabetically by list_tags()
         },
-        TagSort::CreatedAt => {
-            // For now, fall back to name sorting since we don't have creation
-            // timestamps in the basic refs TODO: This would need to
-            // be implemented with proper tag metadata storage
+        TagSort::Created => {
+            // A tag is only a name for a commit, so the commit supplies the
+            // date.
+            let mut dated = Vec::with_capacity(tags.len());
+            for tag in tags {
+                let hash = repo
+                    .refs()
+                    .get_tag(&tag)?
+                    .context("the tag just disappeared")?;
+                dated.push((repo.load_commit(&hash)?.timestamp, tag));
+            }
+            dated.sort_by_key(|(date, _)| std::cmp::Reverse(*date));
+            tags = dated.into_iter().map(|(_, tag)| tag).collect();
         },
         TagSort::Version => {
             tags.sort_by(|a, b| compare_semantic_versions(a, b));
@@ -73,20 +79,11 @@ fn list_tags(repo: &Repository, sort: TagSort) -> Result<()> {
 /// Create a new tag at a specific commit (or HEAD).
 fn create_tag(repo: &Repository, name: &str, commit_ref: Option<&str>) -> Result<()> {
     // Resolve target commit
-    let target_hash = if let Some(ref_str) = commit_ref {
-        repo.resolve_ref_or_prefix(ref_str)?
-            .with_context(|| format!("Could not resolve '{}' to a commit", ref_str))?
-    } else {
-        repo.head()?.context("No commits yet - cannot create tag")?
+    let target_hash = match commit_ref {
+        Some(commit) => repo.find_revision(commit)?,
+        None => repo.head()?.context("No commits yet - cannot create tag")?,
     };
-
-    // Check if tag already exists
-    if repo.refs().get_tag(name)?.is_some() {
-        anyhow::bail!("Tag '{}' already exists", name);
-    }
-
-    // Create the tag
-    repo.refs().set_tag(name, &target_hash)?;
+    repo.create_tag(name, &target_hash)?;
 
     println!(
         "{} Created tag '{}' at {}",
@@ -100,15 +97,16 @@ fn create_tag(repo: &Repository, name: &str, commit_ref: Option<&str>) -> Result
 
 /// Delete a tag.
 fn delete_tag(repo: &Repository, name: &str) -> Result<()> {
-    // Check if tag exists
-    if repo.refs().get_tag(name)?.is_none() {
-        println!("{} Tag '{}' not found", style("!").yellow().bold(), name);
-        return Ok(());
+    let target = repo.refs().get_tag(name)?;
+    match target.filter(|_| repo.refs().delete_tag(name).unwrap_or(false)) {
+        Some(target) => println!(
+            "{} Deleted tag '{}' (was {})",
+            style("✓").green().bold(),
+            style(name).cyan(),
+            style(target.short()).yellow()
+        ),
+        None => bail!("Tag '{name}' not found"),
     }
-
-    repo.refs().delete_tag(name)?;
-
-    println!("{} Deleted tag '{}'", style("✓").green().bold(), style(name).cyan());
 
     Ok(())
 }

@@ -23,6 +23,9 @@ pub enum ParseError {
     #[error("Invalid atom size at offset {offset}: size={size}")]
     InvalidAtomSize { offset: u64, size: u64 },
 
+    #[error("MP4 metadata nesting or atom count exceeds the supported limit")]
+    StructureLimit,
+
     #[error("File too small to be valid MP4")]
     FileTooSmall,
 
@@ -89,7 +92,8 @@ impl Mp4Parser {
         }
 
         // Parse all top-level atoms
-        let atoms = Self::parse_atoms(&mut file, 0, file_size)?;
+        let mut remaining = 262_144;
+        let atoms = Self::parse_atoms(&mut file, 0, file_size, 0, &mut remaining)?;
 
         // Find required atoms
         let ftyp = atoms
@@ -134,19 +138,28 @@ impl Mp4Parser {
     }
 
     /// Parse atoms within a range of the file.
-    fn parse_atoms(file: &mut File, start: u64, end: u64) -> Result<Vec<Atom>, ParseError> {
+    fn parse_atoms(
+        file: &mut File,
+        start: u64,
+        end: u64,
+        depth: u32,
+        remaining: &mut usize,
+    ) -> Result<Vec<Atom>, ParseError> {
+        if depth > 32 {
+            return Err(ParseError::StructureLimit);
+        }
         let mut atoms = Vec::new();
         let mut pos = start;
 
         file.seek(SeekFrom::Start(pos))?;
 
         while pos < end {
+            *remaining = remaining.checked_sub(1).ok_or(ParseError::StructureLimit)?;
+            if end - pos < 8 {
+                return Err(ParseError::InvalidAtomSize { offset: pos, size: end - pos });
+            }
             // Read atom header (size + type)
-            let size = match file.read_u32::<BigEndian>() {
-                Ok(s) => s as u64,
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e.into()),
-            };
+            let size = u64::from(file.read_u32::<BigEndian>()?);
 
             let mut tag = [0u8; 4];
             file.read_exact(&mut tag)?;
@@ -163,7 +176,7 @@ impl Mp4Parser {
             };
 
             // Validate size
-            if actual_size < header_size as u64 || pos + actual_size > end {
+            if actual_size < header_size as u64 || actual_size > end - pos {
                 return Err(ParseError::InvalidAtomSize { offset: pos, size: actual_size });
             }
 
@@ -175,7 +188,8 @@ impl Mp4Parser {
                 let children_start = pos + header_size as u64;
                 let children_end = pos + actual_size;
                 file.seek(SeekFrom::Start(children_start))?;
-                atom.children = Self::parse_atoms(file, children_start, children_end)?;
+                atom.children =
+                    Self::parse_atoms(file, children_start, children_end, depth + 1, remaining)?;
             }
 
             // Move to next atom
@@ -199,13 +213,26 @@ impl Mp4Parser {
         // Find all stco atoms
         let stco_atoms = moov.find_all(AtomType::Stco);
         for stco in stco_atoms {
-            // stco format: version(1) + flags(3) + entry_count(4) + entries(4*n)
+            // stco format: version(1) + flags(3) + entry_count(4) +
+            // entries(4*n)
+            if stco.data_length < 8 {
+                return Err(ParseError::InvalidAtomSize {
+                    offset: stco.start,
+                    size:   stco.length,
+                });
+            }
             file.seek(SeekFrom::Start(stco.data_start))?;
             let _version = file.read_u8()?;
             let mut flags = [0u8; 3];
             file.read_exact(&mut flags)?;
             let entry_count = file.read_u32::<BigEndian>()?;
 
+            if 8 + u64::from(entry_count) * 4 > stco.data_length {
+                return Err(ParseError::InvalidAtomSize {
+                    offset: stco.start,
+                    size:   stco.length,
+                });
+            }
             stco_locations.push(StcoLocation {
                 data_offset: stco.data_start + 8, // After version/flags/count
                 entry_count,
@@ -215,13 +242,26 @@ impl Mp4Parser {
         // Find all co64 atoms
         let co64_atoms = moov.find_all(AtomType::Co64);
         for co64 in co64_atoms {
-            // co64 format: version(1) + flags(3) + entry_count(4) + entries(8*n)
+            // co64 format: version(1) + flags(3) + entry_count(4) +
+            // entries(8*n)
+            if co64.data_length < 8 {
+                return Err(ParseError::InvalidAtomSize {
+                    offset: co64.start,
+                    size:   co64.length,
+                });
+            }
             file.seek(SeekFrom::Start(co64.data_start))?;
             let _version = file.read_u8()?;
             let mut flags = [0u8; 3];
             file.read_exact(&mut flags)?;
             let entry_count = file.read_u32::<BigEndian>()?;
 
+            if 8 + u64::from(entry_count) * 8 > co64.data_length {
+                return Err(ParseError::InvalidAtomSize {
+                    offset: co64.start,
+                    size:   co64.length,
+                });
+            }
             co64_locations.push(Co64Location {
                 data_offset: co64.data_start + 8, // After version/flags/count
                 entry_count,
