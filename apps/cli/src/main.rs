@@ -43,6 +43,9 @@ enum Commands {
         path: String,
     },
 
+    /// Capture a known-length stream from stdin on a new branch
+    Capture(commands::capture::CaptureArgs),
+
     /// Record an exact raw transform, trim, loop or byte splice on a new branch
     Edit(commands::media_edit::EditArgs),
 
@@ -1136,6 +1139,7 @@ async fn main() {
     let command_name = match &cli.command {
         Commands::Init { .. } => "init",
         Commands::Add { .. } => "add",
+        Commands::Capture(_) => "capture",
         Commands::Edit(_) => "edit",
         Commands::Cat(_) => "cat",
         Commands::View(_) => "view",
@@ -1240,6 +1244,7 @@ async fn main() {
     let result: anyhow::Result<()> = match cli.command {
         Commands::Init { path } => commands::init(&path),
         Commands::Add { files } => commands::add(&files),
+        Commands::Capture(args) => commands::capture::capture(args),
         Commands::Edit(args) => commands::media_edit::edit(args),
         Commands::Cat(args) => commands::media_edit::cat(args),
         Commands::View(args) => commands::view::view(args).await,

@@ -9,6 +9,7 @@
 //! Files are routed to the appropriate engine based on `StorageStrategy`.
 
 mod atomic;
+mod capture;
 mod clean;
 mod delta;
 mod extents;
@@ -45,6 +46,7 @@ mod worktree;
 
 pub use atomic::is_temporary_name;
 pub(crate) use atomic::replace_file;
+pub use capture::Capture;
 pub use clean::{CleanOptions, CleanResult};
 // Phase 3.6: Git text engine for hybrid storage
 #[allow(unused_imports)]

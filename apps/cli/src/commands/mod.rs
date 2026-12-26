@@ -14,6 +14,7 @@ mod workspace;
 pub mod bisect;
 pub mod blame;
 pub mod cache_stats;
+pub mod capture;
 pub mod describe;
 pub mod facr;
 pub mod facr_demo;

@@ -399,12 +399,15 @@ impl Repository {
 
     /// Nested checkout during a linked-tree operation must keep the
     /// repository-wide guard already held by the registering handle.
-    pub(super) fn linked_while_locked(&self,path:&Path)->Result<Self,RepoError>{
-        let mut linked=Self::open_read_only(path)?;
-        if linked.dits_dir()!=self.dits_dir(){
-            return Err(RepoError::BrokenWorktree{path:path.to_path_buf(),reason:"linked to another repository".into()});
+    pub(super) fn linked_while_locked(&self, path: &Path) -> Result<Self, RepoError> {
+        let mut linked = Self::open_read_only(path)?;
+        if linked.dits_dir() != self.dits_dir() {
+            return Err(RepoError::BrokenWorktree {
+                path:   path.to_path_buf(),
+                reason: "linked to another repository".into(),
+            });
         }
-        linked.lock_slot=Arc::clone(&self.lock_slot);
+        linked.lock_slot = Arc::clone(&self.lock_slot);
         Ok(linked)
     }
 

@@ -3,6 +3,7 @@
 //! first persistent write happens only after the candidate wins.
 
 use std::{
+    collections::HashSet,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -12,7 +13,8 @@ use dits_core::{
     assemble::{infer, Assembly, SEARCH_LIMIT},
     predict::{choose, Corrections, OffsetFit},
     recipe::{
-        Block, Edit, Patch, Recipe, Transform, MAX_BLOCKS, MAX_DEPTH, MAX_LITERAL, MAX_LOGICAL,
+        Block, Edit, Patch, Recipe, Transform, MAX_BLOCKS, MAX_BLOCK_SIZE, MAX_DEPTH, MAX_LITERAL,
+        MAX_LOGICAL,
     },
 };
 
@@ -288,19 +290,39 @@ impl Repository {
         }
         let mut file = File::open(full)?;
         let mut input = super::extents::Extents::new(&mut file)?;
-        let mut hasher = Hasher::new();
-        let mut blocks: Vec<Block> = Vec::new();
-        let mut remaining = size;
         let width = if size <= WINDOW as u64 * MAX_BLOCKS as u64 {
             WINDOW
         } else {
             16 << 20
         };
+        self.read_blocks(path, size, width, result, |buffer| input.read_exact(buffer))
+    }
+
+    pub(super) fn read_blocks(
+        &self,
+        path: &str,
+        size: u64,
+        width: usize,
+        result: &mut AddResult,
+        mut read: impl FnMut(&mut [u8]) -> std::io::Result<()>,
+    ) -> Result<ManifestEntry, RepoError> {
+        if !(1..=MAX_LOGICAL).contains(&size)
+            || !(1..=MAX_BLOCK_SIZE as usize).contains(&width)
+            || size.div_ceil(width as u64) > MAX_BLOCKS as u64
+        {
+            return Err(invalid(
+                "expected 1 to 1,048,576 blocks of at most 16 MiB, up to 16 TiB total",
+            ));
+        }
+        let mut hasher = Hasher::new();
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut remaining = size;
+        let mut seen = HashSet::new();
         let mut current = vec![0; width];
         let mut previous = Vec::new();
         while remaining > 0 {
             current.resize(remaining.min(width as u64) as usize, 0);
-            input.read_exact(&mut current)?;
+            read(&mut current)?;
             hasher.update(&current);
             let n = current.len() as u64;
             remaining -= n;
@@ -311,7 +333,9 @@ impl Repository {
                 continue;
             }
             let chunk = Chunk::new(current);
-            if self.objects().store_chunk(&chunk)? {
+            // A duplicate unit already written in this pass needs no
+            // second store. Persisted replay below still checks its bytes.
+            if seen.insert(chunk.hash) && self.objects().store_chunk(&chunk)? {
                 result.new_bytes += n;
                 result.new_chunks += 1;
             } else {

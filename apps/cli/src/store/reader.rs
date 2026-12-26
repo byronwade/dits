@@ -6,6 +6,7 @@
 //! the same description of where the bytes come from.
 
 use std::{
+    collections::{HashMap, HashSet},
     io::{self, Read, Seek, SeekFrom},
     sync::{Arc, OnceLock},
 };
@@ -21,6 +22,39 @@ use super::{
 };
 use crate::core::{Hash, Hasher, ManifestEntry};
 
+/// Bounded reuse across nonadjacent blocks, for panel footage and
+/// recurring tiles. Each opened map has its own verified immutable bytes.
+/// Size and entry limits also apply to adversarial or tiny block lists.
+#[derive(Debug)]
+struct BlockCache(HashMap<(Hash, u64), OnceLock<Arc<[u8]>>>);
+
+impl BlockCache {
+    fn select(blocks: &[Block]) -> Option<Arc<Self>> {
+        const MAX_ITEMS: usize = 2048;
+        const CAPACITY: u64 = 96 << 20;
+        if blocks.len() < 2 {
+            return None;
+        }
+        let mut budget = CAPACITY;
+        let mut counts = HashMap::<(Hash, u64), u32>::new();
+        for block in blocks {
+            let key = (block.hash, u64::from(block.size));
+            if let Some(count) = counts.get_mut(&key) {
+                *count += 1;
+            } else if counts.len() < MAX_ITEMS && u64::from(block.size) <= budget {
+                counts.insert(key, 1);
+                budget -= u64::from(block.size);
+            }
+        }
+        let selected = counts
+            .into_iter()
+            .filter(|(_, n)| *n > 1)
+            .map(|(hash, _)| (hash, OnceLock::new()))
+            .collect::<HashMap<_, _>>();
+        (!selected.is_empty()).then(|| Arc::new(Self(selected)))
+    }
+}
+
 /// Where each byte of a recorded file comes from.
 ///
 /// It is independent of the repository it was made by, so that it can be kept
@@ -28,6 +62,7 @@ use crate::core::{Hash, Hasher, ManifestEntry};
 #[derive(Clone, Debug, Default)]
 pub struct ContentMap {
     parts:    Vec<Part>,
+    hot:      Option<Arc<BlockCache>>,
     repeated: Option<Arc<Repeated>>,
     layer:    Option<Arc<Layer>>,
     assembly: Option<Arc<ContentMap>>,
@@ -67,7 +102,7 @@ impl ContentMap {
             .map(|b| {
                 Arc::new(Repeated { hash: b.hash, unit: u64::from(b.size), data: OnceLock::new() })
             });
-        let mut map = Self { repeated, ..Self::default() };
+        let mut map = Self { repeated, hot: BlockCache::select(&blocks), ..Self::default() };
         for b in blocks {
             map.push(
                 u64::from(b.size) * u64::from(b.count),
@@ -141,8 +176,17 @@ impl ContentMap {
         if let Some(base) = &self.assembly {
             return base.check_available(objects);
         }
+        let mut checked = HashSet::new();
         for part in &self.parts {
-            if let Source::Chunk(hash, _) = part.source {
+            if let Source::Chunk(hash, unit) = part.source {
+                if self
+                    .hot
+                    .as_ref()
+                    .is_some_and(|ids| ids.0.contains_key(&(hash, unit)))
+                    && !checked.insert(hash)
+                {
+                    continue;
+                }
                 if !objects.has_chunk(&hash) {
                     return Err(ObjectError::NotFound(hash.to_hex()).into());
                 }
@@ -175,13 +219,13 @@ impl ContentMap {
             let Source::Chunk(id, unit) = part.source else {
                 return Err(invalid("expected a block"));
             };
-            let chunk = objects.load_chunk(&id)?;
-            if chunk.data.len() as u64 != unit || unit == 0 || !part.size.is_multiple_of(unit) {
+            let data = self.load_unit(objects, &id, unit)?;
+            if unit == 0 || !part.size.is_multiple_of(unit) {
                 return Err(invalid("incorrect block length"));
             }
             for _ in 0..part.size / unit {
-                hash.update(&chunk.data);
-                sink.append(&chunk.data)?;
+                hash.update(&data);
+                sink.append(&data)?;
             }
         }
         Ok(Some(hash.finalize()))
@@ -291,6 +335,41 @@ impl ContentMap {
         Ok(())
     }
 
+    fn load_unit(
+        &self,
+        objects: &ObjectStore,
+        hash: &Hash,
+        unit: u64,
+    ) -> Result<Arc<[u8]>, ObjectError> {
+        let cache = self
+            .hot
+            .as_ref()
+            .and_then(|hot| hot.0.get(&(*hash, unit)))
+            .or_else(|| {
+                self.repeated
+                    .as_ref()
+                    .filter(|c| c.hash == *hash && c.unit == unit)
+                    .map(|c| &c.data)
+            });
+        let data = if let Some(data) = cache.and_then(OnceLock::get) {
+            data.clone()
+        } else {
+            let bytes: Arc<[u8]> = objects.load_chunk(hash)?.data.into();
+            // An incorrect size must never populate the cache.
+            if let Some(cache) = cache.filter(|_| bytes.len() as u64 == unit) {
+                let _ = cache.set(bytes.clone());
+            }
+            bytes
+        };
+        if unit == 0 || data.len() as u64 != unit {
+            return Err(ObjectError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incorrect stored block length",
+            )));
+        }
+        Ok(data)
+    }
+
     /// The stored bytes around `offset`, or `None` at the end of the file.
     fn bytes_at(
         &self,
@@ -317,20 +396,7 @@ impl ContentMap {
                 )))
             },
             Source::Literal(data) => (data.clone(), part.size),
-            Source::Chunk(hash, unit) => {
-                let cache = self.repeated.as_ref().filter(|c| c.hash == *hash);
-                let data = match cache.and_then(|c| c.data.get()) {
-                    Some(bytes) => bytes.clone(),
-                    None => {
-                        let bytes: Arc<[u8]> = objects.load_chunk(hash)?.data.into();
-                        if let Some(cache) = cache {
-                            let _ = cache.data.set(bytes.clone());
-                        }
-                        bytes
-                    },
-                };
-                (data, *unit)
-            },
+            Source::Chunk(hash, unit) => (self.load_unit(objects, hash, *unit)?, *unit),
         };
         if data.len() as u64 != unit || unit == 0 {
             return Err(ObjectError::Io(io::Error::new(
