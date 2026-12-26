@@ -24,8 +24,8 @@ from simulate import inspect, inventory
 
 
 @contextmanager
-def view(peer, binary, source, name=NAME):
-    with subprocess.Popen([binary, "view", name, "-s", source], cwd=peer, stdout=subprocess.PIPE,
+def view(peer, binary, source, name=NAME, *flags):
+    with subprocess.Popen([binary, "view", name, "-s", source, *flags], cwd=peer, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, stdin=subprocess.DEVNULL) as proc:
         try:
             parsed = urlsplit(proc.stdout.readline().decode().strip())

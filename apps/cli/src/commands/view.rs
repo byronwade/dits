@@ -1,6 +1,8 @@
 //! A seekable, read-only localhost view over one pinned file. Never serve
 //! directory listings, repository objects, other revisions or received code.
 
+mod linear;
+
 use std::{
     io::{self, Write},
     sync::Arc,
@@ -28,32 +30,51 @@ use crate::{
 #[derive(Debug, Args)]
 pub struct ViewArgs {
     /// File in the selected revision
-    file:   String,
+    file:        String,
     /// Source branch, commit or tag
     #[arg(short, long, default_value = "HEAD")]
-    source: String,
+    source:      String,
     /// Expose a window starting at this source byte as a separate resource
     #[arg(long, default_value_t = 0)]
-    offset: u64,
+    offset:      u64,
     /// Length of the exposed window (default through EOF)
     #[arg(long)]
-    length: Option<u64>,
+    length:      Option<u64>,
     /// Wrap progressive raw frames as seekable YUV4MPEG2 (e.g. yuv422p or
     /// gray8)
     #[arg(long, requires_all=["width","height","fps"], value_name="LAYOUT")]
-    y4m:    Option<String>,
+    y4m:         Option<String>,
+    /// Reorder shared HEVC MP4 packets for forward playback. Derived bytes.
+    #[arg(long,conflicts_with_all=["offset","length","y4m"])]
+    linear_hevc: bool,
     /// Frame width in pixels
     #[arg(long, requires = "y4m")]
-    width:  Option<u32>,
+    width:       Option<u32>,
     /// Frame height in pixels
     #[arg(long, requires = "y4m")]
-    height: Option<u32>,
+    height:      Option<u32>,
     /// Frame rate as NUM:DEN, e.g. 25:1 or 24000:1001
     #[arg(long, requires = "y4m")]
-    fps:    Option<String>,
+    fps:         Option<String>,
     /// Local TCP port. The default asks the OS for a free port
     #[arg(short, long, default_value_t = 0)]
-    port:   u16,
+    port:        u16,
+}
+
+enum Layout {
+    Original,
+    Y4m(Y4m),
+    Linear(linear::Linear),
+}
+
+impl Layout {
+    fn size(&self, size: u64) -> u64 {
+        match self {
+            Self::Original => size,
+            Self::Y4m(y) => y.size(),
+            Self::Linear(l) => l.layout.size(),
+        }
+    }
 }
 
 struct FileView {
@@ -63,7 +84,7 @@ struct FileView {
     base:     u64,
     size:     u64,
     kind:     &'static str,
-    envelope: Option<Y4m>,
+    layout:   Layout,
     full:     bool,
     permits:  Arc<Semaphore>,
 }
@@ -141,7 +162,27 @@ impl Cursor {
             }
             Ok(())
         };
-        if let Some(layout) = &self.view.envelope {
+        if let Layout::Linear(linear) = &self.view.layout {
+            let span = linear
+                .layout
+                .input(self.position, n)
+                .map_err(io::Error::other)?;
+            let mut raw = vec![0; (span.end - span.start) as usize];
+            read(span.start, &mut raw)?;
+            if let Some(digest) = &mut self.digest {
+                if self.position == 0 {
+                    digest.update(&linear.leading);
+                }
+                digest.update(&raw);
+                if self.position + n as u64 == self.end {
+                    digest.update(&linear.trailing);
+                }
+            }
+            linear
+                .layout
+                .fill(self.position, &raw, &mut bytes)
+                .map_err(io::Error::other)?;
+        } else if let Layout::Y4m(layout) = &self.view.layout {
             let span = layout.input(self.position, n).map_err(io::Error::other)?;
             let mut raw = vec![0; (span.end - span.start) as usize];
             read(span.start, &mut raw)?;
@@ -179,7 +220,9 @@ async fn get_file(
 ) -> Result<Response<Body>, StatusCode> {
     let size = view.size;
     let full = view.full;
-    let tag = if let Some(layout) = &view.envelope {
+    let tag = if let Layout::Linear(_) = &view.layout {
+        format!("\"{}-linear-hevc-v1-{size}\"", view.expected)
+    } else if let Layout::Y4m(layout) = &view.layout {
         format!(
             "\"{}-{}-{}-y4m-{}\"",
             view.expected,
@@ -263,14 +306,14 @@ pub async fn view(args: ViewArgs) -> Result<()> {
     let window = args
         .length
         .unwrap_or_else(|| entry.size.saturating_sub(args.offset));
-    let envelope = match &args.y4m {
+    let layout = match &args.y4m {
         Some(name) => {
             let (n, d) = args
                 .fps
                 .as_deref()
                 .and_then(|s| s.split_once(':'))
                 .context("Y4M requires --fps NUM:DEN")?;
-            Some(
+            Layout::Y4m(
                 Y4m::new(
                     name,
                     args.width.context("missing --width")?,
@@ -281,11 +324,12 @@ pub async fn view(args: ViewArgs) -> Result<()> {
                 .map_err(anyhow::Error::msg)?,
             )
         },
-        None => None,
+        None if args.linear_hevc => Layout::Linear(linear::Linear::new(&repo, &entry)?),
+        None => Layout::Original,
     };
-    let delivered = envelope.as_ref().map_or(window, Y4m::size);
+    let delivered = layout.size(window);
     let (socket, router, url) =
-        bind_view(Arc::new(repo), &entry, args.port, args.offset, args.length, envelope).await?;
+        bind_view(Arc::new(repo), &entry, args.port, args.offset, args.length, layout).await?;
     println!("{url}");
     io::stdout().flush()?;
     eprintln!(
@@ -304,7 +348,7 @@ pub(super) async fn bind(
     base: u64,
     length: Option<u64>,
 ) -> Result<(tokio::net::TcpListener, Router, String)> {
-    bind_view(repo, entry, port, base, length, None).await
+    bind_view(repo, entry, port, base, length, Layout::Original).await
 }
 
 async fn bind_view(
@@ -313,7 +357,7 @@ async fn bind_view(
     port: u16,
     base: u64,
     length: Option<u64>,
-    envelope: Option<Y4m>,
+    layout: Layout,
 ) -> Result<(tokio::net::TcpListener, Router, String)> {
     let path = &entry.path;
     let map = repo.content_map(entry)?;
@@ -326,18 +370,21 @@ async fn bind_view(
     if map.size() == 0 && entry.content_hash != Hasher::hash(&[]) {
         anyhow::bail!("invalid empty file");
     }
-    let y4m = envelope.is_some();
+    let y4m = matches!(&layout, Layout::Y4m(_));
+    let linear = matches!(&layout, Layout::Linear(_));
     let full = size == map.size();
     let view = Arc::new(FileView {
         repo,
         map,
         expected: entry.content_hash,
         base,
-        size: envelope.as_ref().map_or(size, Y4m::size),
+        size: layout.size(size),
         full,
-        envelope,
+        layout,
         kind: if y4m {
             "video/x-yuv4mpeg"
+        } else if linear {
+            "video/mp4"
         } else {
             content_type(path)
         },
@@ -352,7 +399,13 @@ async fn bind_view(
             !ext.is_empty() && ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
         })
         .unwrap_or("bin");
-    let extension = if y4m { "y4m" } else { extension };
+    let extension = if y4m {
+        "y4m"
+    } else if linear {
+        "mp4"
+    } else {
+        extension
+    };
     let route = format!("/{}/media.{extension}", uuid::Uuid::new_v4().simple());
     let router = Router::new().route(&route, get(get_file)).with_state(view);
     let socket = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;

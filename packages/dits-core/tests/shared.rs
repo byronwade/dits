@@ -81,3 +81,69 @@ fn reject_truncated_templates_and_bad_ranges() {
     assert!(shared::movie(&data, 44, &[], 33, true, 1).is_err());
     assert!(shared::movie(&data, 44, &[13], 33, true, 1).is_err());
 }
+
+#[test]
+fn sequential_projection_reads_each_source_byte_once_even_at_packet_boundaries() {
+    use dits_core::quantize::playback::Playback;
+    let source: Vec<_> = (0..37).map(|i| 14 + (i * 27) % 113).collect();
+    let data: Vec<_> = source
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &n)| vec![i as u8; n as usize])
+        .collect();
+    for intra in [true, false] {
+        let width = 51usize;
+        let slots = if intra { 1 } else { 12 };
+        let display: Vec<u8> = (0..slots * width).map(|i| (i * 53) as u8).collect();
+        let at = 10_000_000_000u64;
+        let length = (data.len() + display.len()) as u64;
+        let moov = shared::movie(&template(), at, &source, width as u32, intra, 1).unwrap();
+        let play = Playback::new(&moov[8..], at, length, &display).unwrap();
+        assert!(Playback::new(&moov[8..], at, length, &display[1..]).is_err());
+        let mut expected = Vec::new();
+        for (i, &n) in source.iter().enumerate() {
+            expected.extend(vec![i as u8; n as usize]);
+            let phase = i % slots;
+            expected.extend(&display[phase * width..(phase + 1) * width]);
+        }
+        let mut complete = vec![0; play.size() as usize];
+        play.fill(0, &data, &mut complete).unwrap();
+        let start = complete.len() - expected.len();
+        assert_eq!(&complete[start..], expected);
+        assert_eq!(&complete[4..8], b"ftyp");
+        assert_eq!(&complete[32..36], b"moov");
+        assert_eq!(&complete[start - 12..start - 8], b"mdat");
+        assert_eq!(
+            u64::from_be_bytes(complete[start - 8..start].try_into().unwrap()),
+            expected.len() as u64 + 16
+        );
+        let track = VideoTrack::prepared_hevc(
+            &complete[36..start - 16],
+            start as u64,
+            expected.len() as u64,
+        )
+        .unwrap();
+        assert!(track.shared.is_none());
+        assert_eq!(track.sizes.len(), 2 * source.len());
+        for step in [1, 2, 7, 33, 51, 100, 270, 1024, 16000] {
+            let mut offset = 0;
+            let mut cursor = at;
+            for window in complete.chunks(step) {
+                let span = play.input(offset, window.len()).unwrap();
+                assert_eq!(cursor, span.start);
+                let bytes = &data[(span.start - at) as usize..(span.end - at) as usize];
+                let mut out = vec![0; window.len()];
+                play.fill(offset, bytes, &mut out).unwrap();
+                assert_eq!(window, out);
+                offset += window.len() as u64;
+                cursor = span.end;
+            }
+            assert_eq!(cursor, at + data.len() as u64);
+            assert_eq!(offset, play.size());
+        }
+        assert!(play.input(u64::MAX, 2).is_err());
+        assert!(play.input(play.size(), 1).is_err());
+        assert!(play.fill(0, &data, &mut [0]).is_err());
+        play.fill(play.size(), &[], &mut []).unwrap();
+    }
+}

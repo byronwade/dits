@@ -245,3 +245,94 @@ async fn virtual_y4m_is_seekable_and_hashes_only_the_underlying_source() {
     assert!(invalid.stdout.is_empty());
     assert!(!root.join("sensor.y4m").exists());
 }
+
+#[tokio::test]
+async fn interleave_shared_packets_at_the_edge_of_http_ranges() {
+    use dits_core::quantize::{shared, VideoTrack};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = Repository::init(root).unwrap();
+    let source = hex::decode(
+        include_str!("../../../packages/dits-core/tests/shared-template.hex")
+            .lines()
+            .collect::<String>(),
+    )
+    .unwrap();
+    // Structural MP4 fixture. Opaque samples here exercise range mapping.
+    // The prepared-media suite tests the actual decoder separately.
+    let samples = vec![100_003u32; 23];
+    let display = vec![137u8; 131];
+    let mut payload: Vec<u8> = Vec::new();
+    let mut expected = Vec::new();
+    for (i, &n) in samples.iter().enumerate() {
+        let image = vec![i as u8; n as usize];
+        payload.extend(&image);
+        expected.extend(image);
+        expected.extend(&display);
+    }
+    payload.extend(&display);
+    let mut original = b"\0\0\0\x1cftypisom\0\0\x02\0isomiso2mp41".to_vec();
+    original.extend(((payload.len() + 8) as u32).to_be_bytes());
+    original.extend(b"mdat");
+    let moov = shared::movie(&source, original.len() as u64, &samples, 131, true, 1).unwrap();
+    original.extend(payload);
+    original.extend(moov);
+    fs::write(root.join("shared.mp4"), &original).unwrap();
+    repo.add("shared.mp4").unwrap();
+    repo.commit("shared").unwrap();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_dits"))
+            .current_dir(root)
+            .args(["view", "shared.mp4", "--linear-hevc"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let output = server.0.stdout.take().unwrap();
+    let address = tokio::task::spawn_blocking(move || BufReader::new(output).lines().next());
+    let url = tokio::time::timeout(Duration::from_secs(30), address)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let response = client.get(&url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .contains("linear-hevc"));
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");
+    let data = response.bytes().await.unwrap();
+    let start = data.len() - expected.len();
+    assert_eq!(&data[start..], expected);
+    let parsed =
+        VideoTrack::prepared_hevc(&data[36..start - 16], start as u64, expected.len() as u64)
+            .unwrap();
+    assert!(parsed.shared.is_none());
+    for off in [
+        0,
+        36,
+        start - 4,
+        start + 100002,
+        start + 100004,
+        start + 100133,
+        1_048_574,
+        data.len() - 33,
+    ] {
+        let response = client
+            .get(&url)
+            .header(header::RANGE, format!("bytes={off}-{}", off + 32))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.bytes().await.unwrap()[..], data[off..off + 33]);
+    }
+    assert_eq!(fs::read(root.join("shared.mp4")).unwrap(), original);
+}

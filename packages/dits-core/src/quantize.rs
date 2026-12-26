@@ -3,6 +3,7 @@
 //! parsing here checks table ownership and bounds, not entropy-coded data.
 //! The resulting recipe is codec-independent and uses integer arithmetic.
 
+pub mod playback;
 mod resize;
 pub mod shared;
 pub use resize::TableEdit;
