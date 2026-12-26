@@ -94,6 +94,10 @@ def stamp(work, file):
 
 def diagnostics(error, scratch):
     # No machine-specific temporary directories or view capabilities in artifacts.
+    if not str(error):
+        import traceback
+        location = traceback.extract_tb(error.__traceback__)[-1]
+        return f"{type(error).__name__} in {Path(location.filename).name}:{location.lineno} ({location.name})"
     return re.sub(r"/[^ ]*/tmp[a-z0-9_-]{8}/", "TEMP/",
                   str(error).replace(str(scratch), "RUN"))[:900]
 
@@ -189,7 +193,7 @@ def simulate(args):
     summary = folder / "summary.json"
     options = {"profile": args.profile, "seed": args.seed, "rounds": args.rounds, "categories": args.categories,
                "formats": args.formats, "gpu": args.gpu, "cases_per_group": args.limit}
-    if args.profile in ("dc", "weighted"):
+    if args.profile in ("dc", "dc-tables", "weighted"):
         options["public_camera_inputs"] = args.inputs is not None
     if args.profile == "recorded":
         options["stanford_research"] = args.stanford_research
@@ -220,7 +224,7 @@ def simulate(args):
             elif args.profile == "weighted":
                 from weighted_trials import weighted_catalog
                 groups = partial(weighted_catalog, inputs=args.inputs.resolve() if args.inputs else None)
-            elif args.profile == "dc":
+            elif args.profile in ("dc", "dc-tables"):
                 from prores import dc_catalog
                 groups = partial(dc_catalog, inputs=args.inputs.resolve() if args.inputs else None)
             elif args.profile == "framed":
@@ -300,7 +304,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path, help="new directory for JSON results only")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--binary-source", help="Git commit of the tested binary when different from the harness")
-    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices", "residuals", "lighting", "recorded", "framed", "dc", "weighted"], default="smoke")
+    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices", "residuals", "lighting", "recorded", "framed", "dc", "dc-tables", "weighted"], default="smoke")
     parser.add_argument("--categories", nargs="+", default=["video", "photo", "audio", "3d", "opaque"])
     parser.add_argument("--inputs", type=Path, help="verified public input directory for recorded, dc or weighted")
     parser.add_argument("--stanford-research", action="store_true", help="include Stanford Bunny in noncommercial research")
@@ -310,9 +314,9 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--limit", type=int, help="maximum number of variants per group")
     args = parser.parse_args()
-    if args.profile == "recorded" and (args.inputs is None or args.rounds != 1):
-        parser.error("recorded requires --inputs and one round per input")
-    if args.profile in ("dc", "weighted") and args.rounds != 1:
+    if args.profile in ("recorded", "dc-tables") and (args.inputs is None or args.rounds != 1):
+        parser.error("This profile requires --inputs and one round per input")
+    if args.profile in ("dc", "dc-tables", "weighted") and args.rounds != 1:
         parser.error("This profile uses one round per input")
     if args.rounds < 1 or (args.limit is not None and args.limit < 1):
         parser.error("rounds and limit must be positive")

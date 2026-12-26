@@ -3,6 +3,9 @@
 //! parsing here checks table ownership and bounds, not entropy-coded data.
 //! The resulting recipe is codec-independent and uses integer arithmetic.
 
+mod resize;
+pub use resize::TableEdit;
+
 use crate::{
     recipe::{Edit, Patch, Transform, MAX_BLOCKS},
     sites::Sites,
@@ -314,6 +317,7 @@ pub struct VideoTrack {
     /// A single uniform sample size has no array.
     pub size_table: Option<usize>,
     pub chunks: usize,
+    tables: resize::Tables,
 }
 
 pub type ProRes = VideoTrack;
@@ -421,7 +425,9 @@ impl VideoTrack {
         let mut per_chunk = 0;
         let mut pos = data_start;
         let mut sample = 0;
+        let mut first_sample = Vec::new();
         for (i, offset) in chunks.chunks_exact(step).enumerate() {
+            first_sample.push(sample);
             let recorded = if step == 4 {
                 u64::from(be32(offset, 0)?)
             } else {
@@ -461,6 +467,14 @@ impl VideoTrack {
             sizes,
             size_table: (common == 0).then(|| stsz.as_ptr() as usize - moov.as_ptr() as usize + 12),
             chunks: chunks.len() / step,
+            tables: resize::Tables::new(
+                moov,
+                [trak, mdia, minf, stbl, stsz],
+                first_sample,
+                chunks,
+                step == 8,
+                data_start,
+            )?,
         })
     }
 

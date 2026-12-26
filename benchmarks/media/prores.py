@@ -200,20 +200,44 @@ def render_frame(item, delta, mode):
     return bytes(data), counts
 
 
-def reassemble(data, start, frames):
-    # Fixtures have one self-contained chunk. ffprobe provides the packet
-    # offsets. Keep table tracks and all non-video atoms byte-for-byte except
-    # for lengths, for either moov placement.
+def reassemble(data, packets, frames):
+    # Only for the small, trusted, 32-bit FFmpeg MOV fixtures. Derive
+    # chunk membership independently from ffprobe packet positions.
+    start = packets[0][0]
     assert data[start-4:start] == b"mdat"
     old_size = int.from_bytes(data[start-8:start-4], "big")
     body = b"".join(frames)
     result = bytearray(data[:start-8]+(len(body)+8).to_bytes(4, "big")+b"mdat"+body+data[start-8+old_size:])
-    table = result.index(b"stsz")+8
-    number = len(frames)
-    assert struct.unpack_from(">II", result, table) == (0, number)
-    assert struct.unpack_from(">II", result, result.index(b"stco")+8) == (1, start)
-    for i, frame in enumerate(frames):
-        struct.pack_into(">I", result, table+8+4*i, len(frame))
+    moov = result.index(b"moov")
+    table = result.index(b"stsz", moov)+8
+    common, count = struct.unpack_from(">II", result, table)
+    assert count == len(frames)
+    sizes = [len(f) for f in frames]
+    if common:
+        assert all(n == common for _, n in packets)
+    compact = common and len(set(sizes)) == 1
+    growth = count*4 if common and not compact else 0
+    chunks = result.index(b"stco", moov)+8
+    number = struct.unpack_from(">I", result, chunks)[0]
+    offsets = [start+(growth if moov < start else 0)]
+    for size in sizes:
+        offsets.append(offsets[-1]+size)
+    membership = {at: i for i, (at, _) in enumerate(packets)}
+    for chunk in range(number):
+        field = chunks+4+4*chunk
+        old = struct.unpack_from(">I", result, field)[0]
+        struct.pack_into(">I", result, field, offsets[membership[old]])
+    if compact:
+        struct.pack_into(">I", result, table, sizes[0])
+    else:
+        if growth:
+            for tag in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsz"):
+                field = result.index(tag, moov)-4
+                struct.pack_into(">I", result, field, struct.unpack_from(">I", result, field)[0]+growth)
+            struct.pack_into(">I", result, table, 0)
+            result[table+8:table+8] = bytes(growth)
+        for i, size in enumerate(sizes):
+            struct.pack_into(">I", result, table+8+4*i, size)
     return bytes(result)
 
 
@@ -256,7 +280,7 @@ def prores_group(profile, shape, source, modes, deltas, fold, camera=None):
         for delta in deltas:
             for mode in modes:
                 results = [render_frame(item, delta, mode) for item in parsed]
-                after = reassemble(data, packets[0][0], [row[0] for row in results])
+                after = reassemble(data, packets, [row[0] for row in results])
                 if mode != "nearest":
                     assert len(after) == len(data)
                 measures = quality(buf, decoded(after, path, w, h, frames, pix), delta)
@@ -275,10 +299,14 @@ def dc_catalog(profile, seed, gpu, select, *, inputs):
     if inputs:
         cases += [(name, (320, 180, 3)) for name in ("Johnny", "FourPeople", "KristenAndSara")]
         cases.append(("FourPeople", (1280, 720, 2)))
+    if profile == "dc-tables":
+        assert inputs is not None
+        cases = [("FourPeople", (1280, 720, n)) for n in (2, 12)]
     modes = ("prefix", "plane", "frame", "nearest")
     for i, (name, shape) in enumerate(cases):
         for quality_id in range(4):
             tag = f"prores-{quality_id}/{name}"
             deltas = [68, -31] if shape[0] > 320 else [1, 17, 68, -31, -128]
-            yield "video", tag, shape, lambda q=quality_id: prores_group(
-                q, shape, name, modes, deltas, (i+q)%2, inputs if name != "testsrc2" else None)
+            policies = ("nearest",) if shape[2] == 12 else modes
+            yield "video", tag, shape, lambda q=quality_id, dims=shape, src=name, rules=policies, steps=deltas, idx=i: prores_group(
+                q, dims, src, rules, steps, (idx+q)%2, inputs if src != "testsrc2" else None)

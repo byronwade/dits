@@ -91,17 +91,18 @@ struct Report {
     commit:            Option<String>,
 }
 
-fn assemble(track: Track, run: Run, sizes: Vec<u8>, size: u64) -> Result<Vec<Piece>> {
-    // Edit in original source coordinates. Reuse all unrelated atoms.
-    // If lengths change, the sole video chunk still starts at the same
-    // absolute byte offset. Its sample length table may follow mdat.
+fn assemble(track: Track, run: Run, sizes: Vec<u32>, size: u64) -> Result<Vec<Piece>> {
+    // Keep all positions in original source coordinates. Table edits
+    // also account for moved chunks and, when necessary, a larger moov.
     let mut edits = Vec::new();
     if !sizes.is_empty() {
-        ensure!(
-            track.metadata.chunks == 1 && track.table > 0,
-            "resizing frames needs one contiguous MOV chunk and a variable stsz table"
-        );
-        edits.push((track.table, sizes.len() as u64, Piece::Literal(sizes)));
+        let metadata = track
+            .metadata
+            .resize(track.movie, track.wide_moov, &sizes)
+            .map_err(anyhow::Error::msg)?;
+        for edit in metadata {
+            edits.push((edit.at, edit.remove as u64, Piece::Literal(edit.data)));
+        }
         if run.output_len() != track.length {
             let field = if track.wide {
                 (run.output_len() + 16).to_be_bytes().to_vec()
@@ -123,7 +124,12 @@ fn assemble(track: Track, run: Run, sizes: Vec<u8>, size: u64) -> Result<Vec<Pie
         if at > pos {
             pieces.push(Piece::Copy { at: pos, length: at - pos })
         }
-        pieces.push(piece);
+        if let (Some(Piece::Literal(previous)), Piece::Literal(bytes)) = (pieces.last_mut(), &piece)
+        {
+            previous.extend(bytes);
+        } else {
+            pieces.push(piece);
+        }
         pos = at + len;
     }
     if pos < size {
@@ -184,7 +190,7 @@ fn plan(mut reader: EntryReader<'_>, args: &DcShiftArgs) -> Result<(Vec<Piece>, 
         }
         if matches!(args.policy, Fit::Nearest) {
             changes.push(frame.data.len() as i32 - len as i32);
-            sizes.extend((frame.data.len() as u32).to_be_bytes());
+            sizes.push(frame.data.len() as u32);
         } else {
             ensure!(input.len() == frame.data.len(), "DC shift violated frame size budget")
         }
@@ -215,8 +221,9 @@ fn plan(mut reader: EntryReader<'_>, args: &DcShiftArgs) -> Result<(Vec<Piece>, 
         changes,
     )
     .map_err(anyhow::Error::msg)?;
-    report.output_bytes = reader.size() - track.length + run.output_len();
-    Ok((assemble(track, run, sizes, reader.size())?, report))
+    let pieces = assemble(track, run, sizes, reader.size())?;
+    report.output_bytes = pieces.iter().map(Piece::size).sum();
+    Ok((pieces, report))
 }
 
 pub fn record(args: DcShiftArgs) -> Result<()> {

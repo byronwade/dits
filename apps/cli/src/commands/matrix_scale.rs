@@ -70,11 +70,13 @@ fn jpeg_table(mut reader: EntryReader<'_>, scale: &mut Scale) -> Result<()> {
 }
 
 pub(super) struct Track {
-    pub metadata: VideoTrack,
-    pub at:       u64,
-    pub length:   u64,
-    pub wide:     bool,
-    pub table:    u64,
+    pub metadata:  VideoTrack,
+    pub movie:     u64,
+    pub wide_moov: bool,
+    pub at:        u64,
+    pub length:    u64,
+    pub wide:      bool,
+    pub table:     u64,
 }
 
 pub(super) fn prores_track(reader: &mut EntryReader<'_>) -> Result<Track> {
@@ -104,7 +106,7 @@ pub(super) fn video_track(reader: &mut (impl Read + Seek), size: u64, hevc: bool
                 let mut data = vec![0; length as usize];
                 reader.seek(SeekFrom::Start(start))?;
                 reader.read_exact(&mut data)?;
-                moov = Some((start, data));
+                moov = Some((start, data, item.header == 16));
             },
             b"ftyp" if !ftyp && length >= 8 => ftyp = true,
             b"mdat" if mdat.is_none() && length != 0 => {
@@ -117,7 +119,7 @@ pub(super) fn video_track(reader: &mut (impl Read + Seek), size: u64, hevc: bool
     }
     ensure!(at == size && ftyp, "expected a complete QuickTime container");
     let (at, length, wide) = mdat.context("missing mdat")?;
-    let (begin, bytes) = moov.context("missing moov")?;
+    let (begin, bytes, wide_moov) = moov.context("missing moov")?;
     let metadata = if hevc {
         VideoTrack::prepared_hevc(&bytes, at, length)
     } else {
@@ -125,7 +127,7 @@ pub(super) fn video_track(reader: &mut (impl Read + Seek), size: u64, hevc: bool
     }
     .map_err(anyhow::Error::msg)?;
     let table = metadata.size_table.map_or(0, |pos| begin + pos as u64);
-    Ok(Track { metadata, at, length, wide, table })
+    Ok(Track { metadata, at, length, wide, table, movie: begin, wide_moov })
 }
 
 fn prores_tables(mut reader: EntryReader<'_>, scale: &mut Scale) -> Result<()> {

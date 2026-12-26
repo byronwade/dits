@@ -20,19 +20,30 @@ fn numbers(nums: &[u32]) -> Vec<u8> {
 }
 
 fn movie(co64: bool) -> Vec<u8> {
+    tables(co64, 32, [700, 531], false)
+}
+
+fn tables(co64: bool, at: u32, sizes: [u32; 2], uniform: bool) -> Vec<u8> {
     let mut entry = vec![0; 78];
     entry[7] = 1;
     entry[24..28].copy_from_slice(&[0, 160, 0, 96]);
     let stsd = [numbers(&[0, 1]), atom_bytes(b"apcn", &entry)].concat();
     let offsets = if co64 {
-        atom_bytes(b"co64", &numbers(&[0, 2, 0, 32, 0, 732]))
+        atom_bytes(b"co64", &numbers(&[0, 2, 0, at, 0, at + sizes[0]]))
     } else {
-        atom_bytes(b"stco", &numbers(&[0, 2, 32, 732]))
+        atom_bytes(b"stco", &numbers(&[0, 2, at, at + sizes[0]]))
     };
     let stbl = [
         atom_bytes(b"stsd", &stsd),
         atom_bytes(b"stsc", &numbers(&[0, 1, 1, 1, 1])),
-        atom_bytes(b"stsz", &numbers(&[0, 0, 2, 700, 531])),
+        atom_bytes(
+            b"stsz",
+            &if uniform {
+                numbers(&[0, sizes[0], 2])
+            } else {
+                numbers(&[0, 0, 2, sizes[0], sizes[1]])
+            },
+        ),
         offsets,
     ]
     .concat();
@@ -168,5 +179,63 @@ fn repeated_and_adaptive_matrices_choose_exact_deterministic_representations() {
             decoded.transform.apply((i * 257) as u64, part).unwrap();
         }
         assert!(data == expected);
+    }
+}
+#[test]
+fn repair_movie_sizes_and_offsets_even_when_a_uniform_table_must_grow() {
+    for co64 in [false, true] {
+        for wide in [false, true] {
+            for (media, origin) in [(32u32, 4096u64), (4096, 16)] {
+                for common in [false, true] {
+                    let old = [700; 2];
+                    let bytes = tables(co64, media, old, common);
+                    let track = ProRes::parse(&bytes, u64::from(media), 1400).unwrap();
+                    let wrap = |b: &[u8]| {
+                        if wide {
+                            [
+                                numbers(&[1]),
+                                b"moov".to_vec(),
+                                ((b.len() + 16) as u64).to_be_bytes().to_vec(),
+                                b.to_vec(),
+                            ]
+                            .concat()
+                        } else {
+                            atom_bytes(b"moov", b)
+                        }
+                    };
+                    assert!(track.resize(origin, wide, &[100]).is_err());
+                    assert!(track.resize(origin, wide, &[700, 0]).is_err());
+                    assert!(track.resize(origin, wide, &old).unwrap().is_empty());
+                    for (new, stays_common) in [
+                        ([701, 699], false),
+                        ([729, 739], false),
+                        ([727, 727], common),
+                    ] {
+                        let mut result = wrap(&bytes);
+                        let header = (result.len() - bytes.len()) as u64;
+                        let mut edits = track.resize(origin, wide, &new).unwrap();
+                        edits.sort_by_key(|item| std::cmp::Reverse(item.at));
+                        for edit in edits {
+                            let p = (edit.at + header - origin) as usize;
+                            result.splice(p..p + edit.remove, edit.data);
+                        }
+                        let extra = if common && !stays_common && origin < u64::from(media) {
+                            8
+                        } else {
+                            0
+                        };
+                        let expected = tables(co64, media + extra, new, stays_common);
+                        assert_eq!(result, wrap(&expected));
+                        let roundtrip = ProRes::parse(
+                            &result[header as usize..],
+                            u64::from(media + extra),
+                            u64::from(new[0] + new[1]),
+                        )
+                        .unwrap();
+                        assert_eq!(roundtrip.sizes, new);
+                    }
+                }
+            }
+        }
     }
 }

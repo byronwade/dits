@@ -16,6 +16,10 @@ fn numbers(items: &[u32]) -> Vec<u8> {
 }
 
 fn movie(first: &[u8], count: u32) -> Vec<u8> {
+    sample_movie(first, count, false)
+}
+
+fn sample_movie(first: &[u8], count: u32, compact: bool) -> Vec<u8> {
     let mut sample = vec![0; 156];
     sample[4..8].copy_from_slice(b"icpf");
     sample[9] = 148;
@@ -33,7 +37,11 @@ fn movie(first: &[u8], count: u32) -> Vec<u8> {
     let mut entry = vec![0; 78];
     entry[7] = 1;
     entry[24..28].copy_from_slice(&[0, 16, 0, 16]);
-    let sizes = [numbers(&[0, 0, count]), numbers(&vec![size; count as usize])].concat();
+    let sizes = if compact {
+        numbers(&[0, size, count])
+    } else {
+        [numbers(&[0, 0, count]), numbers(&vec![size; count as usize])].concat()
+    };
     let stbl = [
         atom(b"stsd", &[numbers(&[0, 1]), atom(b"apcn", &entry)].concat()),
         atom(b"stsc", &numbers(&[0, 1, 1, count, 1])),
@@ -113,4 +121,31 @@ fn fresh_branches_have_exact_seeks_correct_table_sizes_and_no_master_writes() {
     assert!(repo.find_revision("nested").is_err());
     assert!(fs::read(root.join(file)).unwrap() == original);
     assert_eq!(start, fs::read(root.join(".dits/index")).unwrap());
+}
+#[test]
+fn repeated_frames_can_retain_a_single_size_in_the_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = Repository::init(root).unwrap();
+    let file = "matching.mov";
+    let original = sample_movie(&[0x82, 0x30], 2, true);
+    fs::write(root.join(file), &original).unwrap();
+    repo.add(file).unwrap();
+    repo.commit("original").unwrap();
+    Command::cargo_bin("dits")
+        .unwrap()
+        .current_dir(root)
+        .args(["dc-shift", file, "--delta", "17", "--policy", "nearest", "-b", "result"])
+        .assert()
+        .success();
+    let entry = repo
+        .manifest_of(&repo.find_revision("result").unwrap())
+        .unwrap()
+        .remove(file)
+        .unwrap();
+    assert_eq!(
+        repo.reconstruct_entry_bytes(&entry).unwrap(),
+        sample_movie(&[0x13, 0x08, 0xc0], 2, true)
+    );
+    assert_eq!(fs::read(root.join(file)).unwrap(), original);
 }
