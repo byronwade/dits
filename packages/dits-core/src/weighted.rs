@@ -7,6 +7,7 @@
 //! Replay stores the literal controls, so it never invokes a codec.
 
 pub mod author;
+pub mod color;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -141,14 +142,24 @@ pub fn hidden(data: &[u8], size: u32, frame: u32) -> Result<()> {
     Ok(())
 }
 
+/// The low bit belongs to num_ref_idx_l0_active_minus1.
+pub fn has_color(data: &[u8]) -> Result<bool> {
+    match data.get(8) {
+        Some(0x5e) => Ok(true),
+        Some(0x5f) => Ok(false),
+        _ => Err("unexpected prediction list header"),
+    }
+}
+
 /// Verify the entire display template, except the picture index and
 /// control, against the first disposable picture. Return the old word.
-pub fn display(
+pub fn display<'a>(
     profile: Profile,
-    data: &[u8],
+    color: bool,
+    data: &'a [u8],
     frame: u32,
     template: Option<&[u8]>,
-) -> Result<[u8; 3]> {
+) -> Result<&'a [u8]> {
     nal(
         data,
         u32::try_from(data.len()).map_err(|_| "display sample too large")?,
@@ -159,13 +170,19 @@ pub fn display(
     } else {
         [0x81, 0x1c]
     };
-    if data[4..9] != [0, 1, 0xd4, 4 * t + 2, 0x5f] || data[12..14] != suffix {
+    let end = WITHIN as usize + if color { color::WIDTH } else { 3 };
+    if color != has_color(data)?
+        || (color && !profile.bypass)
+        || data[4..8] != [0, 1, 0xd4, 4 * t + 2]
+        || data.len() <= end + 2
+        || data[end..end + 2] != suffix
+    {
         return Err("unexpected display picture");
     }
     if let Some(first) = template {
-        if first.len() != data.len() || first[14..] != data[14..] {
+        if first.len() != data.len() || first[end + 2..] != data[end + 2..] {
             return Err("display entropy bytes differ from prepared template");
         }
     }
-    Ok([data[9], data[10], data[11]])
+    Ok(&data[WITHIN as usize..end])
 }

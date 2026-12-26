@@ -17,6 +17,7 @@ import traceback
 import blake3
 import numpy as np
 
+import affine
 from common import hardware, increase, run, save, short
 from network import endpoint, receive
 from public_inputs import verify_file
@@ -80,7 +81,7 @@ def command(n, lifts):
     return [x for i, v in enumerate(lifts) for x in ("--key", f"{i}:{v}")]
 
 
-def client_check(decoder, independent, path, input_path, dims, steps, expected_sha):
+def client_check(decoder, independent, path, input_path, dims, steps, expected_sha, evaluator=evaluate):
     w, h, depth, rate, n, name = dims
     out = path.parent/"frames.yuv"
     if independent:
@@ -103,7 +104,7 @@ def client_check(decoder, independent, path, input_path, dims, steps, expected_s
             assert len(data) == size, (decoder, i)
             sha.update(data)
             b3.update(data)
-            case = evaluate(ref, data, (w, h, depth, rate, 1, name), [steps[i]])[0]
+            case = evaluator(ref, data, (w, h, depth, rate, 1, name), [steps[i]])[0]
             measures.append(case)
         assert f.read(1) == b""
     out.unlink()
@@ -113,7 +114,7 @@ def client_check(decoder, independent, path, input_path, dims, steps, expected_s
                 and all(case["luma_wrong"] == case["chroma_wrong"] == 0 for case in measures))
 
 
-def check(row, binary, dims, folder, inputs, clients, wire):
+def check(row, binary, dims, folder, inputs, clients, wire, color=False):
     w, h, depth, rate, n, name = dims
     data = source(folder, dims, inputs)
     base = "copy.mp4"
@@ -124,6 +125,8 @@ def check(row, binary, dims, folder, inputs, clients, wire):
     with data.open("rb") as stream:
         initial = hashlib.file_digest(stream, "sha256").hexdigest()
     args = [binary, "prepare-hevc", data, "--output", base, "--json"]
+    if color:
+        args.append("--color")
     record, seconds = run(args, sender, timeout=7200)
     report = json.loads(record)
     row.update(report=report, input_file_sha256=initial, prepare_seconds=seconds)
@@ -137,16 +140,22 @@ def check(row, binary, dims, folder, inputs, clients, wire):
     run([binary, "add", base], sender)
     run([binary, "commit", "-m", "prepared"], sender)
     row["edits"] = []
-    parent, previous = "main", [0]*n
-    for i, (label, steps) in enumerate(runs(n)):
+    if color:
+        make, encode, cli, evaluator, cases = affine.apply, affine.word, affine.command, affine.measure, affine.runs
+        identity, challenge = affine.NEUTRAL, affine.CHALLENGE
+    else:
+        make, encode, cli, evaluator, cases = apply, control, command, evaluate, runs
+        identity, challenge = 0, 17
+    parent, previous = "main", [identity]*n
+    for i, (label, steps) in enumerate(cases(n)):
         branch = f"edit-{i}" if i else "main"
         case = dict(label=label, branch=branch)
         row["edits"].append(case)
-        target = apply(content, positions, steps)
+        target = make(content, positions, steps)
         case["expected_blake3"] = digest(target)
         del target
         if i:
-            flags = ["--from", parent, *command(n, steps)]
+            flags = ["--from", parent, *cli(n, steps)]
             out, secs = run([binary, "relight", base, "-b", branch, *flags, "--json"], sender)
             case.update(flags=flags, author_seconds=secs, grade=json.loads(out))
         assert inspect(sender, branch, base)[1:] == (case["expected_blake3"], len(content))
@@ -169,11 +178,11 @@ def check(row, binary, dims, folder, inputs, clients, wire):
         path.write_bytes(out)
         del out
         case["decodes"] = []
-        expected = {0: report["decoded_sha256"], 17: report["shifted_sha256"]}.get(
+        expected = {identity: report["decoded_sha256"], challenge: report["shifted_sha256"]}.get(
             steps[0] if len(set(steps)) == 1 else None)
         for decoder, independent in clients:
             try:
-                decoded = client_check(decoder, independent, path, data, dims, steps, expected)
+                decoded = client_check(decoder, independent, path, data, dims, steps, expected, evaluator)
             except Exception as error:
                 traceback.print_exc()
                 decoded = dict(decoder=decoder, exact=False, error=repr(error)[:500])
@@ -182,7 +191,7 @@ def check(row, binary, dims, folder, inputs, clients, wire):
             case["decodes"].append(decoded)
         case["exact"] = all(r["exact"] for r in case["decodes"])
         if i:
-            actual = sum(hamming(control(old), control(new)) for old, new in zip(previous, steps))
+            actual = sum(hamming(encode(old), encode(new)) for old, new in zip(previous, steps))
             assert actual == case["grade"]["changed_positions"]
         parent, previous = branch, steps
         print(name, depth, label, case["exact"], flush=True)
@@ -199,6 +208,7 @@ def main():
     p.add_argument("--decoder", action="append", default=["ffmpeg"])
     p.add_argument("--dec265", help="path to dec265 from libde265")
     p.add_argument("--inputs", type=Path)
+    p.add_argument("--color", action="store_true", help="prepare independent per-plane controls and test mixed grades")
     p.add_argument("--full", action="store_true", help="use just the 601-frame Xiph clip")
     p.add_argument("--network", action="store_true", help="receive each revision over HTTP before decoding")
     args = p.parse_args()
@@ -208,8 +218,8 @@ def main():
         clients.append((args.dec265, True))
         versions[args.dec265] = hashlib.sha256(Path(args.dec265).read_bytes()).hexdigest()
     inputs = args.inputs.resolve() if args.inputs else None
-    plan_rows = [(1280, 720, 8, 60, 601, "FourPeople-full.y4m")] if args.full else plan(inputs, True)
-    report = dict(machine=hardware(args.binary), clients=versions, network=args.network, numpy=np.__version__, movies=[])
+    plan_rows = [(1280, 720, 8, 60, 601, "FourPeople-full.y4m")] if args.full else plan(inputs, not args.color)
+    report = dict(machine=hardware(args.binary), clients=versions, network=args.network, color=args.color, numpy=np.__version__, movies=[])
     counts = Counter()
     for dims in plan_rows:
         row = dict(dims=dims)
@@ -217,7 +227,7 @@ def main():
         started = time.monotonic()
         try:
             with TemporaryDirectory() as folder:
-                check(row, args.binary.resolve(), dims, Path(folder), inputs, clients, args.network)
+                check(row, args.binary.resolve(), dims, Path(folder), inputs, clients, args.network, args.color)
             row.update(status="pass")
         except Exception as error:
             traceback.print_exc()

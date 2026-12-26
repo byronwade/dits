@@ -56,7 +56,7 @@ enum Commands {
     /// Prepare a new lossless, video-only MP4 for relight (FFmpeg and libx265)
     PrepareHevc(commands::prepare_hevc::PrepareArgs),
 
-    /// Set a luma offset on an experimentally prepared HEVC MP4
+    /// Set brightness or color on an experimentally prepared HEVC MP4
     Relight(commands::relight::RelightArgs),
     /// Scale PCM audio or 3D coordinates, or edit a repeated binary field
     Samples(commands::samples::SampleArgs),

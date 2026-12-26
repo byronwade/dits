@@ -85,3 +85,92 @@ be tested separately. An ordinary HEVC export must be preserved as a
 separate source if preparing a new encode. There is no guarantee that
 a new encode, an arbitrary player, or a hardware decoder will reproduce
 the decoded identities of the controlled experiment.
+### Preparing the source
+
+The Rust `prepare-hevc` command is an explicit, local conversion of a
+trusted input. It uses FFmpeg and x265 to encode the first video stream
+with transquant bypass, periodic IDRs, one active prediction input and
+no temporal motion vector prediction. A closed GOP contains up to twelve
+source pictures. Each source picture has even picture order count, points
+back two counts when inter-predicted and has its output flag cleared. The
+odd picture displays its immediate predecessor using a zero-motion skip
+template. It is disposable. Future source pictures do not predict from the
+graded pictures. Changing a control therefore cannot propagate a prediction
+error into later source pictures under these assumptions.
+
+The muxer writes one MP4 track at twice the display rate. The controls
+live in coded picture headers. There are two coded samples for one visible
+picture. The first displayed sample has a half-frame timestamp. Tools that
+treat the coded sample count as a display count, ignore output flags, or
+force constant-rate output can duplicate frames or show incorrect timing.
+Use passthrough decoding for verification. Extra streams including audio,
+metadata, edit lists and variable presentation timing are outside this
+copy. Preserve the original independently. The retained sample identity
+is for the encoder's planar progressive 8- or 10-bit 4:2:0 input, after
+any requested conversion.
+
+Publish to a new path only after matching a neutral MP4 decode with the
+encoder input and matching a shifted elementary-stream decode with
+independent pointwise sample arithmetic. Hash the concatenated raw frames
+on both paths with SHA-256. The command also validates the prepared MP4
+layout. A decoder mismatch, changed source stamp, unsupported x265 syntax
+or a pre-existing destination stops publication. This process does not
+establish universal conformance or hardware decoder compatibility.
+
+### Balancing signed codes for independent color controls
+
+The optional `--color` profile retains the same versioned column operation.
+It uses a 16-byte control at offset nine of each display sample. Its
+following two bytes are constant. The narrower luma profile retains its
+original three-byte column. A color grade always sets absolute coefficients
+relative to the hidden picture, with omitted components neutral. This is
+sample arithmetic in the stored Y, Cb, Cr planes. It has no knowledge of
+linear-light exposure, transfer functions or color management.
+
+For depth D, each plane independently takes a gain g in [0,255] and signed
+intercept b in [-128,127]. Its output at sample x is
+
+```text
+clip(0, 2^D - 1, floor((g*x + 64) / 128) + b*2^(D-8))
+```
+
+Gain 128 is unity. Centered contrast or saturation uses b = 128 − g,
+which requires g ≥ 1. The ordinary table uses denominator seven and
+weight delta g − 128. Compensate the HEVC chroma offset bias by coding
+b + g − 128. This ranges from −256 through 254. The decoder subtracts
+g − 128, so the resulting offset is exactly b. See ITU-T H.265, prediction
+weight table syntax and semantics, reference picture list construction
+and weighted sample prediction. Both entries of L0 name the same reference.
+The controlled, all-skip template selects the first entry everywhere.
+The second has a legal table entry whose coefficients can carry the
+remaining length budget. A different template could invalidate this
+assumption, hence the separate decoder checks.
+
+For signed Exp-Golomb code length L(n), a signed byte requires an odd
+number of bits from 1 through 17. Either compensated chroma offset
+requires at most 19. In the first entry, let the six lengths in plane
+order be Lᵢ. Use complementary lengths Cᵢ − Lᵢ for the second entry,
+with C = (18,18,18,20,18,20). Each complement is a positive odd number
+that fits the corresponding field. Choose 0 for length 1 and
+−2^((k−3)/2) for odd length k ≥ 3. The two entries then use exactly
+112 bits together. Add 14 prefix bits and two invariant zero bits from
+the next syntax element. The result is always 128 bits. The decoded
+first entry uniquely identifies the six byte parameters. This accounts
+for all 2^48 settings without enumerating the whole product.
+
+For an offset alone, omit the first chroma entry and choose a chroma
+denominator of six. After 17 fixed bits, pair the signed luma offset with
+a complementary first dummy coefficient to use 18 bits, then use dummy
+lengths (17,17,21,17,19). The 21-bit field codes a legal chroma offset of
+−512. Two fixed bits complete the field. Only bytes 2 through 4 can
+change, counting from zero. The surrounding header ends the prefix with
+0x5e and begins the suffix with 0x80. In these constructions no positive
+signed code has over eight trailing zero bits, a negative balance code
+ends in one, and the longest leading zero run is ten. Even across code
+boundaries this stays below the 22 consecutive zeros necessary for an
+emulation-prevention insertion.
+
+This is a size and syntax argument. Validate sample semantics separately
+using `benchmarks/media/affine_sweep.py` and
+`benchmarks/media/lossless.py --color`. Independent known bytes, malformed
+fields and a component-wise sweep are in `packages/dits-core/tests/color.rs`.

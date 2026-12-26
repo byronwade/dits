@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Args;
 use dits_core::{
     recipe::{MAX_BLOCKS, MAX_BLOCK_SIZE},
-    weighted::{self, author, GOP},
+    weighted::{self, author, color::Channels, GOP},
 };
 use serde::Serialize;
 
@@ -38,6 +38,10 @@ pub struct PrepareArgs {
     /// Explicitly normalize other pixel formats to 8- or 10-bit 4:2:0.
     #[arg(long)]
     depth:  Option<u8>,
+    /// Enable independent Y, Cb and Cr gain and offset controls (13 extra bytes
+    /// per frame).
+    #[arg(long)]
+    color:  bool,
     /// Assign a constant display rate, e.g. 24 or 30000/1001.
     #[arg(long)]
     fps:    Option<String>,
@@ -47,6 +51,7 @@ pub struct PrepareArgs {
 
 #[derive(Debug, Serialize)]
 struct Plan {
+    color:               bool,
     width:               u32,
     height:              u32,
     source_pixel_format: String,
@@ -127,6 +132,7 @@ impl Plan {
             "unsupported rate, use e.g. --fps 24 or 30000/1001"
         );
         Ok(Self {
+            color: args.color,
             width,
             height,
             source_pixel_format: pix.to_owned(),
@@ -315,6 +321,7 @@ fn submit(writer: &mut impl Write, header: &[u8], payload: &[u8]) -> Result<()> 
 fn convert(
     input: impl Read,
     display: &author::Display<'_>,
+    challenge: Option<Channels>,
     mut neutral: impl Write,
     mut shifted: impl Write,
 ) -> Result<u32> {
@@ -344,14 +351,13 @@ fn convert(
             .with_context(|| format!("unsupported x265 source at frame {frames}"))?;
         submit(&mut neutral, &header, &data[start..])?;
         submit(&mut shifted, &header, &data[start..])?;
-        submit(
-            &mut neutral,
-            &display
-                .frame(frames, weighted::IDENTITY)
-                .map_err(anyhow::Error::msg)?,
-            &[],
-        )?;
-        submit(&mut shifted, &display.frame(frames, word).map_err(anyhow::Error::msg)?, &[])?;
+        let (original, altered) = if let Some(trial) = challenge {
+            (display.color_frame(frames, Channels::default()), display.color_frame(frames, trial))
+        } else {
+            (display.frame(frames, weighted::IDENTITY), display.frame(frames, word))
+        };
+        submit(&mut neutral, &original.map_err(anyhow::Error::msg)?, &[])?;
+        submit(&mut shifted, &altered.map_err(anyhow::Error::msg)?, &[])?;
         frames += 1;
         parameter = 0;
     }
@@ -367,6 +373,8 @@ struct Report {
     prepared_bytes: u64,
     decoded_sha256: String,
     check_offset:   u32,
+    check_gains:    [u8; 3],
+    check_offsets:  [i32; 3],
     shifted_sha256: String,
 }
 
@@ -374,18 +382,32 @@ fn prepare(input: &Path, candidate: &Path, reference: &Path, plan: Plan) -> Resu
     let initial = input.metadata()?;
     let blank = plan.blank()?;
     let display = author::Display::from_blank(&blank).map_err(anyhow::Error::msg)?;
-    let check_offset = 17u32 << (plan.depth - 8);
+    let control = plan
+        .color
+        .then_some(Channels { gain: [144, 96, 160], offset: [17, 32, -32] });
+    let effect = control.unwrap_or_else(|| Channels::lift(17));
+    let check_gains = effect.gain;
+    let check_offsets = effect.offset.map(|n| i32::from(n) << (plan.depth - 8));
+    let check_offset = check_offsets[0] as u32;
     let mut encode = ffmpeg();
-    // The independent reference evaluates a pointwise luma expression
-    // on the actual planar encoder input. Specify Cb and Cr explicitly.
+    // Evaluate the requested arithmetic on the planar encoder input.
     // The default lutyuv expressions can clip out-of-range chroma.
-    // Hash both streams in one pass.
+    let expressions = ["y", "u", "v"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, channel)| {
+            format!(
+                "{channel}='clip(floor((val*{}+64)/128){:+},0,{})'",
+                check_gains[i],
+                check_offsets[i],
+                (1u32 << plan.depth) - 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(":");
     let filters = format!(
-        "[0:v:0]format={},split=3[src][test][flat];[test]lutyuv=y='clip(val+{},0,{})':u=val:\
-         v=val[up]",
+        "[0:v:0]format={},split=3[src][test][flat];[test]lutyuv={expressions}[up]",
         plan.format,
-        check_offset,
-        (1u32 << plan.depth) - 1
     );
     encode
         .args(["-n", "-noautorotate", "-protocol_whitelist", "file", "-i"])
@@ -446,18 +468,18 @@ fn prepare(input: &Path, candidate: &Path, reference: &Path, plan: Plan) -> Resu
     let mut challenge = Worker::spawn(check)?;
     let mut encoder = Worker::spawn(encode)?;
     let source = encoder.0.stdout.take().context("missing encoder output")?;
-    let frames = convert(source, &display, muxer.sink()?, challenge.sink()?)?;
+    let frames = convert(source, &display, control, muxer.sink()?, challenge.sink()?)?;
     encoder.finish("encoding")?;
     muxer.finish("MP4 muxing")?;
     let altered = challenge.finish("shifted picture validation")?;
     let expected = hashes(&fs::read(reference)?, 2)?;
     ensure!(
         hashes(&altered, 1)?[0] == expected[1],
-        "shifted decode differs from the independent luma calculation"
+        "shifted decode differs from the independent sample calculation"
     );
 
     let mut f = File::open(candidate)?;
-    super::relight::validate_new(&mut f, frames, plan.depth)?;
+    super::relight::validate_new(&mut f, frames, plan.depth, plan.color)?;
     let mut decode = ffmpeg();
     decode
         .args(["-noautorotate", "-protocol_whitelist", "file", "-i"])
@@ -483,6 +505,8 @@ fn prepare(input: &Path, candidate: &Path, reference: &Path, plan: Plan) -> Resu
         prepared_bytes,
         decoded_sha256: expected[0].clone(),
         check_offset,
+        check_gains,
+        check_offsets,
         shifted_sha256: expected[1].clone(),
     })
 }
@@ -538,8 +562,8 @@ pub fn run(args: PrepareArgs) -> Result<()> {
             report.prepared_bytes
         );
         println!(
-            "Verified {} samples at neutral and +{} luma.",
-            report.plan.format, report.check_offset
+            "Verified {} samples at neutral and test gains {:?}/128 with offsets {:?}.",
+            report.plan.format, report.check_gains, report.check_offsets
         );
         println!(
             "Keep the original. The copy uses constant-rate 4:2:0 video only, without audio or \

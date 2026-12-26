@@ -84,6 +84,7 @@ fn exact_source_and_saturated_display_after_two_gops() {
         let mut input = format!("YUV4MPEG2 W160 H96 F30000:1001 Ip A1:1 C{chroma}\n").into_bytes();
         let mut flat = Vec::new();
         let mut shifted = Vec::new();
+        let mut colored = Vec::new();
         let max = (1u16 << depth) - 1;
         for frame in 0..25 {
             input.extend(b"FRAME\n");
@@ -95,12 +96,21 @@ fn exact_source_and_saturated_display_after_two_gops() {
                 } else {
                     value
                 };
+                let (gain, pivot) = if i < 160 * 96 {
+                    (160_i32, -32)
+                } else {
+                    (96, 32)
+                };
+                let color = (((i32::from(value) * gain + 64) / 128) + (pivot << (depth - 8)))
+                    .clamp(0, i32::from(max)) as u16;
                 if depth == 8 {
+                    colored.push(color as u8);
                     flat.push(value as u8);
                     shifted.push(expected as u8);
                 } else {
                     flat.extend(value.to_le_bytes());
                     shifted.extend(expected.to_le_bytes());
+                    colored.extend(color.to_le_bytes());
                 }
             }
             input.extend_from_slice(&flat[start..]);
@@ -139,5 +149,33 @@ fn exact_source_and_saturated_display_after_two_gops() {
         let actual = decode(root, "display.mp4");
         assert_eq!(actual.len(), shifted.len());
         assert_eq!(actual.iter().zip(shifted).position(|(a, b)| *a != b), None);
+        let options = ["--contrast", "1.25", "--saturation", "3/4"];
+        let run = |name: &str| {
+            Command::cargo_bin("dits")
+                .unwrap()
+                .current_dir(root)
+                .args(["relight", name, "-b", "grade", "--json"])
+                .args(options)
+                .assert()
+        };
+        run("cut.mp4").failure();
+        prepare(root, &["plain.y4m", "--output", "color.mp4", "--color", "--json"]).success();
+        assert_eq!(decode(root, "color.mp4").as_slice(), flat.as_slice());
+        repo.add("color.mp4").unwrap();
+        repo.commit("color").unwrap();
+        let response = run("color.mp4").success();
+        let data: Value = serde_json::from_slice(&response.get_output().stdout).unwrap();
+        assert_eq!(data["color"], true);
+        assert_eq!(data["gains_128"], serde_json::json!([160, 96, 96]));
+        assert_eq!(data["offsets_8"], serde_json::json!([-32, 32, 32]));
+        let entry = repo
+            .manifest_of(&repo.find_revision("grade").unwrap())
+            .unwrap()
+            .remove("color.mp4")
+            .unwrap();
+        fs::write(root.join("display.mp4"), repo.reconstruct_entry_bytes(&entry).unwrap()).unwrap();
+        let actual = decode(root, "display.mp4");
+        assert_eq!(actual.len(), colored.len());
+        assert_eq!(actual.iter().zip(colored).position(|(a, b)| *a != b), None);
     }
 }

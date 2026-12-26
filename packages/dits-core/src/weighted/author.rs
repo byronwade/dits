@@ -2,7 +2,7 @@
 //! and rewrite picture headers, keeping every entropy-coded byte intact.
 //! Never called during playback, checkout, import, sync, or ordinary add.
 
-use super::{Result, BYPASS_PPS, GOP};
+use super::{color::Channels, Result, BYPASS_PPS, GOP};
 
 /// Enable pic_output_flag. PPS 0, transquant bypass, one active
 /// reference, no slice segments, no SAO or entropy synchronization.
@@ -29,6 +29,20 @@ impl<'a> Display<'a> {
             return Err("unsupported skip payload size");
         }
         Ok(Self { payload })
+    }
+
+    /// A second entry in L0 balances variable-length codes. Every skip
+    /// uses the first entry. The source stream is unchanged by this choice.
+    pub fn color_frame(&self, index: u32, channels: Channels) -> Result<Vec<u8>> {
+        if self.payload.len() > 65509 {
+            return Err("color skip payload too large");
+        }
+        let mut data = Vec::with_capacity(23 + self.payload.len());
+        data.extend([0, 1, 0xd4, 4 * (index % GOP) as u8 + 2, 0x5e]);
+        data.extend(channels.encode());
+        data.extend([0x80, 0xb7]);
+        data.extend(self.payload);
+        Ok(data)
     }
 
     pub fn frame(&self, index: u32, word: [u8; 3]) -> Result<Vec<u8>> {
