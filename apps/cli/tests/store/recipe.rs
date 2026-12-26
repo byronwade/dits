@@ -295,3 +295,89 @@ fn infer_one_exposure_change_across_large_or_interleaved_ranges() {
         }
     }
 }
+
+#[test]
+fn cut_lists_can_seek_repeat_and_mix_immutable_ranges_with_literal_repairs() {
+    use dits_core::assemble::{Assembly, Piece};
+    let f = Fixture::new();
+    let original = media(72, 198_011);
+    let base = f.commit_file("take.raw", &original);
+    let pieces = vec![
+        Piece::Copy { at: 80_000, length: 91_000 },
+        Piece::Fill { value: 123, length: 9_000 },
+        Piece::Copy { at: 43, length: 24_500 },
+        Piece::Literal(vec![1, 2, 3]),
+        Piece::Copy { at: 0, length: 36_000 },
+    ];
+    let mut expected = original[80_000..171_000].to_vec();
+    expected.resize(100_000, 123);
+    expected.extend(&original[43..24_543]);
+    expected.extend([1, 2, 3]);
+    expected.extend(&original[..36_000]);
+    let plan = Assembly {
+        manifest: f.repo.load_commit(&base).unwrap().manifest,
+        path: "take.raw".into(),
+        source_size: original.len() as u64,
+        pieces,
+    };
+    let (_, entry) = f
+        .repo
+        .commit_assembly(base, "manual", plan, "combine")
+        .unwrap();
+    check(&f.repo, &entry, &expected);
+    assert!(entry.chunks[0].size < 128);
+    f.write("take.raw", &expected);
+    let add = f.repo.add("take.raw").unwrap();
+    assert_eq!(add.recipe_files, 1);
+    assert!(add.new_bytes < 160);
+    let c = f.repo.commit("infer").unwrap();
+    let entry = f.repo.head_tree().unwrap().remove("take.raw").unwrap();
+    assert!(matches!(f.repo.recipe(&entry).unwrap(), Some(Recipe::Assembly(_))));
+    check(&f.repo, &entry, &expected);
+    let mut lift = source(&f.repo, c.hash);
+    lift.transform = Transform::Add { delta: -13, period: 1, active: 1 };
+    let (_, e) = f
+        .repo
+        .commit_edit(c.hash, "after-cut", lift, "after cut")
+        .unwrap();
+    for b in &mut expected {
+        *b = b.saturating_sub(13);
+    }
+    check(&f.repo, &e, &expected);
+    assert!(f.repo.reachable().unwrap().problems.is_empty());
+}
+
+#[test]
+fn public_copy_ranges_are_checked_and_resolve_from_the_recorded_source() {
+    let f = Fixture::new();
+    let original = media(90, 4_000);
+    f.commit_file("take.raw", &original);
+    f.write("take.raw", "dirty master");
+    let run = |args: &[&str]| {
+        let mut cmd = assert_cmd::Command::new(env!("CARGO_BIN_EXE_dits"));
+        cmd.current_dir(f.temp.path()).args(args).assert()
+    };
+    run(&[
+        "edit",
+        "take.raw",
+        "-b",
+        "reordered",
+        "--copy",
+        "2000:2000",
+        "--copy",
+        "0:1000",
+        "--copy",
+        "1000:1000",
+    ])
+    .success();
+    let expected = [&original[2000..], &original[..2000]].concat();
+    run(&["cat", "take.raw", "--source", "reordered"])
+        .success()
+        .stdout(expected);
+    for bad in ["0:0", "2", "0:4001", "18446744073709551615:1"] {
+        run(&["edit", "take.raw", "-b", "bad", "--copy", bad]).failure();
+    }
+    run(&["edit", "take.raw", "-b", "bad", "--copy", "0:2", "--gain-q16", "1000"]).failure();
+    assert_eq!(f.read("take.raw"), b"dirty master");
+    assert!(!f.repo.branch_exists("bad").unwrap());
+}

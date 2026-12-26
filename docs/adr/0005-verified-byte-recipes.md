@@ -43,6 +43,7 @@ or variable. Hashes are the 32 raw BLAKE3 bytes. The prefix is the eight bytes
 | --- | --- |
 | 1 | Run count (u32), then that many triples of chunk hash, unit length (u32), repetitions (u32) |
 | 2 | Source tree hash, path byte count (u16), UTF-8 path, start (u64), length (u64), repetitions (u64), transform, correction count (u32), corrections |
+| 3 | Source tree hash, path byte count (u16), UTF-8 path, source size (u64), piece count (u32), pieces |
 
 Kind 1 concatenates the stated runs. Merge adjacent equal (hash, length) units.
 Use nonzero lengths up to 16 MiB, nonzero counts and 1 to 1,048,576 runs.
@@ -75,6 +76,24 @@ output lengths are bounded by 16 TiB. Reject arithmetic overflow, unknown
 versions, malformed dimensions, invalid UTF-8, extra bytes, inconsistent
 entries and paths requiring more than 12 recipe nodes. No code or subprocess
 is supplied by a repository.
+
+Kind 3 (assembly) uses the same path and graph rules as kind 2. Validate
+the declared nonzero source length against the pinned manifest. Concatenate
+1…65,536 pieces. All piece offsets and lengths are shortest unsigned LEB128
+integers bounded by 16 TiB. Each length is positive. Limit the output to
+16 TiB and total literals to 8 MiB. Require at least one source copy.
+
+| Piece byte | Payload and meaning |
+| --- | --- |
+| 0 | Offset, length. Copy this range of the original source. Never refer to output. |
+| 1 | Length and that many literal bytes. |
+| 2 | Value (u8), length. Repeat that byte. |
+
+Reject adjacent literal pieces, adjacent identical fills, contiguous copies
+which could be one range, and out-of-bounds references. The bounded inference
+search indexes up to a million fixed anchors on source files up to 64 MiB.
+It compares the actual bytes of every proposed copy. Its search limit does
+not constrain explicitly authored range lists or streaming replay.
 
 The binary grammar gives one encoding for each accepted program, not a
 unique program for each possible output. Selection heuristics can change

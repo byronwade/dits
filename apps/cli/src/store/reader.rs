@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use dits_core::recipe::Block;
+use dits_core::{assemble::Piece, recipe::Block};
 
 use super::{
     materialize::{Body, VerifyOnly},
@@ -30,6 +30,7 @@ pub struct ContentMap {
     parts:    Vec<Part>,
     repeated: Option<Arc<Repeated>>,
     layer:    Option<Arc<Layer>>,
+    assembly: Option<Arc<ContentMap>>,
     size:     u64,
 }
 
@@ -53,6 +54,8 @@ struct Part {
 enum Source {
     Literal(Arc<[u8]>),
     Chunk(Hash, u64),
+    Copy(u64),
+    Fill(u8),
 }
 
 impl ContentMap {
@@ -70,6 +73,22 @@ impl ContentMap {
                 u64::from(b.size) * u64::from(b.count),
                 Source::Chunk(b.hash, u64::from(b.size)),
             );
+        }
+        map
+    }
+
+    pub(super) fn assembled(source: ContentMap, pieces: Vec<Piece>) -> Self {
+        let mut map = Self { assembly: Some(Arc::new(source)), ..Self::default() };
+        for piece in pieces {
+            let size = piece.size();
+            map.push(
+                size,
+                match piece {
+                    Piece::Copy { at, .. } => Source::Copy(at),
+                    Piece::Literal(bytes) => Source::Literal(bytes.into()),
+                    Piece::Fill { value, .. } => Source::Fill(value),
+                },
+            )
         }
         map
     }
@@ -119,6 +138,9 @@ impl ContentMap {
         if let Some(layer) = &self.layer {
             return layer.base.check_available(objects);
         }
+        if let Some(base) = &self.assembly {
+            return base.check_available(objects);
+        }
         for part in &self.parts {
             if let Source::Chunk(hash, _) = part.source {
                 if !objects.has_chunk(&hash) {
@@ -130,6 +152,9 @@ impl ContentMap {
     }
 
     pub(super) fn depth(&self) -> usize {
+        if let Some(source) = &self.assembly {
+            return 1 + source.depth();
+        }
         self.layer
             .as_ref()
             .map_or(0, |layer| 1 + layer.base.depth())
@@ -142,7 +167,7 @@ impl ContentMap {
         objects: &ObjectStore,
         sink: &mut dyn super::ContentSink,
     ) -> Result<Option<Hash>, RepoError> {
-        if self.layer.is_some() {
+        if self.layer.is_some() || self.assembly.is_some() {
             return Ok(None);
         }
         let mut hash = Hasher::new();
@@ -198,6 +223,10 @@ impl ContentMap {
             }
             return Ok(available);
         }
+        if let Some(base) = &self.assembly {
+            self.read_pieces(objects, base, offset, buffer)?;
+            return Ok(available);
+        }
         let mut filled = 0;
         while filled < buffer.len() {
             let Some(bytes) = self.bytes_at(objects, offset + filled as u64)? else {
@@ -210,25 +239,83 @@ impl ContentMap {
         Ok(filled)
     }
 
+    /// Use one verified chunk across successive short COPYs without
+    /// retaining the source in memory. Nested maps remain range readers.
+    fn read_pieces(
+        &self,
+        objects: &ObjectStore,
+        base: &ContentMap,
+        mut offset: u64,
+        mut out: &mut [u8],
+    ) -> Result<(), ObjectError> {
+        let short = || {
+            ObjectError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "short assembly input"))
+        };
+        let mut cache: Option<LoadedPart> = None;
+        while !out.is_empty() {
+            let part = self.part_at(offset).ok_or_else(short)?;
+            let local = offset - part.start;
+            let n = (part.size - local).min(out.len() as u64) as usize;
+            let (target, rest) = out.split_at_mut(n);
+            match &part.source {
+                Source::Literal(data) => target.copy_from_slice(&data[local as usize..][..n]),
+                Source::Fill(value) => target.fill(*value),
+                Source::Copy(at) => {
+                    let mut pos = at + local;
+                    if base.layer.is_some() || base.assembly.is_some() {
+                        if base.read_at(objects, pos, target)? != n {
+                            return Err(short());
+                        }
+                    } else {
+                        let mut dst = target;
+                        while !dst.is_empty() {
+                            if !cache.as_ref().is_some_and(|c| c.contains(pos)) {
+                                cache = base.bytes_at(objects, pos)?;
+                            }
+                            let Some(chunk) = cache.as_ref() else {
+                                return Err(short());
+                            };
+                            let bytes = &chunk.data[(pos - chunk.start) as usize..];
+                            let count = bytes.len().min(dst.len());
+                            dst[..count].copy_from_slice(&bytes[..count]);
+                            dst = &mut dst[count..];
+                            pos += count as u64;
+                        }
+                    }
+                },
+                Source::Chunk(_, _) => return Err(short()),
+            }
+            offset += n as u64;
+            out = rest;
+        }
+        Ok(())
+    }
+
     /// The stored bytes around `offset`, or `None` at the end of the file.
     fn bytes_at(
         &self,
         objects: &ObjectStore,
         offset: u64,
     ) -> Result<Option<LoadedPart>, ObjectError> {
-        if let Some(layer) = &self.layer {
+        if self.layer.is_some() || self.assembly.is_some() {
             let n = self.size.saturating_sub(offset).min(WINDOW as u64) as usize;
             if n == 0 {
                 return Ok(None);
             }
             let mut data = vec![0; n];
-            layer.read(objects, offset, &mut data)?;
+            self.read_at(objects, offset, &mut data)?;
             return Ok(Some(LoadedPart { start: offset, position: 0, data: data.into() }));
         }
         let Some(part) = self.part_at(offset) else {
             return Ok(None);
         };
         let (data, unit): (Arc<[u8]>, u64) = match &part.source {
+            Source::Copy(_) | Source::Fill(_) => {
+                return Err(ObjectError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "assembly without source",
+                )))
+            },
             Source::Literal(data) => (data.clone(), part.size),
             Source::Chunk(hash, unit) => {
                 let cache = self.repeated.as_ref().filter(|c| c.hash == *hash);

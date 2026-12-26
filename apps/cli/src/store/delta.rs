@@ -9,6 +9,7 @@ use std::{
 };
 
 use dits_core::{
+    assemble::{infer, Assembly, SEARCH_LIMIT},
     predict::{choose, Corrections, OffsetFit},
     recipe::{
         Block, Edit, Patch, Recipe, Transform, MAX_BLOCKS, MAX_DEPTH, MAX_LITERAL, MAX_LOGICAL,
@@ -44,12 +45,6 @@ impl Repository {
         {
             return Ok(None);
         }
-        // A shifted mdat can already be reused by the structural MP4 path.
-        if base.size != size
-            && (base.is_mp4() || size.saturating_sub(base.size) > MAX_LITERAL as u64)
-        {
-            return Ok(None);
-        }
         let map = match self.content_map(base) {
             Ok(map) if map.depth() + 1 < MAX_DEPTH => map,
             _ => return Ok(None),
@@ -57,22 +52,56 @@ impl Repository {
         let mut file = File::open(full)?;
         let mut edit = Edit::source(manifest, base.path.clone(), base.size);
         let hash = if base.size == size {
-            let Some(hash) = self.aligned_delta(&map, base, &mut file, &mut edit)? else {
-                return Ok(None);
-            };
-            hash
+            self.aligned_delta(&map, base, &mut file, &mut edit)?
+        } else if size.saturating_sub(base.size) <= MAX_LITERAL as u64 {
+            if let Some(patch) = self.splice_delta(&map, &mut file, size)? {
+                edit.patches.push(patch);
+                Some(super::hash_file(full)?.0)
+            } else {
+                None
+            }
         } else {
-            let Some(patch) = self.splice_delta(&map, &mut file, size)? else {
-                return Ok(None);
-            };
-            edit.patches.push(patch);
-            super::hash_file(full)?.0
+            None
         };
-        if hash == base.content_hash && size == base.size {
+        if hash == Some(base.content_hash) && size == base.size {
             return Ok(Some(base.clone()));
         }
-        let recipe = Recipe::Edit(edit);
-        let bytes = recipe.encode().map_err(invalid)?.len() as u64;
+        let seek_copies =
+            hash.is_none() || edit.patches.iter().map(|p| p.data.len() + 3).sum::<usize>() > 256;
+        let mut best = if let Some(hash) = hash {
+            let recipe = Recipe::Edit(edit);
+            let length = recipe.encode().map_err(invalid)?.len() as u64;
+            Some((recipe, hash, length))
+        } else {
+            None
+        };
+        if seek_copies && size.max(base.size) <= SEARCH_LIMIT {
+            // For short exports, also look for moved and duplicated ranges.
+            // Do not commit either description until the smaller one wins.
+            let mut old = vec![0; base.size as usize];
+            if map.read_at(self.objects(), 0, &mut old).ok() == Some(old.len())
+                && Hasher::hash(&old) == base.content_hash
+            {
+                let mut new = vec![0; size as usize];
+                file.rewind()?;
+                file.read_exact(&mut new)?;
+                if let Some(pieces) = infer(&old, &new) {
+                    let recipe = Recipe::Assembly(Assembly {
+                        manifest,
+                        path: base.path.clone(),
+                        source_size: base.size,
+                        pieces,
+                    });
+                    let length = recipe.encode().map_err(invalid)?.len() as u64;
+                    if best.as_ref().is_none_or(|(_, _, n)| length < *n) {
+                        best = Some((recipe, Hasher::hash(&new), length));
+                    }
+                }
+            }
+        }
+        let Some((recipe, hash, bytes)) = best else {
+            return Ok(None);
+        };
         if bytes >= size / 2 {
             return Ok(None);
         }
@@ -124,15 +153,15 @@ impl Repository {
             file.read_exact(&mut target[begin..])?;
         }
         let transform = choose(&sample, &target, size);
-        let mut fit = if OffsetFit::plausible(&sample, &target)
-            && !matches!(transform,Some(Transform::Add{..}) if {
-                let mut trial=sample.clone();
-                transform.as_ref().unwrap().apply(0,&mut trial).is_ok() && trial==target
-            }) {
-            Some(OffsetFit::new(size))
-        } else {
-            None
-        };
+        let exact_offset = transform.as_ref().is_some_and(|model| {
+            if !matches!(model, Transform::Add { .. }) {
+                return false;
+            }
+            let mut trial = sample.clone();
+            model.apply(0, &mut trial).is_ok() && trial == target
+        });
+        let mut fit =
+            (!exact_offset && OffsetFit::plausible(&sample, &target)).then(|| OffsetFit::new(size));
         if transform.is_none() && fit.is_none() {
             return Ok(None);
         }

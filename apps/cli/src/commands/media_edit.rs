@@ -8,7 +8,10 @@ use std::{
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{Args, ValueEnum};
-use dits_core::recipe::{Edit, Patch, Transform, MAX_LITERAL};
+use dits_core::{
+    assemble::{Assembly, Piece},
+    recipe::{Edit, Patch, Transform, MAX_LITERAL},
+};
 
 use crate::{commands::workspace::Workspace, store::VerifyOnly};
 
@@ -38,6 +41,9 @@ pub struct EditArgs {
     /// Authenticate a local change with a prebuilt verification index
     #[arg(long)]
     indexed:    bool,
+    /// Assemble source byte ranges in order. Repeat --copy for each range
+    #[arg(long, value_name="OFFSET:LENGTH", conflicts_with_all=["start","length","repeat","brightness","gain_q16","curves","at","indexed"])]
+    copy:       Vec<String>,
     /// Select a byte range before applying the edit
     #[arg(long, default_value_t = 0)]
     start:      u64,
@@ -200,7 +206,28 @@ pub fn edit(args: EditArgs) -> Result<()> {
         edit.patches.push(Patch { at, remove: args.remove, data });
     }
     let message = args.message.unwrap_or_else(|| format!("Edit {path}"));
-    let (commit, entry) = if args.indexed {
+    let (commit, entry) = if !args.copy.is_empty() {
+        let mut pieces = Vec::<Piece>::new();
+        for range in &args.copy {
+            let (a, n) = range
+                .split_once(':')
+                .context("--copy needs OFFSET:LENGTH in bytes")?;
+            let (at, length) = (a.parse::<u64>()?, n.parse::<u64>()?);
+            ensure!(
+                length > 0 && at.checked_add(length).is_some_and(|end| end <= source.size),
+                "invalid copy range"
+            );
+            if let Some(Piece::Copy { at: start, length: previous }) = pieces.last_mut() {
+                if *start + *previous == at {
+                    *previous += length;
+                    continue;
+                }
+            }
+            pieces.push(Piece::Copy { at, length });
+        }
+        let assembly = Assembly { manifest: id, path, source_size: source.size, pieces };
+        repo.commit_assembly(parent, &args.branch, assembly, &message)?
+    } else if args.indexed {
         let count = dits_core::range_index::Plan::new(source.size, &edit)
             .map_err(anyhow::Error::msg)?
             .touched();

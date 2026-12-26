@@ -2,7 +2,10 @@
 //! The containing manifest supplies their required length and BLAKE3 digest.
 //! No codec, floating point, filesystem or external process is part of replay.
 
-use crate::Hash;
+use crate::{
+    assemble::{Assembly, Piece, MAX_PIECES},
+    Hash,
+};
 
 const MAGIC: &[u8] = b"DITSRCP\x01";
 pub const MAX_LOGICAL: u64 = 16 << 40;
@@ -12,7 +15,7 @@ pub const MAX_BLOCK_SIZE: u32 = 16 << 20;
 pub const MAX_PATCHES: usize = 1 << 18;
 pub const MAX_LITERAL: usize = 8 << 20;
 pub const MAX_DEPTH: usize = 12;
-const MAX_PATH: usize = 4096;
+pub(crate) const MAX_PATH: usize = 4096;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -277,12 +280,14 @@ impl Edit {
 pub enum Recipe {
     Blocks(Vec<Block>),
     Edit(Edit),
+    Assembly(Assembly),
 }
 
 impl Recipe {
     pub fn output_size(&self) -> Result<u64> {
         match self {
             Self::Edit(edit) => edit.output_size(),
+            Self::Assembly(plan) => plan.output_size(),
             Self::Blocks(blocks) => {
                 if blocks.is_empty() || blocks.len() > MAX_BLOCKS {
                     return Err("invalid block count");
@@ -321,6 +326,32 @@ impl Recipe {
                     out.extend(b.hash.as_bytes());
                     out.extend(b.size.to_le_bytes());
                     out.extend(b.count.to_le_bytes());
+                }
+            }
+            Self::Assembly(e) => {
+                out.push(3);
+                out.extend(e.manifest.as_bytes());
+                out.extend((e.path.len() as u16).to_le_bytes());
+                out.extend(e.path.as_bytes());
+                out.extend(e.source_size.to_le_bytes());
+                out.extend((e.pieces.len() as u32).to_le_bytes());
+                for piece in &e.pieces {
+                    match piece {
+                        Piece::Copy { at, length } => {
+                            out.push(0);
+                            put_integer(&mut out, *at);
+                            put_integer(&mut out, *length);
+                        }
+                        Piece::Literal(data) => {
+                            out.push(1);
+                            put_integer(&mut out, data.len() as u64);
+                            out.extend(data);
+                        }
+                        Piece::Fill { value, length } => {
+                            out.extend([2, *value]);
+                            put_integer(&mut out, *length);
+                        }
+                    }
                 }
             }
             Self::Edit(e) => {
@@ -401,6 +432,49 @@ impl Recipe {
                     });
                 }
                 Self::Blocks(blocks)
+            }
+            3 => {
+                let manifest = Hash::from_bytes(input.array()?);
+                let len = u16::from_le_bytes(input.array()?) as usize;
+                if len > MAX_PATH {
+                    return Err("oversized source path");
+                }
+                let path = std::str::from_utf8(input.take(len)?)
+                    .map_err(|_| "invalid source path")?
+                    .to_owned();
+                let source_size = input.u64()?;
+                let count = input.u32()? as usize;
+                if count > MAX_PIECES || count > input.0.len() / 3 {
+                    return Err("invalid piece count");
+                }
+                let mut pieces = Vec::with_capacity(count);
+                let mut budget = MAX_LITERAL as u64;
+                for _ in 0..count {
+                    pieces.push(match input.byte()? {
+                        0 => Piece::Copy {
+                            at: input.integer()?,
+                            length: input.integer()?,
+                        },
+                        1 => {
+                            let len = input.integer()?;
+                            budget = budget
+                                .checked_sub(len)
+                                .ok_or("too many assembly literals")?;
+                            Piece::Literal(input.take(len as usize)?.to_vec())
+                        }
+                        2 => Piece::Fill {
+                            value: input.byte()?,
+                            length: input.integer()?,
+                        },
+                        _ => return Err("unknown assembly instruction"),
+                    });
+                }
+                Self::Assembly(Assembly {
+                    manifest,
+                    path,
+                    source_size,
+                    pieces,
+                })
             }
             2 => {
                 let manifest = Hash::from_bytes(input.array()?);

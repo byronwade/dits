@@ -1,0 +1,232 @@
+//! Bounded, exact COPY / LITERAL / FILL sequences for cuts and reorders.
+//! Positions are absolute byte offsets in one immutable source, never in
+//! previously generated output. No forward references or recursive copies.
+use crate::{
+    recipe::{MAX_LITERAL, MAX_LOGICAL, MAX_PATH},
+    Hash,
+};
+
+pub const MAX_PIECES: usize = 65_536;
+/// Whole-buffer inference is only for small and medium assets. Replay and
+/// explicitly authored range lists have the full logical length limit.
+pub const SEARCH_LIMIT: u64 = 64 << 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Piece {
+    Copy { at: u64, length: u64 },
+    Literal(Vec<u8>),
+    Fill { value: u8, length: u64 },
+}
+
+impl Piece {
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::Copy { length, .. } | Self::Fill { length, .. } => *length,
+            Self::Literal(bytes) => bytes.len() as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assembly {
+    pub manifest: Hash,
+    pub path: String,
+    pub source_size: u64,
+    pub pieces: Vec<Piece>,
+}
+
+impl Assembly {
+    pub fn output_size(&self) -> Result<u64, &'static str> {
+        if self.path.is_empty()
+            || self.path.len() > MAX_PATH
+            || !(1..=MAX_LOGICAL).contains(&self.source_size)
+        {
+            return Err("invalid assembly source");
+        }
+        if !(1..=MAX_PIECES).contains(&self.pieces.len()) {
+            return Err("invalid piece count");
+        }
+        let mut previous: Option<&Piece> = None;
+        let mut total = 0u64;
+        let mut copied = false;
+        let mut budget = MAX_LITERAL;
+        for piece in &self.pieces {
+            let length = piece.size();
+            if length == 0 || length > MAX_LOGICAL - total {
+                return Err("invalid piece length");
+            }
+            total += length;
+            match (previous, piece) {
+                (Some(Piece::Copy { at: a, length: n }), Piece::Copy { at, .. })
+                    if a + n == *at =>
+                {
+                    return Err("unmerged copies")
+                }
+                (Some(Piece::Literal(_)), Piece::Literal(_)) => return Err("unmerged literals"),
+                (Some(Piece::Fill { value: a, .. }), Piece::Fill { value: b, .. }) if a == b => {
+                    return Err("unmerged fills")
+                }
+                _ => {}
+            }
+            match piece {
+                Piece::Copy { at, length } => {
+                    if at
+                        .checked_add(*length)
+                        .is_none_or(|end| end > self.source_size)
+                    {
+                        return Err("copy beyond source");
+                    }
+                    copied = true;
+                }
+                Piece::Literal(bytes) => {
+                    budget = budget.checked_sub(bytes.len()).ok_or("too many literals")?
+                }
+                Piece::Fill { .. } => {}
+            }
+            previous = Some(piece);
+        }
+        if !copied {
+            return Err("an assembly must reference at least one source range");
+        }
+        Ok(total)
+    }
+}
+
+const MATCH: usize = 24;
+const MAX_SLOTS: usize = 1 << 20;
+const EMPTY: u32 = u32::MAX;
+
+/// Candidate selection only. Every proposed match must compare equal in
+/// full before it can become a copy. Collisions only affect compression.
+fn slot(window: &[u8], mask: usize) -> usize {
+    let a = u64::from_le_bytes(window[..8].try_into().unwrap());
+    let b = u64::from_le_bytes(window[8..16].try_into().unwrap());
+    let x = (a ^ b.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (x >> 32) as usize & mask
+}
+
+fn matched(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut done = 0;
+    while n - done >= 1024 && a[done..done + 1024] == b[done..done + 1024] {
+        done += 1024;
+    }
+    done + a[done..n]
+        .iter()
+        .zip(&b[done..n])
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+#[derive(Default)]
+struct Output {
+    pieces: Vec<Piece>,
+    literal: usize,
+    copied: bool,
+}
+
+impl Output {
+    fn literals(&mut self, data: &[u8]) -> Option<()> {
+        if !data.is_empty() {
+            self.literal += data.len();
+            if self.literal > MAX_LITERAL {
+                return None;
+            }
+            self.pieces.push(Piece::Literal(data.to_vec()));
+        }
+        Some(())
+    }
+    fn copy(&mut self, at: u64, length: u64) {
+        self.copied = true;
+        if let Some(Piece::Copy {
+            at: prev,
+            length: len,
+        }) = self.pieces.last_mut()
+        {
+            if *prev + *len == at {
+                *len += length;
+                return;
+            }
+        }
+        self.pieces.push(Piece::Copy { at, length });
+    }
+}
+
+/// Index at most a million fixed source anchors. Look up every possible
+/// target position, grow exact matches in both directions, and keep only
+/// unmatched literals. Test two anchor locations per bucket so a repeated
+/// prefix cannot evict all alternatives. The sender later replays and
+/// compares the entire resulting file against its independent input hash.
+pub fn infer(base: &[u8], target: &[u8]) -> Option<Vec<Piece>> {
+    if base.len() < MATCH
+        || target.len() < MATCH
+        || base.len().max(target.len()) as u64 > SEARCH_LIMIT
+    {
+        return None;
+    }
+    let stride = base.len().div_ceil(MAX_SLOTS).max(16);
+    let slots = (base.len() / stride * 2).next_power_of_two().min(MAX_SLOTS);
+    let mut index = vec![[EMPTY; 2]; slots];
+    for i in (0..=base.len() - MATCH).step_by(stride) {
+        let row = &mut index[slot(&base[i..], slots - 1)];
+        if row[0] == EMPTY {
+            row[0] = i as u32;
+        } else {
+            row[1] = i as u32;
+        }
+    }
+    let mut output = Output::default();
+    let mut start = 0;
+    let mut pos = 0;
+    while pos + MATCH <= target.len() {
+        if output.pieces.len() >= MAX_PIECES {
+            return None;
+        }
+        let search = &target[pos..];
+        let mut best = (0, 0);
+        for candidate in index[slot(search, slots - 1)] {
+            if candidate == EMPTY {
+                break;
+            }
+            let offset = candidate as usize;
+            let source = &base[offset..];
+            if source[..MATCH] == search[..MATCH] {
+                let length = matched(source, search);
+                if length > best.1 {
+                    best = (offset, length);
+                }
+                if length == search.len() {
+                    break;
+                }
+            }
+        }
+        if best.1 >= MATCH {
+            let mut offset = best.0;
+            let mut left = pos;
+            while left > start && offset > 0 && base[offset - 1] == target[left - 1] {
+                left -= 1;
+                offset -= 1;
+            }
+            output.literals(&target[start..left])?;
+            output.copy(offset as u64, (pos + best.1 - left) as u64);
+            pos += best.1;
+            start = pos;
+        } else if search[..MATCH].iter().all(|b| *b == search[0]) {
+            let length = search.iter().take_while(|&&x| x == search[0]).count();
+            output.literals(&target[start..pos])?;
+            output.pieces.push(Piece::Fill {
+                value: search[0],
+                length: length as u64,
+            });
+            pos += length;
+            start = pos;
+        } else {
+            pos += 1;
+            if output.literal + pos - start > MAX_LITERAL + stride {
+                return None;
+            }
+        }
+    }
+    output.literals(&target[start..])?;
+    (output.copied && output.pieces.len() <= MAX_PIECES).then_some(output.pieces)
+}

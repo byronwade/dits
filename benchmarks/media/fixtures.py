@@ -124,7 +124,12 @@ def raw(seed, w, h, n, layout, rgb):
         position = (n//2)*frame
         cases.append(Case("duplicate-middle-frame", buf[:position] + buf[position-frame:],
                           ("--at", position, "--insert", "@"), buf[position-frame:position]))
-    cases.append(Case("swap-scenes", buf[(n//2)*frame:] + buf[:(n//2)*frame]))
+    cut = (n//2)*frame
+    cases.append(Case("swap-scenes", buf[cut:] + buf[:cut],
+                      ("--copy", f"{cut}:{len(buf)-cut}", "--copy", f"0:{cut}")))
+    if n >= 3:
+        cases.append(Case("repeat-scene", buf[:cut]+buf,
+                          ("--copy", f"0:{cut}", "--copy", f"0:{len(buf)}")))
     return Group("video", f"raw-{layout}", name, buf, cases)
 
 

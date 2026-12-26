@@ -3,7 +3,10 @@
 
 use std::io;
 
-use dits_core::recipe::{Edit, Recipe, Transform, MAX_DEPTH, MAX_RECIPE};
+use dits_core::{
+    assemble::Assembly,
+    recipe::{Edit, Recipe, Transform, MAX_DEPTH, MAX_RECIPE},
+};
 
 use super::{ContentMap, ContentSink, ObjectError, ObjectStore, RepoError, Repository};
 use crate::{
@@ -63,16 +66,16 @@ impl Repository {
         let size = recipe.output_size().map_err(invalid)?;
         match recipe {
             Recipe::Blocks(blocks) => Ok(ContentMap::blocks(blocks)),
-            Recipe::Edit(edit) => {
-                validate_repo_relative_path(&edit.path).map_err(invalid)?;
-                if metadata_component(&edit.path).is_some() {
-                    return Err(invalid("invalid recipe source"));
+            Recipe::Assembly(plan) => {
+                let source = self.pinned_source(&plan.manifest, &plan.path)?;
+                if source.size != plan.source_size {
+                    return Err(invalid("assembly source size mismatch"));
                 }
-                let mut tree = self.load_manifest(&edit.manifest)?;
-                let source = tree
-                    .remove(&edit.path)
-                    .ok_or_else(|| invalid("recipe source is absent from the recorded tree"))?;
-                drop(tree);
+                let base = self.map_at_depth(&source, depth + 1)?;
+                Ok(ContentMap::assembled(base, plan.pieces))
+            },
+            Recipe::Edit(edit) => {
+                let source = self.pinned_source(&edit.manifest, &edit.path)?;
                 if edit.start + edit.length > source.size {
                     return Err(invalid("recipe reads past source"));
                 }
@@ -80,6 +83,16 @@ impl Repository {
                 Ok(ContentMap::edited(size, Layer { edit, base: map }))
             },
         }
+    }
+
+    fn pinned_source(&self, id: &Hash, path: &str) -> Result<ManifestEntry, RepoError> {
+        validate_repo_relative_path(path).map_err(invalid)?;
+        if metadata_component(path).is_some() {
+            return Err(invalid("invalid recipe source"));
+        }
+        self.load_manifest(id)?
+            .remove(path)
+            .ok_or_else(|| invalid("recipe source is absent from the recorded tree"))
     }
 
     /// Pin exactly the bytes that were replayed. Never store the edited
@@ -330,7 +343,7 @@ impl Repository {
         edit: Edit,
         message: &str,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
-        self.record_edit(parent, branch, edit, message, false)
+        self.record_edit(parent, branch, Recipe::Edit(edit), message, false)
     }
 
     /// Verify a position-preserving edit using a previously checked local
@@ -342,14 +355,25 @@ impl Repository {
         edit: Edit,
         message: &str,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
-        self.record_edit(parent, branch, edit, message, true)
+        self.record_edit(parent, branch, Recipe::Edit(edit), message, true)
+    }
+
+    /// Assemble ranges of the same recorded file on a fresh branch.
+    pub fn commit_assembly(
+        &self,
+        parent: Hash,
+        branch: &str,
+        plan: Assembly,
+        message: &str,
+    ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
+        self.record_edit(parent, branch, Recipe::Assembly(plan), message, false)
     }
 
     fn record_edit(
         &self,
         parent: Hash,
         branch: &str,
-        edit: Edit,
+        recipe: Recipe,
         message: &str,
         indexed: bool,
     ) -> Result<(crate::Commit, ManifestEntry), RepoError> {
@@ -358,7 +382,12 @@ impl Repository {
             return Err(invalid("an edit needs a commit message"));
         }
         let base = self.load_commit(&parent)?;
-        if base.manifest != edit.manifest {
+        let (manifest, path) = match &recipe {
+            Recipe::Edit(e) => (e.manifest, e.path.clone()),
+            Recipe::Assembly(e) => (e.manifest, e.path.clone()),
+            Recipe::Blocks(_) => return Err(invalid("an edit needs a pinned source")),
+        };
+        if base.manifest != manifest {
             return Err(invalid("the source is not in the chosen revision"));
         }
         let check_branch = || -> Result<(), RepoError> {
@@ -368,16 +397,18 @@ impl Repository {
             Ok(())
         };
         check_branch()?;
-        let path = edit.path.clone();
         let mut tree = self.load_manifest(&base.manifest)?;
         let source = tree
             .get(&path)
             .ok_or_else(|| RepoError::FileNotFound(path.clone()))?;
         self.check_restorable(source)?;
-        let proof = indexed
-            .then(|| super::range_index::Proof::open(self, source, &edit))
-            .transpose()?;
-        let recipe = Recipe::Edit(edit);
+        let proof = match (&recipe, indexed) {
+            (Recipe::Edit(edit), true) => {
+                Some(super::range_index::Proof::open(self, source, edit)?)
+            },
+            (_, false) => None,
+            _ => return Err(invalid("unsupported indexed operation")),
+        };
         let map = self.resolve_recipe(recipe.clone(), 0)?;
         let hash = match &proof {
             Some(proof) => proof.compute(self, &map)?.hash,

@@ -219,6 +219,7 @@ impl Receiver<'_> {
                         }
                     },
                     Recipe::Edit(e) => trees.push(e.manifest),
+                    Recipe::Assembly(e) => trees.push(e.manifest),
                 }
             }
             return Ok(());

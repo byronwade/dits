@@ -12,6 +12,7 @@
 //! The optional `parallel` feature adds rayon-based parallel hashing for native
 //! callers; it is off by default and must not be enabled for wasm.
 
+pub mod assemble;
 pub mod chunk;
 pub mod hash;
 pub mod predict;

@@ -63,6 +63,8 @@ def inspect(work, branch, path):
         assert root[:8] == b"DITSRCP\x01"
         if root[8] == 1:
             label += "/blocks"
+        elif root[8] == 3:
+            label += "/assembly"
         elif root[8] == 2:
             name_len = int.from_bytes(root[41:43], "little")
             tag = root[43+name_len+24]

@@ -64,6 +64,10 @@ impl Reachable {
                 Some(Recipe::Blocks(blocks)) => {
                     self.chunks.extend(blocks.into_iter().map(|b| b.hash))
                 },
+                Some(Recipe::Assembly(plan)) => {
+                    trees.push(plan.manifest);
+                    self.note(format!("input for {}", entry.path), repo.check_structure(entry));
+                },
                 Some(Recipe::Edit(edit)) => {
                     trees.push(edit.manifest);
                     self.note(format!("input for {}", entry.path), repo.check_structure(entry));
