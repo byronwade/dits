@@ -4,7 +4,7 @@
 use std::io;
 
 use dits_core::{
-    assemble::Assembly,
+    assemble::{Assembly, Piece},
     recipe::{Edit, Recipe, Transform, MAX_DEPTH, MAX_RECIPE},
 };
 
@@ -93,6 +93,108 @@ impl Repository {
         self.load_manifest(id)?
             .remove(path)
             .ok_or_else(|| invalid("recipe source is absent from the recorded tree"))
+    }
+
+    /// Shorten a chain only after its input identity has been established.
+    /// This changes storage dependencies, never the commit graph.
+    pub(super) fn shorten(
+        &self,
+        source: &ManifestEntry,
+        recipe: Recipe,
+    ) -> Result<Recipe, RepoError> {
+        let Recipe::Edit(mut edit) = recipe else {
+            return Ok(recipe);
+        };
+        let mut prior = self.recipe(source)?;
+        for _ in 0..MAX_DEPTH {
+            let Some(Recipe::Edit(previous)) = prior else {
+                break;
+            };
+            let Some(next) = dits_core::compose::compose(&previous, &edit) else {
+                break;
+            };
+            edit = next;
+            let entry = self.pinned_source(&edit.manifest, &edit.path)?;
+            prior = self.recipe(&entry)?;
+        }
+        Ok(Recipe::Edit(edit))
+    }
+
+    /// A paste can be another copy of a frame the peer already has.
+    /// Compare complete candidate ranges in the recorded source. Never
+    /// infer reuse from a title, a codec hint or a sampled prefix.
+    pub(super) fn pack_insert(
+        &self,
+        source: &ManifestEntry,
+        recipe: Recipe,
+    ) -> Result<Recipe, RepoError> {
+        let Recipe::Edit(edit) = &recipe else {
+            return Ok(recipe);
+        };
+        let [patch] = edit.patches.as_slice() else {
+            return Ok(recipe);
+        };
+        if edit.transform != Transform::Identity
+            || edit.start != 0
+            || edit.length != source.size
+            || edit.repeat != 1
+            || patch.remove != 0
+            || patch.data.len() < 64
+        {
+            return Ok(recipe);
+        }
+        edit.output_size().map_err(invalid)?;
+        let at = patch.at;
+        let n = patch.data.len() as u64;
+        let mut pieces = Vec::new();
+        if at > 0 {
+            pieces.push(Piece::Copy { at: 0, length: at });
+        }
+        let mut rest = at;
+        let mut suffix = source.size - at;
+        if patch.data.iter().all(|&v| v == patch.data[0]) {
+            pieces.push(Piece::Fill { value: patch.data[0], length: n });
+        } else {
+            let map = self.content_map(source)?;
+            let mut window = vec![0; patch.data.len()];
+            let mut copy = None;
+            for origin in [at.checked_sub(n), Some(at), Some(0), source.size.checked_sub(n)]
+                .into_iter()
+                .flatten()
+            {
+                if origin + n <= source.size
+                    && map.read_at(self.objects(), origin, &mut window)? == window.len()
+                    && window == patch.data
+                {
+                    copy = Some(origin);
+                    break;
+                }
+            }
+            let Some(origin) = copy else {
+                return Ok(recipe);
+            };
+            if origin + n == at {
+                rest = origin;
+                suffix += n;
+            } else if origin == at && at != 0 {
+                pieces[0] = Piece::Copy { at: 0, length: at + n };
+            } else {
+                pieces.push(Piece::Copy { at: origin, length: n });
+            }
+        }
+        if suffix > 0 {
+            pieces.push(Piece::Copy { at: rest, length: suffix });
+        }
+        let assembled = Recipe::Assembly(Assembly {
+            manifest: edit.manifest,
+            path: edit.path.clone(),
+            source_size: source.size,
+            pieces,
+        });
+        if assembled.output_size().map_err(invalid)? != source.size + n {
+            return Err(invalid("invalid optimized insert"));
+        }
+        Ok(assembled)
     }
 
     /// Pin exactly the bytes that were replayed. Never store the edited
@@ -429,7 +531,20 @@ impl Repository {
         if hash == source.content_hash && map.size() == source.size {
             return Err(RepoError::NothingToCommit);
         }
+        let compact = map.depth() >= 4;
         drop(map);
+        // Hash the requested literal operation first. If a smaller equivalent
+        // program is recorded, the persisted replay must match that exact ID.
+        let recipe = if indexed {
+            recipe
+        } else {
+            let packed = self.pack_insert(source, recipe)?;
+            if compact {
+                self.shorten(source, packed)?
+            } else {
+                packed
+            }
+        };
         let (mut entry, _) = self.publish_recipe(&recipe, &path, hash)?;
         entry.mode = source.mode;
         // Replay the persisted program as a reader would, before installing a

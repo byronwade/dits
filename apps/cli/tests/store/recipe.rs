@@ -237,8 +237,9 @@ fn excessive_or_inconsistent_chains_fail_before_publication() {
     assert!(f.repo.commit_edit(prior, "too-long", bad, "error").is_err());
     for i in 0..MAX_DEPTH {
         let mut edit = source(&f.repo, prior);
-        edit.patches
-            .push(Patch { at: i as u64, remove: 1, data: vec![i as u8] });
+        // Repetitions change length. They deliberately do not use
+        // position-preserving patch composition.
+        edit.repeat = 2;
         prior = f
             .repo
             .commit_edit(prior, &format!("revision{i}"), edit, "step")
@@ -417,4 +418,86 @@ fn high_bit_depth_odd_reads_and_automatic_luma() {
     let auto = f.repo.head_tree().unwrap().remove("take.raw").unwrap();
     check(&f.repo, &auto, &expected);
     assert_eq!(auto.chunks[0].hash, entry.chunks[0].hash);
+}
+
+#[test]
+fn repeated_or_constant_inserts_reference_existing_bytes_without_losing_literal_fallback() {
+    let f = Fixture::new();
+    let original = media(237, 1024 * 128);
+    let parent = f.commit_file("take.raw", &original);
+    for (i, (at, origin)) in [
+        (0, Some(0)),
+        (5000, Some(904)),
+        (5000, Some(5000)),
+        (original.len(), Some(0)),
+        (original.len(), Some(original.len() - 4096)),
+        (8137, None),
+        (7000, Some(100)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let data = origin
+            .map(|start| original[start..start + 4096].to_vec())
+            .unwrap_or_else(|| vec![13; 4096]);
+        let mut expected = original.clone();
+        expected.splice(at..at, data.iter().copied());
+        let mut edit = source(&f.repo, parent);
+        edit.patches.push(Patch { at: at as u64, remove: 0, data });
+        let (_, entry) = f
+            .repo
+            .commit_edit(parent, &format!("insert-{i}"), edit, "paste")
+            .unwrap();
+        check(&f.repo, &entry, &expected);
+        if origin != Some(100) {
+            assert!(entry.chunks[0].size < 110);
+            assert!(matches!(f.repo.recipe(&entry).unwrap(), Some(Recipe::Assembly(_))));
+        } else {
+            assert!(entry.chunks[0].size > 4096);
+        }
+    }
+}
+
+#[test]
+fn long_patch_and_grade_history_is_verified_and_bounded() {
+    let f = Fixture::new();
+    let mut before = media(671, 4096);
+    let original = f.commit_file("take.raw", &before);
+    let mut parent = original;
+    for index in 0..72 {
+        let mut edit = source(&f.repo, parent);
+        let delta = if index % 3 == 0 { 5 } else { -2 };
+        edit.transform = Transform::Add { delta, period: 4, active: 3 };
+        for (i, x) in before.iter_mut().enumerate() {
+            if i % 4 != 3 {
+                *x = (i16::from(*x) + delta).clamp(0, 255) as u8;
+            }
+        }
+        let pos = (index * 17) % 1024;
+        let data = vec![index as u8; 21];
+        before[pos..pos + 21].copy_from_slice(&data);
+        edit.patches
+            .push(Patch { at: pos as u64, remove: 21, data });
+        let (commit, entry) = f
+            .repo
+            .commit_edit(parent, &format!("change-{index}"), edit, "take")
+            .unwrap();
+        assert_eq!(commit.parent, Some(parent));
+        assert!(f.repo.reconstruct_entry_bytes(&entry).unwrap() == before);
+        let mut depth = 0;
+        let mut prior = entry;
+        while let Some(Recipe::Edit(layer)) = f.repo.recipe(&prior).unwrap() {
+            depth += 1;
+            prior = f
+                .repo
+                .load_manifest(&layer.manifest)
+                .unwrap()
+                .remove("take.raw")
+                .unwrap();
+        }
+        assert!(depth <= 3, "unbounded chain at step {index}");
+        parent = commit.hash;
+    }
+    assert_eq!(f.head(), original);
+    assert!(f.read("take.raw") == media(671, 4096));
 }

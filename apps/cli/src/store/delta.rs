@@ -49,7 +49,23 @@ impl Repository {
         }
         let map = match self.content_map(base) {
             Ok(map) if map.depth() + 1 < MAX_DEPTH => map,
-            _ => return Ok(None),
+            Ok(_) => {
+                // Near the hard replay bound, try an earlier recorded
+                // version rather than unconditionally storing a new master.
+                let (id, path) = match self.recipe(base)? {
+                    Some(Recipe::Edit(e)) => (e.manifest, e.path),
+                    Some(Recipe::Assembly(e)) => (e.manifest, e.path),
+                    _ => return Ok(None),
+                };
+                if path != base.path {
+                    return Ok(None);
+                }
+                let Some(earlier) = self.load_manifest(&id)?.remove(&path) else {
+                    return Ok(None);
+                };
+                return self.try_delta(id, &earlier, full, size, result);
+            },
+            Err(_) => return Ok(None),
         };
         let mut file = File::open(full)?;
         let mut edit = Edit::source(manifest, base.path.clone(), base.size);
@@ -71,7 +87,10 @@ impl Repository {
         let seek_copies =
             hash.is_none() || edit.patches.iter().map(|p| p.data.len() + 3).sum::<usize>() > 256;
         let mut best = if let Some(hash) = hash {
-            let recipe = Recipe::Edit(edit);
+            let mut recipe = self.pack_insert(base, Recipe::Edit(edit))?;
+            if map.depth() >= 3 {
+                recipe = self.shorten(base, recipe)?;
+            }
             let length = recipe.encode().map_err(invalid)?.len() as u64;
             Some((recipe, hash, length))
         } else {
