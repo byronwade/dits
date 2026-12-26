@@ -17,11 +17,10 @@ use dits_core::{
 use serde::Serialize;
 
 use super::{matrix_scale::video_track, workspace::Workspace};
-use crate::store::EntryReader;
 
 #[derive(Debug, Args)]
 pub struct RelightArgs {
-    /// Trusted video-only MP4 produced by benchmarks/media/weighted.py.
+    /// Trusted video-only MP4 produced by prepare-hevc or the research adapter.
     file:    String,
     #[arg(long, default_value = "HEAD")]
     from:    String,
@@ -53,6 +52,7 @@ pub struct RelightArgs {
 struct Report {
     frames:            u32,
     depth:             u8,
+    transquant_bypass: bool,
     input_bytes:       u64,
     changed_frames:    u32,
     changed_positions: u64,
@@ -78,9 +78,27 @@ fn assignment(args: &RelightArgs, layout: Layout, words: &[[u8; 3]; 256]) -> Res
     Column::new(layout, patterns, keys).map_err(anyhow::Error::msg)
 }
 
-fn plan(mut reader: EntryReader<'_>, args: &RelightArgs) -> Result<(Column, Report)> {
-    let track = video_track(&mut reader, true)
-        .context("expected prepared HEVC MP4, see benchmarks/media/weighted.py")?;
+pub(super) fn validate_new(file: &mut std::fs::File, frames: u32, depth: u8) -> Result<()> {
+    let size = file.metadata()?.len();
+    let (_, report) = plan(file, size, None)?;
+    ensure!(
+        report.frames == frames
+            && report.depth == depth
+            && report.transquant_bypass
+            && report.changed_frames == 0,
+        "unexpected prepared video profile"
+    );
+    Ok(())
+}
+
+fn plan(
+    reader: &mut (impl Read + Seek),
+    size: u64,
+    args: Option<&RelightArgs>,
+) -> Result<(Column, Report)> {
+    let track = video_track(reader, size, true)
+        .context("expected prepared HEVC MP4, see dits prepare-hevc")?;
+    let profile = track.metadata.hevc.context("missing HEVC profile")?;
     let samples = &track.metadata.sizes;
     ensure!(
         samples.len() % 2 == 0 && track.table > 0,
@@ -96,14 +114,20 @@ fn plan(mut reader: EntryReader<'_>, args: &RelightArgs) -> Result<(Column, Repo
         within:  WITHIN,
         width:   3,
     };
-    layout.validate(reader.size()).map_err(anyhow::Error::msg)?;
+    layout.validate(size).map_err(anyhow::Error::msg)?;
     let words = weighted::palette();
     let supported: BTreeSet<_> = words.into_iter().collect();
-    let column = assignment(args, layout, &words)?;
+    let column = match args {
+        Some(args) => assignment(args, layout, &words)?,
+        None => {
+            Column::new(layout, weighted::IDENTITY.to_vec(), vec![]).map_err(anyhow::Error::msg)?
+        },
+    };
     let mut report = Report {
         frames:            layout.records / 2,
-        depth:             track.metadata.hevc_depth.context("missing HEVC depth")?,
-        input_bytes:       reader.size(),
+        depth:             profile.depth,
+        transquant_bypass: profile.bypass,
+        input_bytes:       size,
         changed_frames:    0,
         changed_positions: 0,
         recipe_bytes:      0,
@@ -126,7 +150,7 @@ fn plan(mut reader: EntryReader<'_>, args: &RelightArgs) -> Result<(Column, Repo
         reader.seek(SeekFrom::Start(offset))?;
         reader.read_exact(&mut display)?;
         offset += u64::from(len);
-        let old = weighted::display(&display, frame, template.as_deref())
+        let old = weighted::display(profile, &display, frame, template.as_deref())
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("unsupported display at frame {frame}"))?;
         ensure!(supported.contains(&old), "unknown brightness word in frame {frame}");
@@ -151,7 +175,7 @@ pub fn record(args: RelightArgs) -> Result<()> {
         .load_manifest(&manifest)?
         .remove(&path)
         .context("missing recorded movie")?;
-    let (column, mut report) = plan(repo.open_entry(&source)?, &args)?;
+    let (column, mut report) = plan(&mut repo.open_entry(&source)?, source.size, Some(&args))?;
     let op = Assembly::column(manifest, path.clone(), source.size, column)
         .map_err(anyhow::Error::msg)?;
     report.recipe_bytes = Recipe::Assembly(op.clone())

@@ -53,6 +53,9 @@ enum Commands {
     /// Shift luma in a progressive ProRes 422 MOV with a chosen byte budget
     DcShift(commands::dc_shift::DcShiftArgs),
 
+    /// Prepare a new lossless, video-only MP4 for relight (FFmpeg and libx265)
+    PrepareHevc(commands::prepare_hevc::PrepareArgs),
+
     /// Set a luma offset on an experimentally prepared HEVC MP4
     Relight(commands::relight::RelightArgs),
     /// Scale PCM audio or 3D coordinates, or edit a repeated binary field
@@ -1199,6 +1202,7 @@ async fn main() {
         Commands::Reproduce(_) => "reproduce",
         Commands::Grade(_) => "grade",
         Commands::DcShift(_) => "dc-shift",
+        Commands::PrepareHevc(_) => "prepare-hevc",
         Commands::Relight(_) => "relight",
         Commands::Samples(_) => "samples",
         Commands::MatrixScale(_) => "matrix-scale",
@@ -1314,6 +1318,7 @@ async fn main() {
         Commands::Reproduce(args) => commands::delivery::reproduce(args).await,
         Commands::Grade(args) => commands::grade::record(args),
         Commands::DcShift(args) => commands::dc_shift::record(args),
+        Commands::PrepareHevc(args) => commands::prepare_hevc::run(args),
         Commands::Relight(args) => commands::relight::record(args),
         Commands::Samples(args) => commands::samples::record(args),
         Commands::MatrixScale(args) => commands::matrix_scale::record(args),

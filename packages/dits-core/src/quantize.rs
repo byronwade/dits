@@ -306,7 +306,7 @@ fn table(data: &[u8], width: usize) -> Result<&[u8]> {
 /// and chunk tables describe exactly the entire mdat payload in file order.
 #[derive(Debug)]
 pub struct VideoTrack {
-    pub hevc_depth: Option<u8>,
+    pub hevc: Option<crate::weighted::Profile>,
     width: u16,
     height: u16,
     pub sizes: Vec<u32>,
@@ -372,7 +372,7 @@ impl VideoTrack {
         {
             return Err("expected a single self-contained video sample description");
         }
-        let hevc_depth = if hevc {
+        let hevc = if hevc {
             if &codec.kind != b"hvc1" {
                 return Err("expected prepared hvc1 MP4");
             }
@@ -444,7 +444,7 @@ impl VideoTrack {
                 return Err("invalid samples per chunk");
             }
             for &size in &sizes[sample..sample + per_chunk] {
-                if size < (if hevc { 14 } else { 101 }) {
+                if size < (if hevc.is_some() { 14 } else { 101 }) {
                     return Err("short video sample");
                 }
                 pos += u64::from(size);
@@ -455,7 +455,7 @@ impl VideoTrack {
             return Err("sample tables do not exactly cover mdat");
         }
         Ok(Self {
-            hevc_depth,
+            hevc,
             width,
             height,
             sizes,

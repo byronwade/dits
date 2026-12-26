@@ -78,21 +78,22 @@ pub(super) struct Track {
 }
 
 pub(super) fn prores_track(reader: &mut EntryReader<'_>) -> Result<Track> {
-    video_track(reader, false)
+    let size = reader.size();
+    video_track(reader, size, false)
 }
 
-pub(super) fn video_track(reader: &mut EntryReader<'_>, hevc: bool) -> Result<Track> {
+pub(super) fn video_track(reader: &mut (impl Read + Seek), size: u64, hevc: bool) -> Result<Track> {
     let mut at = 0;
     let mut mdat = None;
     let mut moov = None;
     let mut ftyp = false;
     let mut buf = [0; 156];
     for _ in 0..4096 {
-        if at == reader.size() {
+        if at == size {
             break;
         }
         reader.seek(SeekFrom::Start(at))?;
-        let left = reader.size() - at;
+        let left = size - at;
         let n = left.min(16) as usize;
         reader.read_exact(&mut buf[..n])?;
         let item = atom(&buf[..n], left).map_err(anyhow::Error::msg)?;
@@ -114,7 +115,7 @@ pub(super) fn video_track(reader: &mut EntryReader<'_>, hevc: bool) -> Result<Tr
         }
         at += item.length;
     }
-    ensure!(at == reader.size() && ftyp, "expected a complete QuickTime container");
+    ensure!(at == size && ftyp, "expected a complete QuickTime container");
     let (at, length, wide) = mdat.context("missing mdat")?;
     let (begin, bytes) = moov.context("missing moov")?;
     let metadata = if hevc {

@@ -6,6 +6,8 @@
 //! This checks placement, not CABAC semantics. Use a trusted prepared file.
 //! Replay stores the literal controls, so it never invokes a codec.
 
+pub mod author;
+
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub const IDENTITY: [u8; 3] = [0x10, 0x27, 0xfc];
@@ -71,9 +73,17 @@ pub fn palette() -> [[u8; 3]; 256] {
     std::array::from_fn(|i| control((i as i16 - 128) as i8))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Profile {
+    pub depth: u8,
+    pub bypass: bool,
+}
+
+pub const BYPASS_PPS: [u8; 6] = [0x44, 0x01, 0xd1, 0x71, 0xa9, 0x12];
+
 /// One configuration record with a single set of parameter NALs,
 /// four-byte sample lengths, and the prepared x265 PPS.
-pub fn configuration(mut data: &[u8]) -> Result<u8> {
+pub fn configuration(mut data: &[u8]) -> Result<Profile> {
     let header = data.first_chunk::<23>().ok_or("short hvcC")?;
     let depth = match (header[1], header[16], header[17], header[18]) {
         (1, 0xfd, 0xf8, 0xf8) => 8,
@@ -83,6 +93,7 @@ pub fn configuration(mut data: &[u8]) -> Result<u8> {
     if header[0] != 1 || header[21] != 15 || header[22] != 3 {
         return Err("unsupported HEVC configuration");
     }
+    let mut bypass = false;
     data = &data[23..];
     for kind in 32u8..=34 {
         let &[tag, hi, lo, a, b] = data.first_chunk::<5>().ok_or("short parameter array")?;
@@ -91,17 +102,21 @@ pub fn configuration(mut data: &[u8]) -> Result<u8> {
         }
         let n = u16::from_be_bytes([a, b]) as usize;
         let nal = data[5..].get(..n).ok_or("truncated parameter set")?;
-        if nal.get(..2) != Some(&[2 * kind, 1])
-            || (kind == 34 && nal != b"\x44\x01\xd1\x71\xa1\x12")
-        {
-            return Err("expected the prepared x265 parameter sets");
+        if nal.get(..2) != Some(&[2 * kind, 1]) {
+            return Err("invalid HEVC parameter header");
+        }
+        if kind == 34 {
+            bypass = nal == BYPASS_PPS;
+            if !bypass && nal != b"\x44\x01\xd1\x71\xa1\x12" {
+                return Err("expected the prepared x265 parameter sets");
+            }
         }
         data = &data[5 + n..];
     }
     if !data.is_empty() {
         return Err("trailing HEVC configuration");
     }
-    Ok(depth)
+    Ok(Profile { depth, bypass })
 }
 
 fn nal(data: &[u8], size: u32) -> Result<()> {
@@ -128,13 +143,23 @@ pub fn hidden(data: &[u8], size: u32, frame: u32) -> Result<()> {
 
 /// Verify the entire display template, except the picture index and
 /// control, against the first disposable picture. Return the old word.
-pub fn display(data: &[u8], frame: u32, template: Option<&[u8]>) -> Result<[u8; 3]> {
+pub fn display(
+    profile: Profile,
+    data: &[u8],
+    frame: u32,
+    template: Option<&[u8]>,
+) -> Result<[u8; 3]> {
     nal(
         data,
         u32::try_from(data.len()).map_err(|_| "display sample too large")?,
     )?;
     let t = (frame % GOP) as u8;
-    if data[4..9] != [0, 1, 0xd4, 4 * t + 2, 0x5f] || data[12..14] != [0x81, 0x1c] {
+    let suffix = if profile.bypass {
+        [0x80, 0xb7]
+    } else {
+        [0x81, 0x1c]
+    };
+    if data[4..9] != [0, 1, 0xd4, 4 * t + 2, 0x5f] || data[12..14] != suffix {
         return Err("unexpected display picture");
     }
     if let Some(first) = template {
