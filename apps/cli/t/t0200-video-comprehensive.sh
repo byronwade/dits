@@ -77,7 +77,7 @@ test_expect_success 'Video system handles ProRes codec' '
 
 	cd video-test &&
 	ffmpeg -f lavfi -i "testsrc=duration=2:size=640x480:rate=30" \
-		   -c:v prores -profile 0 -t 2 -y prores.mov >/dev/null 2>&1 && \
+		   -c:v prores_ks -profile:v 0 -pix_fmt yuv422p10le -threads:v 1 -t 2 -y prores.mov >/dev/null 2>&1 && \
 	test_mp4_inspect prores.mov &&
 	cd ..
 '
@@ -86,8 +86,8 @@ test_expect_success 'Video system handles DNxHD codec' '
 	test_skip_if_missing_prereq FFMPEG "FFmpeg required for DNxHD testing" &&
 
 	cd video-test &&
-	ffmpeg -f lavfi -i "testsrc=duration=2:size=640x480:rate=30" \
-		   -c:v dnxhd -t 2 -y dnxhd.mov >/dev/null 2>&1 && \
+	ffmpeg -f lavfi -i "testsrc=duration=2:size=1280x720:rate=25" \
+		   -c:v dnxhd -b:v 90M -pix_fmt yuv422p -threads:v 1 -t 2 -y dnxhd.mov >/dev/null 2>&1 && \
 	test_mp4_inspect dnxhd.mov &&
 	cd ..
 '
@@ -241,13 +241,11 @@ test_expect_success 'Proxy generation works for different resolutions' '
 test_expect_success 'Proxy generation handles different codecs' '
 	test_skip_if_missing_prereq FFMPEG "FFmpeg required for codec proxy testing" &&
 
-	cd video-test &&
-	# Generate proxies with different codecs
-	test_expect_success "proxy generation with different codecs" '
-		"$DITS_BINARY" proxy-generate segment_test.mp4 --codec h264 >/dev/null 2>&1 && \
-		"$DITS_BINARY" proxy-generate segment_test.mp4 --codec h265 >/dev/null 2>&1
-	' &&
-	cd ..
+	(
+		cd video-test &&
+		"$DITS_BINARY" proxy-generate segment_test.mp4 --resolution 540 --codec h264 &&
+		"$DITS_BINARY" proxy-generate segment_test.mp4 --resolution 540 --codec h265
+	)
 '
 
 # ============================================================================
