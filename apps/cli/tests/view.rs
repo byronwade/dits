@@ -108,3 +108,68 @@ async fn reads_only_the_pinned_revision_and_validates_ranges_and_etags() {
     assert_eq!(client.get(other).send().await.unwrap().status(), StatusCode::NOT_FOUND);
     assert_eq!(fs::read(root.join(file)).unwrap(), master);
 }
+
+#[tokio::test]
+async fn bounded_views_hide_both_sides_and_report_eof_at_the_requested_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let repo = Repository::init(root).unwrap();
+    fs::write(root.join("camera.raw"), b"prefixactual framesuffix").unwrap();
+    repo.add("camera.raw").unwrap();
+    repo.commit("base").unwrap();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_dits"))
+            .current_dir(root)
+            .args(["view", "camera.raw", "--offset", "6", "--length", "12"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let pipe = server.0.stdout.take().unwrap();
+    let url = tokio::time::timeout(
+        Duration::from_secs(12),
+        tokio::task::spawn_blocking(move || BufReader::new(pipe).lines().next()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let resp = client.get(&url).send().await.unwrap();
+    assert_eq!(resp.headers()[header::CONTENT_LENGTH], "12");
+    assert!(resp.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .ends_with("-6-12\""));
+    assert_eq!(&resp.bytes().await.unwrap()[..], b"actual frame");
+    let resp = client
+        .get(&url)
+        .header(header::RANGE, "bytes=7-196")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()[header::CONTENT_RANGE], "bytes 7-11/12");
+    assert_eq!(&resp.bytes().await.unwrap()[..], b"frame");
+    let resp = client
+        .get(&url)
+        .header(header::RANGE, "bytes=12-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(resp.headers()[header::CONTENT_RANGE], "bytes */12");
+    for (offset, length) in [("100", "1"), ("1", "0"), ("17", "18446744073709551615")] {
+        assert_cmd::Command::cargo_bin("dits")
+            .unwrap()
+            .current_dir(root)
+            .args(["view", "camera.raw", "--offset", offset, "--length", length])
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .failure();
+    }
+}

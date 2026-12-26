@@ -17,7 +17,7 @@ def run(argv, cwd=None, **kwargs):
     result = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             stdin=subprocess.DEVNULL, **kwargs)
     if result.returncode:
-        diagnostic = (result.stderr + result.stdout[:1024]).decode(errors="replace")
+        diagnostic = (result.stderr or (b"" if b"\0" in result.stdout[:1024] else result.stdout[:1024])).decode(errors="replace")
         raise RuntimeError(f"{list(map(str, argv))} exited {result.returncode}: {diagnostic[:2048]}")
     return result.stdout, round(time.perf_counter() - started, 6)
 

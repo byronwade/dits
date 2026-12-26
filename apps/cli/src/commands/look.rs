@@ -176,7 +176,8 @@ impl RenderArgs {
         Ok(length)
     }
 
-    fn decoder(&self, source: &ManifestEntry) -> Result<Command> {
+    fn decoder(&self, source: &ManifestEntry) -> Result<(Command, Option<u64>)> {
+        let mut expected = None;
         let mut cmd = Command::new("ffmpeg");
         // The only URL ever opened is our private loopback view. Do not
         // auto-detect playlists, follow external tracks, or send a URL to
@@ -255,13 +256,14 @@ impl RenderArgs {
             let frame = pixels + 2 * u64::from(w.div_ceil(x)) * u64::from(h.div_ceil(y));
             let length = self.range(source.size, frame)?;
             cmd.args(["-f", "rawvideo", "-pixel_format", format, "-video_size"])
-                .arg(format!("{w}x{h}"))
-                .arg("-offset")
-                .arg(self.offset.to_string())
-                .arg("-end_offset")
-                .arg((self.offset + length).to_string());
+                .arg(format!("{w}x{h}"));
+            expected = Some(
+                (length / frame)
+                    .checked_mul(pixels * 3)
+                    .context("RGB stream too long")?,
+            );
         }
-        Ok(cmd)
+        Ok((cmd, expected))
     }
 }
 
@@ -312,9 +314,10 @@ pub async fn render(args: RenderArgs) -> Result<()> {
             Ok(())
         });
     }
-    let mut cmd = args.decoder(source)?;
+    let (mut cmd, expected) = args.decoder(source)?;
     let repo = Arc::new(w.repo);
-    let (socket, router, url) = view::bind(repo.clone(), source, 0).await?;
+    let (socket, router, url) =
+        view::bind(repo.clone(), source, 0, args.offset, args.length).await?;
     cmd.args(["-i", &url, "-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough"]);
     if let Some(frames) = args.frames {
         cmd.arg("-frames:v").arg(frames.to_string());
@@ -334,8 +337,12 @@ pub async fn render(args: RenderArgs) -> Result<()> {
                 let _ = child.kill();
             }
             let status = child.wait()?;
-            rendered?;
+            let count = rendered?;
             ensure!(status.success(), "FFmpeg did not complete the render");
+            ensure!(
+                expected.is_none_or(|n| n == count),
+                "decoder did not produce the expected number of pixels"
+            );
             Ok(())
         })
     })

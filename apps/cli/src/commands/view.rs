@@ -31,6 +31,12 @@ pub struct ViewArgs {
     /// Source branch, commit or tag
     #[arg(short, long, default_value = "HEAD")]
     source: String,
+    /// Expose a window starting at this source byte as a separate resource
+    #[arg(long, default_value_t = 0)]
+    offset: u64,
+    /// Length of the exposed window (default through EOF)
+    #[arg(long)]
+    length: Option<u64>,
     /// Local TCP port. The default asks the OS for a free port
     #[arg(short, long, default_value_t = 0)]
     port:   u16,
@@ -40,6 +46,8 @@ struct FileView {
     repo:     Arc<Repository>,
     map:      ContentMap,
     expected: Hash,
+    base:     u64,
+    size:     u64,
     kind:     &'static str,
     permits:  Arc<Semaphore>,
 }
@@ -107,7 +115,7 @@ impl Cursor {
         if self
             .view
             .map
-            .read_at(self.view.repo.objects(), self.position, &mut bytes)
+            .read_at(self.view.repo.objects(), self.view.base + self.position, &mut bytes)
             .map_err(io::Error::other)?
             != n
         {
@@ -136,8 +144,13 @@ async fn get_file(
     State(view): State<Arc<FileView>>,
     headers: HeaderMap,
 ) -> Result<Response<Body>, StatusCode> {
-    let size = view.map.size();
-    let tag = format!("\"{}\"", view.expected);
+    let size = view.size;
+    let full = size == view.map.size();
+    let tag = if full {
+        format!("\"{}\"", view.expected)
+    } else {
+        format!("\"{}-{}-{}\"", view.expected, view.base, size)
+    };
     let mut response = Response::builder()
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::ETAG, &tag)
@@ -179,7 +192,7 @@ async fn get_file(
         view,
         position,
         end,
-        digest: (position == 0 && end == size).then(Hasher::new),
+        digest: (full && position == 0 && end == size).then(Hasher::new),
         _permit: permit,
     };
     let stream = stream::try_unfold(cursor, |cursor| async move {
@@ -206,12 +219,13 @@ pub async fn view(args: ViewArgs) -> Result<()> {
         .manifest_of(&commit)?
         .remove(&path)
         .context("file not found in selected revision")?;
-    let (socket, router, url) = bind(Arc::new(repo), &entry, args.port).await?;
+    let (socket, router, url) =
+        bind(Arc::new(repo), &entry, args.port, args.offset, args.length).await?;
     println!("{url}");
     io::stdout().flush()?;
     eprintln!(
         "Read-only view of {commit}, {} bytes. Keep this URL private. Stop with Ctrl+C.",
-        entry.size
+        args.length.unwrap_or(entry.size - args.offset)
     );
     axum::serve(socket, router).await?;
     Ok(())
@@ -222,9 +236,17 @@ pub(super) async fn bind(
     repo: Arc<Repository>,
     entry: &crate::core::ManifestEntry,
     port: u16,
+    base: u64,
+    length: Option<u64>,
 ) -> Result<(tokio::net::TcpListener, Router, String)> {
     let path = &entry.path;
     let map = repo.content_map(entry)?;
+    let remaining = map
+        .size()
+        .checked_sub(base)
+        .context("window starts past end of file")?;
+    let size = length.unwrap_or(remaining);
+    anyhow::ensure!(size <= remaining && (size != 0 || map.size() == 0), "invalid window length");
     if map.size() == 0 && entry.content_hash != Hasher::hash(&[]) {
         anyhow::bail!("invalid empty file");
     }
@@ -232,6 +254,8 @@ pub(super) async fn bind(
         repo,
         map,
         expected: entry.content_hash,
+        base,
+        size,
         kind: content_type(path),
         permits: Arc::new(Semaphore::new(8)),
     });
