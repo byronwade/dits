@@ -121,6 +121,20 @@ impl Repository {
                 }
             }
         }
+        if best.is_none() && size.max(base.size) > SEARCH_LIMIT {
+            // For long clips, avoid loading either movie. Hints only find
+            // possible copies. Hash the actual input independently of them.
+            if let Some(pieces) = self.long_cuts(&map, base.content_hash, &mut file, size)? {
+                let recipe = Recipe::Assembly(Assembly {
+                    manifest,
+                    path: base.path.clone(),
+                    source_size: base.size,
+                    pieces,
+                });
+                let length = recipe.encode().map_err(invalid)?.len() as u64;
+                best = Some((recipe, super::hash_file(full)?.0, length));
+            }
+        }
         let Some((recipe, hash, bytes)) = best else {
             return Ok(None);
         };

@@ -501,3 +501,38 @@ fn long_patch_and_grade_history_is_verified_and_bounded() {
     assert_eq!(f.head(), original);
     assert!(f.read("take.raw") == media(671, 4096));
 }
+
+#[test]
+fn automatic_multi_cut_search_streams_beyond_the_whole_buffer_limit() {
+    use dits_core::assemble::Piece;
+    let f = Fixture::new();
+    let take = media(39, (65 << 20) + 287);
+    let cut = 22_517_413;
+    let middle = 41_101_057;
+    let end = take.len();
+    f.commit_file("take.raw", &take);
+    // A long unaligned rotation, a changed cut header and a 22 MB paste.
+    let mut target = take[middle..].to_vec();
+    target.extend_from_slice(b"new header");
+    target.extend_from_slice(&take[..middle]);
+    target.extend_from_slice(&take[..cut]);
+    f.write("take.raw", &target);
+    let stats = f.repo.add("take.raw").unwrap();
+    assert!(stats.recipe_bytes > 0 && stats.recipe_bytes < 256);
+    f.repo.commit("cuts").unwrap();
+    let entry = f.repo.head_tree().unwrap().remove("take.raw").unwrap();
+    let Some(Recipe::Assembly(recipe)) = f.repo.recipe(&entry).unwrap() else {
+        panic!("expected COPYs")
+    };
+    assert_eq!(recipe.source_size, end as u64);
+    assert!(
+        recipe
+            .pieces
+            .iter()
+            .filter(|p| matches!(p, Piece::Copy { .. }))
+            .count()
+            >= 3
+    );
+    assert_eq!(entry.content_hash, Hasher::hash(&target));
+    f.repo.materialize(&entry, &mut VerifyOnly).unwrap();
+}

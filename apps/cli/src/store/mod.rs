@@ -19,6 +19,7 @@ mod ingest;
 mod inplace;
 mod linked;
 pub mod locks;
+mod long_cuts;
 mod materialize;
 mod mp4_layout;
 mod objects;
