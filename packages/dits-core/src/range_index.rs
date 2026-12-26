@@ -216,6 +216,12 @@ impl Plan {
         self.changed.len()
     }
 
+    /// Sorted, unique leaf numbers. All bytes outside those leaves are
+    /// provably position-preserving identity operations.
+    pub fn indices(&self) -> &[u32] {
+        &self.changed
+    }
+
     /// Sum the lengths of the touched leaves, counting the tail exactly.
     pub fn affected_bytes(&self) -> u64 {
         self.changed

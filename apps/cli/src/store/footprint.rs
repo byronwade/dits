@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use dits_core::recipe::{Recipe, MAX_DEPTH};
+use dits_core::recipe::{Recipe, MAX_LINKS};
 
 use super::{
     peer::Payload, recipe::invalid, FileDedupStats, FileStats, ObjectType, RepoDedupStats,
@@ -53,62 +53,59 @@ impl Repository {
     fn payloads(&self, entry: &ManifestEntry) -> Result<Objects, RepoError> {
         self.check_restorable(entry)?;
         let mut out = Objects::new();
-        self.references(entry, &mut out, 0)?;
+        self.references(entry, &mut out)?;
         Ok(out)
     }
 
-    fn references(
-        &self,
-        entry: &ManifestEntry,
-        out: &mut Objects,
-        depth: usize,
-    ) -> Result<(), RepoError> {
-        if depth > MAX_DEPTH {
-            return Err(invalid("recipe depth limit exceeded"));
-        }
-        if entry.is_git_text() {
-            let key = Payload::text(
-                entry
-                    .git_oid
-                    .as_deref()
-                    .ok_or_else(|| invalid("missing text ID"))?,
-            )
-            .map_err(|e| invalid(e.to_string()))?;
-            insert(out, key, entry.size)?;
-            return Ok(());
-        }
-        for c in &entry.chunks {
-            insert(out, Payload::Cas(ObjectType::Chunk, c.hash), c.size)?;
-        }
-        if let Some(mp4) = &entry.mp4_metadata {
-            for oid in mp4
-                .ftyp_hash
-                .iter()
-                .chain(&mp4.moov_hash)
-                .chain(mp4.other_atoms.iter().filter_map(|a| a.hash.as_ref()))
-            {
-                let key = Payload::Cas(ObjectType::Blob, *oid);
-                if !out.contains_key(&key) {
-                    insert(out, key, self.objects().load_blob(oid)?.len() as u64)?;
+    fn references(&self, entry: &ManifestEntry, out: &mut Objects) -> Result<(), RepoError> {
+        let mut current = std::borrow::Cow::Borrowed(entry);
+        for _ in 0..=MAX_LINKS {
+            let entry = current.as_ref();
+            if entry.is_git_text() {
+                let key = Payload::text(
+                    entry
+                        .git_oid
+                        .as_deref()
+                        .ok_or_else(|| invalid("missing text ID"))?,
+                )
+                .map_err(|e| invalid(e.to_string()))?;
+                insert(out, key, entry.size)?;
+                return Ok(());
+            }
+            for c in &entry.chunks {
+                insert(out, Payload::Cas(ObjectType::Chunk, c.hash), c.size)?;
+            }
+            if let Some(mp4) = &entry.mp4_metadata {
+                for oid in mp4
+                    .ftyp_hash
+                    .iter()
+                    .chain(&mp4.moov_hash)
+                    .chain(mp4.other_atoms.iter().filter_map(|a| a.hash.as_ref()))
+                {
+                    let key = Payload::Cas(ObjectType::Blob, *oid);
+                    if !out.contains_key(&key) {
+                        insert(out, key, self.objects().load_blob(oid)?.len() as u64)?;
+                    }
                 }
             }
+            let (tree, path) = match self.recipe(entry)? {
+                Some(Recipe::Blocks(blocks)) => {
+                    for b in blocks {
+                        insert(out, Payload::Cas(ObjectType::Chunk, b.hash), u64::from(b.size))?;
+                    }
+                    return Ok(());
+                },
+                Some(Recipe::Edit(e)) => (e.manifest, e.path),
+                Some(Recipe::Assembly(a)) => (a.manifest, a.path),
+                None => return Ok(()),
+            };
+            let before = self
+                .load_manifest(&tree)?
+                .remove(&path)
+                .ok_or(RepoError::FileNotFound(path))?;
+            current = std::borrow::Cow::Owned(before);
         }
-        let (tree, path) = match self.recipe(entry)? {
-            Some(Recipe::Blocks(blocks)) => {
-                for b in blocks {
-                    insert(out, Payload::Cas(ObjectType::Chunk, b.hash), u64::from(b.size))?;
-                }
-                return Ok(());
-            },
-            Some(Recipe::Edit(e)) => (e.manifest, e.path),
-            Some(Recipe::Assembly(a)) => (a.manifest, a.path),
-            None => return Ok(()),
-        };
-        let before = self
-            .load_manifest(&tree)?
-            .remove(&path)
-            .ok_or(RepoError::FileNotFound(path))?;
-        self.references(&before, out, depth + 1)
+        Err(invalid("recipe history limit exceeded"))
     }
 
     fn use_counts(&self, tree: &Manifest) -> Result<UseCounts, RepoError> {

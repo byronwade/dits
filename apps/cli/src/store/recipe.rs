@@ -1,11 +1,15 @@
 //! Reading and publishing immutable recipe roots. Only the recipe is new.
 //! Its input is always another recorded entry, never a working file.
 
-use std::io;
+use std::{collections::BTreeMap, io};
 
 use dits_core::{
     assemble::{Assembly, Piece},
-    recipe::{Edit, Recipe, Transform, MAX_DEPTH, MAX_RECIPE},
+    range_index::{Plan, WIDTH},
+    recipe::{
+        Edit, Patch, Recipe, Transform, MAX_DEPTH, MAX_FUSED_BYTES, MAX_FUSED_ITEMS, MAX_LINKS,
+        MAX_RECIPE,
+    },
 };
 
 use super::{ContentMap, ContentSink, ObjectError, ObjectStore, RepoError, Repository};
@@ -55,34 +59,80 @@ impl Repository {
         Ok(Some(recipe))
     }
 
-    pub(super) fn resolve_recipe(
-        &self,
-        recipe: Recipe,
-        depth: usize,
-    ) -> Result<ContentMap, RepoError> {
-        if depth >= MAX_DEPTH {
-            return Err(invalid("recipe depth limit exceeded"));
+    /// Resolve dependencies iteratively. A run of aligned local operations
+    /// reads its source exactly once per window. Grouping is an in-memory
+    /// optimization only: the immutable recipe still names its direct input.
+    pub(super) fn resolve_recipe(&self, mut recipe: Recipe) -> Result<ContentMap, RepoError> {
+        enum Step {
+            Assembly(Vec<Piece>),
+            Edit { edit: Edit, size: u64, local: Option<History> },
         }
-        let size = recipe.output_size().map_err(invalid)?;
-        match recipe {
-            Recipe::Blocks(blocks) => Ok(ContentMap::blocks(blocks)),
-            Recipe::Assembly(plan) => {
-                let source = self.pinned_source(&plan.manifest, &plan.path)?;
-                if source.size != plan.source_size {
-                    return Err(invalid("assembly source size mismatch"));
-                }
-                let base = self.map_at_depth(&source, depth + 1)?;
-                Ok(ContentMap::assembled(base, plan.pieces))
-            },
-            Recipe::Edit(edit) => {
-                let source = self.pinned_source(&edit.manifest, &edit.path)?;
-                if edit.start + edit.length > source.size {
-                    return Err(invalid("recipe reads past source"));
-                }
-                let map = self.map_at_depth(&source, depth + 1)?;
-                Ok(ContentMap::edited(size, Layer { edit, base: map }))
-            },
+        let mut steps = Vec::new();
+        let mut budget = Budget::default();
+        let mut cost = 0;
+        let mut map = loop {
+            budget.link()?;
+            let size = recipe.output_size().map_err(invalid)?;
+            let input = match recipe {
+                Recipe::Blocks(blocks) => {
+                    if steps.len() >= MAX_DEPTH {
+                        return Err(invalid("recipe depth limit exceeded"));
+                    }
+                    break ContentMap::blocks(blocks);
+                },
+                Recipe::Assembly(plan) => {
+                    let source = self.pinned_source(&plan.manifest, &plan.path)?;
+                    if source.size != plan.source_size {
+                        return Err(invalid("assembly source size mismatch"));
+                    }
+                    steps.push(Step::Assembly(plan.pieces));
+                    source
+                },
+                Recipe::Edit(edit) => {
+                    let source = self.pinned_source(&edit.manifest, &edit.path)?;
+                    if edit.start + edit.length > source.size {
+                        return Err(invalid("recipe reads past source"));
+                    }
+                    let plan = Plan::new(source.size, &edit).ok();
+                    let fuse = match (steps.last_mut(), &plan) {
+                        (Some(Step::Edit { local: Some(history), .. }), Some(p))
+                            if budget.accepts(cost, p, &edit) =>
+                        {
+                            Some((history, p))
+                        },
+                        _ => None,
+                    };
+                    if let Some((history, p)) = fuse {
+                        history.prepend(edit, p);
+                    } else {
+                        steps.push(Step::Edit {
+                            edit,
+                            size,
+                            local: plan.map(|_| History::default()),
+                        });
+                    }
+                    source
+                },
+            };
+            if steps.len() > MAX_DEPTH {
+                return Err(invalid("recipe depth limit exceeded"));
+            }
+            let Some(next) = self.recipe(&input)? else {
+                break self.ordinary_map(&input)?;
+            };
+            cost = input.chunks[0].size as usize;
+            recipe = next;
+        };
+        for step in steps.into_iter().rev() {
+            map = match step {
+                Step::Assembly(pieces) => ContentMap::assembled(map, pieces),
+                Step::Edit { edit, size, local } => {
+                    let prior = local.filter(|h| !h.edits.is_empty());
+                    ContentMap::edited(size, Layer { edit, base: map, prior })
+                },
+            };
         }
+        Ok(map)
     }
 
     fn pinned_source(&self, id: &Hash, path: &str) -> Result<ManifestEntry, RepoError> {
@@ -221,11 +271,99 @@ impl Repository {
     }
 }
 
+#[derive(Default)]
+struct Budget {
+    links: usize,
+    bytes: usize,
+    items: usize,
+}
+
+impl Budget {
+    fn link(&mut self) -> Result<(), RepoError> {
+        self.links += 1;
+        if self.links > MAX_LINKS {
+            return Err(invalid("recipe history limit exceeded"));
+        }
+        Ok(())
+    }
+
+    /// Unfused steps retain their original depth allowance, including
+    /// old, large recipes. Only additional fused operations are charged.
+    fn accepts(&mut self, bytes: usize, plan: &Plan, edit: &Edit) -> bool {
+        let sites = match &edit.transform {
+            Transform::Sites(s) => s.offsets().len(),
+            _ => 0,
+        };
+        let items = plan.touched() + sites + edit.patches.len();
+        if self.bytes + bytes > MAX_FUSED_BYTES || self.items + items > MAX_FUSED_ITEMS {
+            return false;
+        }
+        self.bytes += bytes;
+        self.items += items;
+        true
+    }
+}
+
+/// Newest first, applied oldest first. Each leaf lists only operations
+/// that could affect it. Plan guarantees no shifting or cross-leaf state.
+#[derive(Debug, Default)]
+struct History {
+    edits:  Vec<Edit>,
+    leaves: BTreeMap<u32, Vec<usize>>,
+    pairs:  bool,
+}
+
+impl History {
+    fn prepend(&mut self, edit: Edit, plan: &Plan) {
+        for &index in plan.indices() {
+            self.leaves.entry(index).or_default().push(self.edits.len());
+        }
+        self.pairs |= edit.transform.needs_pairs();
+        self.edits.push(edit);
+    }
+
+    fn intersects(&self, offset: u64, end: u64) -> bool {
+        self.leaves
+            .range((offset / WIDTH) as u32..end.div_ceil(WIDTH) as u32)
+            .next()
+            .is_some()
+    }
+
+    fn apply(&self, mut offset: u64, mut out: &mut [u8]) -> Result<(), ObjectError> {
+        while !out.is_empty() {
+            let n = (WIDTH - offset % WIDTH).min(out.len() as u64) as usize;
+            let (leaf, rest) = out.split_at_mut(n);
+            if let Some(indices) = self.leaves.get(&((offset / WIDTH) as u32)) {
+                for &index in indices.iter().rev() {
+                    let edit = &self.edits[index];
+                    edit.transform.apply(offset, leaf).map_err(bad_data)?;
+                    correct(&edit.patches, offset, leaf);
+                }
+            }
+            offset += n as u64;
+            out = rest;
+        }
+        Ok(())
+    }
+}
+
+fn correct(patches: &[Patch], offset: u64, out: &mut [u8]) {
+    let end = offset + out.len() as u64;
+    let first = patches.partition_point(|p| p.at + p.remove <= offset);
+    for p in patches[first..].iter().take_while(|p| p.at < end) {
+        let start = p.at.max(offset);
+        let stop = (p.at + p.remove).min(end);
+        out[(start - offset) as usize..(stop - offset) as usize]
+            .copy_from_slice(&p.data[(start - p.at) as usize..(stop - p.at) as usize]);
+    }
+}
+
 /// A resolved layer can serve the virtual file in arbitrary order.
 #[derive(Debug)]
 pub(super) struct Layer {
     pub(super) edit: Edit,
     pub(super) base: ContentMap,
+    prior:           Option<History>,
 }
 
 impl Layer {
@@ -233,7 +371,7 @@ impl Layer {
     /// identical ranges. The full BLAKE3 still consumes every logical byte.
     pub(super) fn period(&self) -> Option<u64> {
         let edit = &self.edit;
-        if !edit.patches.is_empty() {
+        if self.prior.is_some() || !edit.patches.is_empty() {
             return None;
         }
         let period = self
@@ -289,6 +427,13 @@ impl Layer {
     }
 
     pub(super) fn matches_template(&self, offset: u64, end: u64) -> bool {
+        if self
+            .prior
+            .as_ref()
+            .is_some_and(|h| h.intersects(offset, end))
+        {
+            return false;
+        }
         let edit = &self.edit;
         if let Transform::Region { begin, length, .. } | Transform::Words { begin, length, .. } =
             edit.transform
@@ -356,11 +501,15 @@ impl Layer {
             return Ok(());
         }
         let transform = &self.edit.transform;
-        if transform.needs_pairs() && (offset & 1 != 0 || out.len() & 1 != 0) {
+        let pairs = transform.needs_pairs() || self.prior.as_ref().is_some_and(|h| h.pairs);
+        if pairs && (offset & 1 != 0 || out.len() & 1 != 0) {
             // Pull the adjoining byte for an odd seek into a word.
             let skip = (offset & 1) as usize;
             let mut aligned = vec![0; (skip + out.len()).next_multiple_of(2)];
             self.raw(objects, offset & !1, &mut aligned)?;
+            if let Some(history) = &self.prior {
+                history.apply(offset & !1, &mut aligned)?;
+            }
             transform
                 .apply(offset & !1, &mut aligned)
                 .map_err(bad_data)?;
@@ -368,6 +517,9 @@ impl Layer {
             return Ok(());
         }
         self.raw(objects, offset, out)?;
+        if let Some(history) = &self.prior {
+            history.apply(offset, out)?;
+        }
         transform.apply(offset, out).map_err(bad_data)
     }
 
@@ -402,13 +554,7 @@ impl Layer {
             }
         }
         self.projected(objects, offset, out)?;
-        let first = patches.partition_point(|p| p.at + p.remove <= offset);
-        for p in patches[first..].iter().take_while(|p| p.at < end) {
-            let start = p.at.max(offset);
-            let stop = (p.at + p.remove).min(end);
-            out[(start - offset) as usize..(stop - offset) as usize]
-                .copy_from_slice(&p.data[(start - p.at) as usize..(stop - p.at) as usize]);
-        }
+        correct(patches, offset, out);
         Ok(())
     }
 }
@@ -531,7 +677,7 @@ impl Repository {
             (_, false) => None,
             _ => return Err(invalid("unsupported indexed operation")),
         };
-        let map = self.resolve_recipe(recipe.clone(), 0)?;
+        let map = self.resolve_recipe(recipe.clone())?;
         let hash = match &proof {
             Some(proof) => proof.compute(self, &map)?.hash,
             None => map.replay(self.objects(), &mut super::VerifyOnly)?,

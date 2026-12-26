@@ -125,3 +125,82 @@ fn index_directory_cannot_redirect_cache_output() {
     assert!(f.repo.build_verification_index(&entry).is_err());
     assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn fused_histories_keep_direct_inputs_and_apply_overlapping_words_and_patches_in_order() {
+    let f = Fixture::new();
+    let tile = media(197, 65536);
+    let first = f.commit_file("m.raw", &tile);
+    let mut movie = source(&f.repo, first);
+    movie.repeat = 66;
+    let (start, base) = f.repo.commit_edit(first, "loop", movie, "source").unwrap();
+    f.repo.build_verification_index(&base).unwrap();
+    let mut expected = tile.repeat(66);
+    let mut parent = start.hash;
+    let mut rolls = 0;
+    for i in 0..65 {
+        let mut edit = source(&f.repo, parent);
+        let at = WIDTH as usize - 12 + (i % 3) * 2;
+        match i % 3 {
+            0 => {
+                edit.transform = Transform::Words {
+                    bits:   16,
+                    delta:  257,
+                    begin:  at as u64,
+                    length: 28,
+                    period: 2,
+                    active: 2,
+                };
+                for pair in expected[at..at + 28].chunks_exact_mut(2) {
+                    let value = u16::from_le_bytes([pair[0], pair[1]]).saturating_add(257);
+                    pair.copy_from_slice(&value.to_le_bytes());
+                }
+            },
+            1 => {
+                let data = media(i as u64, 19);
+                edit.patches.push(Patch {
+                    at:     at as u64 + 1,
+                    remove: 19,
+                    data:   data.clone(),
+                });
+                expected[at + 1..at + 20].copy_from_slice(&data);
+            },
+            _ => {
+                edit.transform = Transform::Region {
+                    begin:  at as u64 + 1,
+                    length: 17,
+                    delta:  -5,
+                    period: 1,
+                    active: 1,
+                };
+                for byte in &mut expected[at + 1..at + 18] {
+                    *byte = byte.saturating_sub(5);
+                }
+            },
+        }
+        let (commit, entry) = f
+            .repo
+            .commit_indexed_edit(parent, &format!("grade{i}"), edit.clone(), "grade")
+            .unwrap();
+        assert_eq!(entry.content_hash, Hasher::hash(&expected));
+        assert_eq!(f.repo.recipe(&entry).unwrap(), Some(dits_core::recipe::Recipe::Edit(edit)));
+        let map = f.repo.content_map(&entry).unwrap();
+        for (offset, len) in [(WIDTH - 11, 25), (WIDTH - 1, 1), (WIDTH + 1, 4), (3, 1)] {
+            let mut bytes = vec![0; len];
+            assert_eq!(map.read_at(f.repo.objects(), offset, &mut bytes).unwrap(), len);
+            assert_eq!(bytes, expected[offset as usize..][..len]);
+        }
+        let state = f.read(&format!(".dits/verification-v1/{}", entry.content_hash));
+        if &state[16..48] == base.content_hash.as_bytes() {
+            rolls += 1;
+        }
+        if i % 16 == 0 {
+            assert!(f.repo.reconstruct_entry_bytes(&entry).unwrap() == expected);
+            f.repo.file_stats_for_commit(&commit.hash).unwrap();
+        }
+        parent = commit.hash;
+    }
+    assert!(rolls > 6);
+    assert_eq!(f.head(), first);
+    assert_eq!(f.read("m.raw"), tile);
+}

@@ -16,6 +16,11 @@ pub const MAX_BLOCK_SIZE: u32 = 16 << 20;
 pub const MAX_PATCHES: usize = 1 << 18;
 pub const MAX_LITERAL: usize = 8 << 20;
 pub const MAX_DEPTH: usize = 12;
+/// An aligned run can be fused into one range-reader layer. These
+/// additional limits apply to the complete path to a single source.
+pub const MAX_LINKS: usize = 1024;
+pub const MAX_FUSED_BYTES: usize = 64 << 20;
+pub const MAX_FUSED_ITEMS: usize = 1 << 20;
 pub(crate) const MAX_PATH: usize = 4096;
 
 type Result<T> = std::result::Result<T, &'static str>;

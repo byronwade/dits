@@ -4,7 +4,7 @@
 //! No inode timestamp or user-provided range is proof of unchanged bytes.
 use std::{collections::HashMap, ops::Range, os::fd::AsRawFd};
 
-use dits_core::recipe::{Edit, Patch, Recipe, Transform, MAX_DEPTH};
+use dits_core::recipe::{Edit, Patch, Recipe, Transform, MAX_LINKS};
 
 use super::*;
 use crate::store::range_index::Proof;
@@ -62,75 +62,73 @@ impl Regions {
 
     /// This path accepts only verified block maps and aligned local edits.
     /// Even a single nonzero byte makes the whole block potentially live.
-    fn recorded(
-        &mut self,
-        repo: &Repository,
-        entry: &ManifestEntry,
-        depth: usize,
-    ) -> Result<(), RepoError> {
-        if depth >= MAX_DEPTH {
-            return Err(invalid("sparse recipe depth limit"));
-        }
-        match repo.recipe(entry)? {
-            Some(Recipe::Blocks(blocks)) => {
-                let mut properties = HashMap::new();
-                let mut checked = 0_u64;
-                let mut start = 0_u64;
-                for block in blocks {
-                    if let std::collections::hash_map::Entry::Vacant(slot) =
-                        properties.entry(block.hash)
-                    {
-                        checked += u64::from(block.size);
-                        if checked > MAX_COMPARE {
-                            return Err(invalid(LIMITED));
+    fn recorded(&mut self, repo: &Repository, entry: &ManifestEntry) -> Result<(), RepoError> {
+        let mut current = std::borrow::Cow::Borrowed(entry);
+        for _ in 0..MAX_LINKS {
+            let entry = current.as_ref();
+            match repo.recipe(entry)? {
+                Some(Recipe::Blocks(blocks)) => {
+                    let mut properties = HashMap::new();
+                    let mut checked = 0_u64;
+                    let mut start = 0_u64;
+                    for block in blocks {
+                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                            properties.entry(block.hash)
+                        {
+                            checked += u64::from(block.size);
+                            if checked > MAX_COMPARE {
+                                return Err(invalid(LIMITED));
+                            }
+                            let body = repo.objects().load_chunk(&block.hash)?;
+                            slot.insert((body.data.len(), body.data.iter().all(|&b| b == 0)));
                         }
-                        let body = repo.objects().load_chunk(&block.hash)?;
-                        slot.insert((body.data.len(), body.data.iter().all(|&b| b == 0)));
-                    }
-                    let (size, zero) = properties[&block.hash];
-                    if size != block.size as usize {
-                        return Err(invalid("sparse block length mismatch"));
-                    }
-                    let bytes = u64::from(block.size) * u64::from(block.count);
-                    if !zero {
-                        self.cover(start, bytes)?;
-                    }
-                    start += bytes;
-                }
-                if start != entry.size {
-                    return Err(invalid("sparse block total mismatch"));
-                }
-            },
-            Some(Recipe::Edit(edit)) => {
-                let source = repo
-                    .load_manifest(&edit.manifest)?
-                    .remove(&edit.path)
-                    .ok_or_else(|| invalid("missing sparse source"))?;
-                // The same complete effect list used in root authentication.
-                dits_core::range_index::Plan::new(source.size, &edit).map_err(invalid)?;
-                self.recorded(repo, &source, depth + 1)?;
-                match edit.transform {
-                    Transform::Identity => {},
-                    Transform::Sites(sites) => {
-                        for &at in sites.offsets() {
-                            self.cover(at, u64::from(sites.width()))?;
+                        let (size, zero) = properties[&block.hash];
+                        if size != block.size as usize {
+                            return Err(invalid("sparse block length mismatch"));
                         }
-                    },
-                    Transform::Region { begin, length, .. }
-                    | Transform::Words { begin, length, .. } => self.cover(begin, length)?,
-                    _ => return Err(invalid("unsupported sparse transform")),
-                }
-                for patch in edit.patches {
-                    self.cover(patch.at, patch.remove)?;
-                }
-            },
-            _ => {
-                return Err(invalid(
-                    "sparse comparison requires a recorded block map or a local edit of it",
-                ))
-            },
+                        let bytes = u64::from(block.size) * u64::from(block.count);
+                        if !zero {
+                            self.cover(start, bytes)?;
+                        }
+                        start += bytes;
+                    }
+                    if start != entry.size {
+                        return Err(invalid("sparse block total mismatch"));
+                    }
+                    return Ok(());
+                },
+                Some(Recipe::Edit(edit)) => {
+                    let source = repo
+                        .load_manifest(&edit.manifest)?
+                        .remove(&edit.path)
+                        .ok_or_else(|| invalid("missing sparse source"))?;
+                    // The same complete effect list used in root
+                    // authentication.
+                    dits_core::range_index::Plan::new(source.size, &edit).map_err(invalid)?;
+                    current = std::borrow::Cow::Owned(source);
+                    match edit.transform {
+                        Transform::Identity => {},
+                        Transform::Sites(sites) => {
+                            for &at in sites.offsets() {
+                                self.cover(at, u64::from(sites.width()))?;
+                            }
+                        },
+                        Transform::Region { begin, length, .. }
+                        | Transform::Words { begin, length, .. } => self.cover(begin, length)?,
+                        _ => return Err(invalid("unsupported sparse transform")),
+                    }
+                    for patch in edit.patches {
+                        self.cover(patch.at, patch.remove)?;
+                    }
+                },
+                _ => {
+                    return Err(invalid(
+                        "sparse comparison requires a recorded block map or a local edit of it",
+                    ))
+                },
+            }
         }
-        Ok(())
+        Err(invalid("sparse recipe history limit"))
     }
 
     fn union(mut self, size: u64) -> Result<Vec<Range<u64>>, RepoError> {
@@ -222,7 +220,7 @@ fn compare(
         ));
     }
     let mut regions = Regions::default();
-    regions.recorded(repo, entry, 0)?;
+    regions.recorded(repo, entry)?;
     regions.physical(file, entry.size)?;
     let map = repo.content_map(entry)?;
     let mut old = vec![0; WINDOW];

@@ -129,7 +129,7 @@ impl Repository {
         }
         // Prove the exact target from the recorded base and serialized form.
         let replay = self
-            .resolve_recipe(recipe.clone(), 0)?
+            .resolve_recipe(recipe.clone())?
             .replay(self.objects(), &mut VerifyOnly)?;
         if replay != hash {
             return Err(invalid("candidate did not reproduce the input file"));

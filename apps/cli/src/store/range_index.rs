@@ -22,6 +22,10 @@ const DIRECTORY: &str = "verification-v1";
 const FULL: &[u8; 8] = b"DTSB3IX\x01";
 const DELTA: &[u8; 8] = b"DTSB3DL\x01";
 const MAX_NODES: usize = MAX_TOUCHED * 24;
+// At this many local overlays, roll the next update up against the
+// original full table. Reading the next proof remains bounded even when
+// many hundreds of direct-parent recipes accumulate.
+const ROLL_UP: usize = 8;
 const REBUILD: &str = "missing or invalid verification index. Rebuild it with dits cat FILE \
                        --source REV --verify-only --build-index";
 
@@ -76,13 +80,15 @@ impl Repository {
     }
 }
 
-fn array<const N: usize>(file: &mut File) -> Result<[u8; N], RepoError> {
+fn array<const N: usize>(file: &mut impl Read) -> Result<[u8; N], RepoError> {
     let mut buf = [0; N];
     file.read_exact(&mut buf).map_err(|_| invalid(REBUILD))?;
     Ok(buf)
 }
 
 struct Cached {
+    anchor:   Hash,
+    depth:    usize,
     full:     File,
     overlays: BTreeMap<u32, Value>,
 }
@@ -95,7 +101,7 @@ impl Cached {
         let slots = 2 * (leaf_count(size).map_err(invalid)? - 1);
         let mut visited = BTreeSet::new();
         let mut overlays = BTreeMap::new();
-        for _ in 0..=MAX_DEPTH {
+        for depth in 0..=MAX_DEPTH {
             if !visited.insert(id) {
                 return Err(invalid(REBUILD));
             }
@@ -117,7 +123,7 @@ impl Cached {
                 return Err(invalid(REBUILD));
             }
             if &header == FULL && len == 16 + u64::from(slots) * 32 {
-                return Ok(Self { full: file, overlays });
+                return Ok(Self { anchor: id, depth, full: file, overlays });
             }
             if &header != DELTA {
                 return Err(invalid(REBUILD));
@@ -160,6 +166,7 @@ pub(super) struct Proof {
     parent:   Hash,
     plan:     Plan,
     siblings: BTreeMap<u32, Value>,
+    compact:  Option<Cached>,
 }
 
 impl Proof {
@@ -186,7 +193,9 @@ impl Proof {
         if old.hash != entry.content_hash {
             return Err(invalid(REBUILD));
         }
-        Ok(Self { size: entry.size, parent: entry.content_hash, plan, siblings })
+        let compact =
+            (cache.depth >= ROLL_UP || cache.overlays.len() >= MAX_NODES).then_some(cache);
+        Ok(Self { size: entry.size, parent: entry.content_hash, plan, siblings, compact })
     }
 
     pub(super) fn compute(&self, repo: &Repository, map: &ContentMap) -> Result<Update, RepoError> {
@@ -220,16 +229,42 @@ impl Proof {
         if path.try_exists()? {
             return Ok(());
         }
-        let mut bytes = DELTA.to_vec();
-        bytes.extend(self.size.to_le_bytes());
-        bytes.extend(self.parent.as_bytes());
-        bytes.extend((result.replacements.len() as u32).to_le_bytes());
-        for (slot, value) in result.replacements {
-            bytes.extend(slot.to_le_bytes());
-            bytes.extend(value);
-        }
         let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-        temp.write_all(&bytes)?;
+        let mut values = BTreeMap::new();
+        let parent = if let Some(cache) = &self.compact {
+            values.clone_from(&cache.overlays);
+            cache.anchor
+        } else {
+            self.parent
+        };
+        values.extend(result.replacements);
+        if values.len() > MAX_NODES {
+            // Roll a very broad update into a new local table, streaming
+            // the old slots in order. A corrupt *unused* hint is still
+            // untrusted and will fail the ordinary old-root check at use.
+            let cache = self.compact.as_ref().ok_or_else(|| invalid(REBUILD))?;
+            let mut file = &cache.full;
+            file.rewind()?;
+            let slots = 2 * (leaf_count(self.size).map_err(invalid)? - 1);
+            let mut input = io::BufReader::new(file);
+            temp.write_all(&array::<16>(&mut input)?)?;
+            let mut writer = io::BufWriter::new(&mut temp);
+            for slot in 1..=slots {
+                let old = array::<32>(&mut input)?;
+                writer.write_all(values.get(&slot).unwrap_or(&old))?;
+            }
+            writer.flush()?;
+        } else {
+            let mut bytes = DELTA.to_vec();
+            bytes.extend(self.size.to_le_bytes());
+            bytes.extend(parent.as_bytes());
+            bytes.extend((values.len() as u32).to_le_bytes());
+            for (slot, value) in values {
+                bytes.extend(slot.to_le_bytes());
+                bytes.extend(value);
+            }
+            temp.write_all(&bytes)?;
+        }
         temp.as_file().sync_data()?;
         match temp.persist_noclobber(path) {
             Ok(_) => Ok(()),

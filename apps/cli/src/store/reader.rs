@@ -516,17 +516,13 @@ impl Seek for EntryReader<'_> {
 impl Repository {
     /// Find out where the bytes of a recorded file come from.
     pub fn content_map(&self, entry: &ManifestEntry) -> Result<ContentMap, RepoError> {
-        self.map_at_depth(entry, 0)
+        if let Some(recipe) = self.recipe(entry)? {
+            return self.resolve_recipe(recipe);
+        }
+        self.ordinary_map(entry)
     }
 
-    pub(super) fn map_at_depth(
-        &self,
-        entry: &ManifestEntry,
-        depth: usize,
-    ) -> Result<ContentMap, RepoError> {
-        if let Some(recipe) = self.recipe(entry)? {
-            return self.resolve_recipe(recipe, depth);
-        }
+    pub(super) fn ordinary_map(&self, entry: &ManifestEntry) -> Result<ContentMap, RepoError> {
         let mut map = ContentMap::default();
         match self.entry_body(entry)? {
             Body::Text(data) => map.push(data.len() as u64, Source::Literal(data.into())),
