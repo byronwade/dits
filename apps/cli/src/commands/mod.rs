@@ -33,6 +33,7 @@ pub mod media_edit;
 pub mod opus_gain;
 pub mod prepare_hevc;
 pub mod relight;
+pub mod reverse;
 pub mod roundtrip;
 pub mod samples;
 pub mod shortlog;

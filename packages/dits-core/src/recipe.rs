@@ -10,6 +10,7 @@ use crate::{
     lighting::{Frame, Key, Lighting, MAX_KEYS},
     prores::{Policy, Run, MAX_DRIFT},
     residual::{Part, Residual, MAX_MODEL},
+    reverse::Reverse,
     samples::{Field, Format, Samples},
     sites::{Sites, MAX_PATTERN},
     strided::Strided,
@@ -505,6 +506,12 @@ impl Recipe {
                             out.extend([2, *value]);
                             put_integer(&mut out, *length);
                         }
+                        Piece::Reverse(r) => {
+                            out.push(6);
+                            for value in r.parameters() {
+                                put_integer(&mut out, value);
+                            }
+                        }
                         Piece::Prefix(p) => {
                             out.push(5);
                             put_integer(&mut out, p.at);
@@ -769,6 +776,13 @@ impl Recipe {
                             value: input.byte()?,
                             length: input.integer()?,
                         },
+                        6 => Piece::Reverse(Reverse::new(
+                            input.integer()?,
+                            input.integer()?,
+                            input.integer()?,
+                            input.integer()?,
+                            input.integer()?,
+                        )?),
                         5 => {
                             let small =
                                 |n: u64| u32::try_from(n).map_err(|_| "escaped field too large");

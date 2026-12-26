@@ -62,6 +62,8 @@ enum Commands {
     OpusGain(commands::opus_gain::OpusGainArgs),
     /// Scale PCM audio or 3D coordinates, or edit a repeated binary field
     Samples(commands::samples::SampleArgs),
+    /// Mirror a photo or reverse complete PCM frames or fixed-width records
+    Reverse(commands::reverse::ReverseArgs),
     /// Prepare a fresh coefficient-preserving JPEG for fixed-width shifts
     PrepareJpeg(commands::jpeg::PrepareJpegArgs),
     /// Shift luma in an existing or prepared baseline JPEG
@@ -1219,6 +1221,7 @@ async fn main() {
         Commands::Relight(_) => "relight",
         Commands::OpusGain(_) => "opus-gain",
         Commands::Samples(_) => "samples",
+        Commands::Reverse(_) => "reverse",
         Commands::PrepareJpeg(_) => "prepare-jpeg",
         Commands::JpegShift(_) => "jpeg-shift",
         Commands::MatrixScale(_) => "matrix-scale",
@@ -1338,6 +1341,7 @@ async fn main() {
         Commands::Relight(args) => commands::relight::record(args),
         Commands::OpusGain(args) => commands::opus_gain::record(args),
         Commands::Samples(args) => commands::samples::record(args),
+        Commands::Reverse(args) => commands::reverse::record(args),
         Commands::PrepareJpeg(args) => commands::jpeg::prepare(args),
         Commands::JpegShift(args) => commands::jpeg::record(args),
         Commands::MatrixScale(args) => commands::matrix_scale::record(args),

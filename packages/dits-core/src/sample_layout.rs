@@ -19,6 +19,8 @@ pub enum Container {
 pub struct Layout {
     pub primary: Field,
     pub red: Option<Field>,
+    /// All channels of one PCM sample instant, when present.
+    pub audio_frame_bytes: Option<u64>,
 }
 
 impl Container {
@@ -70,6 +72,7 @@ fn stl(prefix: &[u8], size: u64) -> Result<Layout> {
     // Normal and attribute bytes are left intact. Only vertex coordinates
     // participate in the scale.
     Ok(Layout {
+        audio_frame_bytes: None,
         primary: Field {
             format: Format::F32Le,
             start: 96,
@@ -186,6 +189,7 @@ fn sound(bytes: &[u8], size: u64, big: bool) -> Result<Layout> {
                 return Err("incomplete audio frames");
             }
             return Ok(Layout {
+                audio_frame_bytes: Some(width),
                 primary: Field::packed(format, at as u64 + skip, n)?,
                 red: None,
             });
@@ -277,6 +281,7 @@ fn ply(prefix: &[u8], size: u64) -> Result<Layout> {
         return Err("invalid PLY vertex area");
     }
     Ok(Layout {
+        audio_frame_bytes: None,
         primary: Field {
             format,
             start,

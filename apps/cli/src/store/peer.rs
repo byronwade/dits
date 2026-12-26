@@ -15,7 +15,7 @@ pub(crate) const PROTOCOL: u32 = 1;
 // Capability generation, independent of the binary recipe envelope.
 // Generation two adds bounded history fusion and kind-4 reapplication.
 // An older receiver rejects this at the tip before ingesting objects.
-const RECIPE_GENERATION: u32 = 9;
+const RECIPE_GENERATION: u32 = 10;
 const MAX_HEADER: u64 = 4096;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -260,6 +260,7 @@ mod tip_compatibility {
             (3, true),
             (4, true),
             (8, true),
+            (9, true),
             (RECIPE_GENERATION, true),
             (RECIPE_GENERATION + 1, false),
         ] {

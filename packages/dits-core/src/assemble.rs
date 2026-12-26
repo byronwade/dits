@@ -6,6 +6,7 @@ use crate::{
     entropy::{Prefix, MAX_BUFFER},
     prores::Run,
     recipe::{MAX_LITERAL, MAX_LOGICAL, MAX_PATH},
+    reverse::Reverse,
     Hash,
 };
 
@@ -22,6 +23,7 @@ pub enum Piece {
     ProRes(Run),
     Column(Column),
     Prefix(Prefix),
+    Reverse(Reverse),
 }
 
 impl Piece {
@@ -32,6 +34,7 @@ impl Piece {
             Self::ProRes(run) => run.output_len(),
             Self::Column(field) => field.layout().length,
             Self::Prefix(p) => u64::from(p.output),
+            Self::Reverse(r) => r.length(),
         }
     }
 }
@@ -45,6 +48,67 @@ pub struct Assembly {
 }
 
 impl Assembly {
+    /// Reverse one rectangular region of fixed-width data and retain
+    /// both surrounding ranges at their original offsets.
+    pub fn reverse(
+        manifest: Hash,
+        path: String,
+        source_size: u64,
+        op: Reverse,
+    ) -> Result<Self, &'static str> {
+        let (at, end) = (op.start(), op.start() + op.length());
+        let mut pieces = Vec::with_capacity(3);
+        if at > 0 {
+            pieces.push(Piece::Copy { at: 0, length: at });
+        }
+        pieces.push(Piece::Reverse(op));
+        if end < source_size {
+            pieces.push(Piece::Copy {
+                at: end,
+                length: source_size - end,
+            });
+        }
+        let plan = Self {
+            manifest,
+            path,
+            source_size,
+            pieces,
+        };
+        plan.output_size()?;
+        Ok(plan)
+    }
+
+    /// The optional copies must be exactly the untouched prefix and suffix.
+    pub fn reversal(&self) -> Option<Reverse> {
+        let reverse = match self.pieces.as_slice() {
+            [Piece::Reverse(r)] if r.start() == 0 && r.length() == self.source_size => r,
+            [Piece::Copy { at: 0, length }, Piece::Reverse(r)]
+                if *length == r.start() && r.start() + r.length() == self.source_size =>
+            {
+                r
+            }
+            [Piece::Reverse(r), Piece::Copy { at, length }]
+                if r.start() == 0
+                    && *at == r.length()
+                    && at.checked_add(*length) == Some(self.source_size) =>
+            {
+                r
+            }
+            [Piece::Copy {
+                at: 0,
+                length: prefix,
+            }, Piece::Reverse(r), Piece::Copy { at, length }]
+                if *prefix == r.start()
+                    && *at == r.start() + r.length()
+                    && at.checked_add(*length) == Some(self.source_size) =>
+            {
+                r
+            }
+            _ => return None,
+        };
+        Some(*reverse)
+    }
+
     /// A column operation keeps every byte outside the record area in
     /// place, including the size table itself.
     pub fn column(
@@ -162,6 +226,12 @@ impl Assembly {
                     budget = budget.checked_sub(bytes.len()).ok_or("too many literals")?
                 }
                 Piece::Fill { .. } => {}
+                Piece::Reverse(_) => {
+                    if self.reversal().is_none() {
+                        return Err("invalid reversal or surrounding copies");
+                    }
+                    copied = true;
+                }
                 Piece::Prefix(p) => {
                     p.validate(self.source_size)?;
                     left_in = left_in.checked_sub(p.input).ok_or("escaped input limit")?;

@@ -33,3 +33,4 @@ Current records:
 - [`0011-record-fields.md`](0011-record-fields.md)
 - [`0012-local-bisect.md`](0012-local-bisect.md)
 - [`0013-escaped-prefix.md`](0013-escaped-prefix.md)
+- [`0014-record-reversal.md`](0014-record-reversal.md)

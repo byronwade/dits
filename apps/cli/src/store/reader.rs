@@ -91,6 +91,7 @@ enum Source {
     Chunk(Hash, u64),
     Copy(u64),
     Fill(u8),
+    Reverse(dits_core::reverse::Reverse),
     Video(Arc<Video>),
     Column(Arc<dits_core::column::Index>),
 }
@@ -193,6 +194,7 @@ impl ContentMap {
                     Piece::Copy { at, .. } => Source::Copy(at),
                     Piece::Literal(bytes) => Source::Literal(bytes.into()),
                     Piece::Fill { value, .. } => Source::Fill(value),
+                    Piece::Reverse(op) => Source::Reverse(op),
                     Piece::Prefix(p) => {
                         let mut input = vec![0; p.input as usize];
                         if source.read_at(objects, p.at, &mut input)? != input.len() {
@@ -431,6 +433,11 @@ impl ContentMap {
                 Source::Literal(data) => target.copy_from_slice(&data[local as usize..][..n]),
                 Source::Fill(value) => target.fill(*value),
                 Source::Copy(at) => read(at + local, target)?,
+                Source::Reverse(op) => {
+                    if op.read(local, target, &mut read)? != n {
+                        return Err(short());
+                    }
+                },
                 Source::Video(video) => video.read(local, target, &mut read)?,
                 Source::Column(c) => {
                     read(c.source_start() + local, target)?;
@@ -498,7 +505,11 @@ impl ContentMap {
             return Ok(None);
         };
         let (data, unit): (Arc<[u8]>, u64) = match &part.source {
-            Source::Copy(_) | Source::Fill(_) | Source::Video(_) | Source::Column(_) => {
+            Source::Reverse(_)
+            | Source::Copy(_)
+            | Source::Fill(_)
+            | Source::Video(_)
+            | Source::Column(_) => {
                 return Err(ObjectError::Io(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "assembly without source",

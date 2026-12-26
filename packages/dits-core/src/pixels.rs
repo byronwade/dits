@@ -62,6 +62,10 @@ pub struct Layout {
 }
 
 impl Layout {
+    pub(crate) fn stored_rows(self) -> (u64, u64) {
+        (self.start, u64::from(self.row))
+    }
+
     pub fn frame(self) -> Frame {
         self.frame
     }

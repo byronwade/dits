@@ -101,6 +101,7 @@ impl Repository {
         let mut dc = false;
         let mut escaped = false;
         let mut columns = 0;
+        let mut reversals = 0;
         let mut budget = Budget::default();
         let mut cost = 0;
         let mut map = loop {
@@ -122,6 +123,14 @@ impl Repository {
                     source
                 },
                 Recipe::Assembly(plan) => {
+                    if plan.reversal().is_some() {
+                        reversals += 1;
+                        if reversals > 2 {
+                            return Err(invalid(
+                                "too many reversal layers, start from an earlier source",
+                            ));
+                        }
+                    }
                     if plan.pieces.iter().any(|p| matches!(p, Piece::Prefix(_))) {
                         if escaped {
                             return Err(invalid(

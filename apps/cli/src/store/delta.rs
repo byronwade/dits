@@ -113,6 +113,17 @@ impl Repository {
         } else {
             None
         };
+        // Whole-sample reorders often share no long forward runs.
+        // Only skip the ordinary copy search after an exact replay.
+        let mut seek_copies = seek_copies;
+        if seek_copies && size == base.size {
+            if let Some(reverse) = self.reversed_delta(&map, manifest, base, &mut file, full)? {
+                if best.as_ref().is_none_or(|(_, _, n)| reverse.2 < *n) {
+                    best = Some(reverse);
+                    seek_copies = false;
+                }
+            }
+        }
         if seek_copies && size.max(base.size) <= SEARCH_LIMIT {
             // For short exports, also look for moved and duplicated ranges.
             // Do not commit either description until the smaller one wins.
@@ -182,6 +193,52 @@ impl Repository {
             result.new_bytes += bytes;
         }
         Ok(Some(entry))
+    }
+
+    fn reversed_delta(
+        &self,
+        map: &ContentMap,
+        manifest: Hash,
+        base: &ManifestEntry,
+        file: &mut File,
+        full: &Path,
+    ) -> Result<Option<(Recipe, Hash, u64)>, RepoError> {
+        let size = base.size;
+        let mut prefix = vec![0; size.min(dits_core::sample_layout::LIMIT as u64) as usize];
+        if map.read_at(self.objects(), 0, &mut prefix).ok() != Some(prefix.len()) {
+            return Ok(None);
+        }
+        let mut target_hash = None;
+        'candidate: for op in dits_core::reverse::candidates(&prefix, size) {
+            let plan = Assembly::reverse(manifest, base.path.clone(), size, op).map_err(invalid)?;
+            let recipe = Recipe::Assembly(plan);
+            // A candidate can hit a chain limit on a previously edited
+            // file. Ordinary lossless ingest is always available.
+            let Ok(trial) = self.resolve_recipe(recipe.clone()) else {
+                continue;
+            };
+            let mut a = [0u8; 2048];
+            let mut b = [0u8; 2048];
+            for pos in [op.start(), op.start() + op.length() / 2, size.saturating_sub(2048)] {
+                let n = (size - pos).min(a.len() as u64) as usize;
+                file.seek(SeekFrom::Start(pos))?;
+                file.read_exact(&mut a[..n])?;
+                if trial.read_at(self.objects(), pos, &mut b[..n]).ok() != Some(n)
+                    || a[..n] != b[..n]
+                {
+                    continue 'candidate;
+                }
+            }
+            let identity = match target_hash {
+                Some(hash) => hash,
+                None => *target_hash.insert(super::hash_file(full)?.0),
+            };
+            if trial.replay(self.objects(), &mut VerifyOnly)? == identity {
+                let bytes = recipe.encode().map_err(invalid)?.len() as u64;
+                return Ok(Some((recipe, identity, bytes)));
+            }
+        }
+        Ok(None)
     }
 
     fn aligned_delta(

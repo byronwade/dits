@@ -216,7 +216,10 @@ def simulate(args):
                 print("FAILED", row["format"], row.get("case"), row["phase"], row["error"], flush=True)
 
         with endpoint(binary, scratch) as (url, meter):
-            if args.profile == "intervals":
+            if args.profile == "reverse":
+                from reversals import reverse_catalog
+                groups = reverse_catalog
+            elif args.profile == "intervals":
                 from intervals import interval_catalog
                 groups = interval_catalog
             elif args.profile == "matrices":
@@ -312,7 +315,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path, help="new directory for JSON results only")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--binary-source", help="Git commit of the tested binary when different from the harness")
-    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices", "residuals", "lighting", "recorded", "framed", "dc", "dc-tables", "weighted", "intervals"], default="smoke")
+    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices", "residuals", "lighting", "recorded", "framed", "dc", "dc-tables", "weighted", "intervals", "reverse"], default="smoke")
     parser.add_argument("--categories", nargs="+", default=["video", "photo", "audio", "3d", "opaque"])
     parser.add_argument("--inputs", type=Path, help="verified public input directory for recorded, dc or weighted")
     parser.add_argument("--stanford-research", action="store_true", help="include Stanford Bunny in noncommercial research")

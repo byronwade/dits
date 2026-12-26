@@ -33,6 +33,7 @@ pub mod quantize;
 pub mod range_index;
 pub mod recipe;
 pub mod residual;
+pub mod reverse;
 pub mod sample_layout;
 pub mod samples;
 pub mod sites;

@@ -51,6 +51,7 @@ pub fn inspect_file(
             {
                 "escaped bit prefix"
             },
+            Recipe::Assembly(a) if a.reversal().is_some() => "fixed-width reversal",
             Recipe::Assembly(_) => "assembly",
             Recipe::Residual(_) => "entropy-coded residuals",
             Recipe::Reapply(_) => "reapplied edit",
