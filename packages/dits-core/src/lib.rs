@@ -21,6 +21,7 @@ pub mod delivery;
 pub mod hash;
 pub mod lighting;
 pub mod look;
+pub mod pixels;
 pub mod predict;
 pub mod quantize;
 pub mod range_index;
@@ -29,6 +30,7 @@ pub mod residual;
 pub mod sample_layout;
 pub mod samples;
 pub mod sites;
+pub mod strided;
 pub mod y4m;
 
 pub use chunk::{

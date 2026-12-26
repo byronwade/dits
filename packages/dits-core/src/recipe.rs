@@ -9,6 +9,7 @@ use crate::{
     residual::{Part, Residual, MAX_MODEL},
     samples::{Field, Format, Samples},
     sites::{Sites, MAX_PATTERN},
+    strided::Strided,
     Hash,
 };
 
@@ -60,6 +61,7 @@ pub enum Transform {
     Sites(Sites),
     Samples(Samples),
     Lighting(Lighting),
+    Strided(Strided),
     /// Signed 16-bit little-endian samples. Q16 gain, round half up, saturate.
     Gain(i32),
     /// Native, right-aligned unsigned 16-bit little-endian samples. All
@@ -160,6 +162,7 @@ impl Transform {
             Self::Sites(sites) => sites.apply(offset, bytes),
             Self::Samples(s) => s.apply(offset, bytes)?,
             Self::Lighting(light) => light.apply(offset, bytes)?,
+            Self::Strided(light) => light.apply(offset, bytes)?,
             Self::Add {
                 delta,
                 period,
@@ -342,6 +345,9 @@ impl Edit {
             if light.span().1 > predicted || !predicted.is_multiple_of(light.frame().bytes()) {
                 return Err("lighting requires complete frames and in-range keyframes");
             }
+        }
+        if matches!(&self.transform, Transform::Strided(light) if light.span().1 > predicted) {
+            return Err("strided lighting past end of input");
         }
         if let Transform::Samples(samples) = &self.transform {
             if samples.field.end()? > predicted {
@@ -563,9 +569,24 @@ impl Recipe {
                             previous = at + u64::from(sites.width());
                         }
                     }
-                    Transform::Lighting(light) => {
+                    Transform::Lighting(_) | Transform::Strided(_) => {
+                        let light = match &e.transform {
+                            Transform::Lighting(light) => {
+                                out.push(8);
+                                light
+                            }
+                            Transform::Strided(map) => {
+                                out.push(9);
+                                let (offset, row, stride) = map.addressing();
+                                out.extend(offset.to_le_bytes());
+                                out.extend(row.to_le_bytes());
+                                out.extend(stride.to_le_bytes());
+                                map.light()
+                            }
+                            _ => unreachable!(),
+                        };
                         let frame = light.frame();
-                        out.extend([8, frame.code()]);
+                        out.push(frame.code());
                         for v in frame.dimensions().into_iter().chain(light.rect()) {
                             out.extend(v.to_le_bytes());
                         }
@@ -805,7 +826,12 @@ impl Recipe {
                             amount,
                         })
                     }
-                    8 => {
+                    kind @ (8 | 9) => {
+                        let addressing = if kind == 9 {
+                            Some((input.u64()?, input.u32()?, input.u64()?))
+                        } else {
+                            None
+                        };
                         let frame = Frame::decode(input.byte()?, input.u32()?, input.u32()?)?;
                         let rect = [input.u32()?, input.u32()?, input.u32()?, input.u32()?];
                         let count = u16::from_le_bytes(input.array()?) as usize;
@@ -821,7 +847,12 @@ impl Recipe {
                             }
                             keys.push(Key { frame, corners });
                         }
-                        Transform::Lighting(Lighting::new(frame, rect, keys)?)
+                        let light = Lighting::new(frame, rect, keys)?;
+                        if let Some((start, row, stride)) = addressing {
+                            Transform::Strided(Strided::new(light, start, row, stride)?)
+                        } else {
+                            Transform::Lighting(light)
+                        }
                     }
                     _ => return Err("unknown transformation"),
                 };

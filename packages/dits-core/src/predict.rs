@@ -139,6 +139,57 @@ fn estimate(a: &[u8], b: &[u8]) -> usize {
     cost
 }
 
+/// Extend a sampled lookup table with codes seen only later in a movie.
+/// For each such input the first observed output is final. It is safe to
+/// fill a slot exactly once, before the first pixel that depends on it.
+/// Never revise an earlier prediction after residuals have been emitted.
+pub struct TableCompletion {
+    known: Vec<[bool; 256]>,
+    left: usize,
+}
+
+impl TableCompletion {
+    pub fn new(model: &Transform, sample: &[u8]) -> Option<Self> {
+        let Transform::Tables(tables) = model else {
+            return None;
+        };
+        if !(1..=4).contains(&tables.len()) {
+            return None;
+        }
+        let mut known = vec![[false; 256]; tables.len()];
+        for (i, &x) in sample.iter().enumerate() {
+            known[i % tables.len()][x as usize] = true;
+        }
+        let left = known.iter().flatten().filter(|&&v| !v).count();
+        (left > 0).then_some(Self { known, left })
+    }
+
+    pub fn observe(&mut self, model: &mut Transform, pos: u64, old: &[u8], new: &[u8]) {
+        let Transform::Tables(tables) = model else {
+            return;
+        };
+        if self.left == 0 || tables.len() != self.known.len() || old.len() != new.len() {
+            return;
+        }
+        let mut lane = (pos % tables.len() as u64) as usize;
+        for (&x, &y) in old.iter().zip(new) {
+            let slot = &mut self.known[lane][x as usize];
+            if !*slot {
+                *slot = true;
+                tables[lane][x as usize] = y;
+                self.left -= 1;
+                if self.left == 0 {
+                    break;
+                }
+            }
+            lane += 1;
+            if lane == tables.len() {
+                lane = 0
+            }
+        }
+    }
+}
+
 /// Streaming, bounded run encoder. If the budget is exceeded the caller
 /// abandons the candidate without having published any of its bytes.
 #[derive(Default)]

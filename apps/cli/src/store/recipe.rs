@@ -125,7 +125,10 @@ impl Repository {
                     {
                         return Err(invalid("recipe reads past source"));
                     }
-                    let plan = Plan::new(source.size, &edit).ok();
+                    // Strided word fields may cross an index boundary, so
+                    // they need their own range reader even in a local edit.
+                    let plan = Plan::new(source.size, &edit).ok()
+                        .filter(|_| !matches!(&edit.transform,Transform::Strided(s) if s.light().frame().bits()>8));
                     let fuse = match (steps.last_mut(), &plan) {
                         (Some(Step::Edit { local: Some(history), .. }), Some(p))
                             if budget.accepts(cost, p, &edit) =>
@@ -485,7 +488,7 @@ impl Layer {
             .filter(|p| edit.length.is_multiple_of(*p))
             .or_else(|| (edit.repeat > 1).then_some(edit.length))?;
         let align = match &edit.transform {
-            Transform::Samples(_) | Transform::Lighting(_) => return None,
+            Transform::Samples(_) | Transform::Lighting(_) | Transform::Strided(_) => return None,
             Transform::Identity => 1,
             Transform::Add { period, .. } => *period,
             Transform::Tables(t) => t.len() as u64,
@@ -518,7 +521,7 @@ impl Layer {
         };
         let alignment = match &edit.transform {
             Transform::Lighting(_) => 1,
-            Transform::Samples(_) => return None,
+            Transform::Samples(_) | Transform::Strided(_) => return None,
             Transform::Words { period, begin, length, .. }
                 if *begin == 0 && *length == edit.length * edit.repeat =>
             {
@@ -616,16 +619,20 @@ impl Layer {
             return Ok(());
         }
         let transform = &self.edit.transform;
-        if let Transform::Samples(samples) = transform {
-            // This record layout need not be aligned with the start of
-            // the file, verification blocks, or the requested byte range.
-            // No such transform can appear in a fused history.
-            let end = offset + out.len() as u64;
-            let (from, to) = samples.field.cover(offset, end).map_err(bad_data)?;
+        // Unaligned words can straddle verification blocks. These
+        // operations always use a layer of their own.
+        let end = offset + out.len() as u64;
+        let coverage = match transform {
+            Transform::Samples(s) => Some(s.field.cover(offset, end)),
+            Transform::Strided(s) if s.light().frame().bits() > 8 => Some(s.cover(offset, end)),
+            _ => None,
+        };
+        if let Some(span) = coverage {
+            let (from, to) = span.map_err(bad_data)?;
             if (from, to) != (offset, end) {
                 let mut aligned = vec![0; (to - from) as usize];
                 self.raw(objects, from, &mut aligned)?;
-                samples.apply(from, &mut aligned).map_err(bad_data)?;
+                transform.apply(from, &mut aligned).map_err(bad_data)?;
                 let skip = (offset - from) as usize;
                 out.copy_from_slice(&aligned[skip..skip + out.len()]);
                 return Ok(());

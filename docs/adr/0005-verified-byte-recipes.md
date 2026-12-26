@@ -70,6 +70,7 @@ byte zero, after selection and repetition, before corrections.
 | 6 | Mode (u8), field width and count (u32 each), one pattern, then shortest unsigned LEB128 gaps after the previous field, starting at zero. Mode 0 replaces each field with width pattern bytes (1…65,536). Mode 1 maps every field byte through a 256-byte pattern (width 1…16 MiB). Accept 1…1,048,576 disjoint in-bounds fields. |
 | 7 | Sample type (u8), amount (signed i32), start and count (u64 each), stride and active byte count (u32 each). Apply to the first active bytes of each record. Require count > 0, 0 < active ≤ stride, whole active samples and the last active byte inside the prediction. |
 | 8 | Layout (u8), width, height, rectangle left, top, width, height (u32 each), key count (u16), then each frame index (u64) and four signed i32 offsets. See the lighting rules below. |
+| 9 | Offset (u64), row stride (u32), frame stride (u64), followed by the exact body of transform 8 without its tag. All three offsets are measured in bytes. |
 
 Transform 7 type 0 adds −255…255 to unsigned bytes with saturation. Types
 1…6 are signed 16, 24, 32-bit PCM, each little then big endian. Apply the
@@ -91,7 +92,7 @@ The layout byte indexes this zero-based sequence in order.
 3. Codes 9…17 are planar YUV in groups of three (420, 422, 444) for
    10, 12, then 16 bits, all right-aligned little-endian words.
 
-Require tightly packed complete frames. Each dimension must be 1…65,535.
+For transform 8 require tightly packed complete frames. Each dimension must be 1…65,535.
 Round chroma plane dimensions up at odd sizes. For words, use the alignment
 rules for transform 5. Affect gray, RGB or the Y plane. Preserve alpha
 and chroma. A rectangle has positive size and is entirely within the
@@ -108,6 +109,23 @@ along a singleton axis). For the combined offset z, add floor(z + 1/2)
 to each active sample and saturate to the unsigned range of its bit
 depth. A rounded offset of zero is an identity. No color-space or gamma
 conversion occurs. All products fit in signed 128-bit integers.
+
+Transform 9 maps a tightly packed lighting calculation onto a rectangular
+field within another byte stream. The first byte of row y in frame t is
+offset + t × frame stride + y × row stride. Each row contains width pixels,
+including any interleaved alpha. Apply the transform 8 arithmetic to
+the corresponding packed coordinates. The row stride must cover one active
+row, the frame stride must cover all active rows through the last pixel,
+and the last keyed frame must fit. Both strides are positive and at most
+16 TiB. Check all products and sums. The implied packed positions must
+also fit in 16 TiB. Preserve all bytes outside these fields including
+headers, markers, padding and planar chroma. Input words can start at
+odd positions. Round reads out to complete affected samples, then crop.
+Plans cannot fuse unaligned words across verification boundaries.
+The emitting application can parse a container or use explicit offsets.
+Readers never trust or parse the file type to decide replay semantics.
+Bottom-up bitmap writers reflect the rectangle and swap the top and bottom
+corners before encoding the program.
 
 For repeating sources, a cache may reuse one transformed cycle only when
 the effect in every frame of the new cycle is proven identical. Within
@@ -174,8 +192,8 @@ The old reader rejects the new storage value. Do not mix writers on the same
 repository. Use the updated CLI on every peer before writing these entries.
 The fetch handshake advertises a reader generation. Generation 1 reads the
 original kinds 1…3 and transforms through 6. Generation 2 adds kind 4,
-generation 3 adds transform 7, generation 4 adds kind 5 and generation 5
-adds transform 8. A newer reader accepts older senders. An older
+generation 3 adds transform 7, generation 4 adds kind 5, generation 5
+adds transform 8 and generation 6 adds transform 9. A newer reader accepts older senders. An older
 reader rejects an unsupported generation, even on a branch without edits. Unsupported
 versions fail before publication. Export a prior or new version via `dits cat
 FILE --source REV --output NEW_FILE` or a verified archive to move bytes to

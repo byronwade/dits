@@ -11,7 +11,8 @@ use std::{
 
 use dits_core::{
     assemble::{infer, Assembly, SEARCH_LIMIT},
-    predict::{choose, Corrections, OffsetFit},
+    pixels,
+    predict::{choose, Corrections, OffsetFit, TableCompletion},
     recipe::{
         Block, Edit, Patch, Recipe, Transform, MAX_BLOCKS, MAX_BLOCK_SIZE, MAX_DEPTH, MAX_LITERAL,
         MAX_LOGICAL,
@@ -224,6 +225,13 @@ impl Repository {
                     .filter_map(|f| samples::infer(f, prefix, &target[..prefix.len()]))
                     .max_by_key(|&(_, saved)| saved)
                     .map(|(s, _)| s)
+            })
+            .or_else(|| {
+                let field = pixels::Container::guess(prefix)?
+                    .parse(prefix, size)
+                    .ok()?
+                    .byte_field()?;
+                samples::infer(field, prefix, &target[..prefix.len()]).map(|(s, _)| s)
             });
         let transform = typed
             .map(Transform::Samples)
@@ -247,6 +255,7 @@ impl Repository {
         }
         let mut corrections = transform.as_ref().map(|_| Corrections::default());
         edit.transform = transform.unwrap_or(Transform::Identity);
+        let mut completion = TableCompletion::new(&edit.transform, &sample);
         let mut source_hash = Hasher::new();
         let mut target_hash = Hasher::new();
         let mut pos = 0;
@@ -281,6 +290,9 @@ impl Repository {
                 words = None;
             }
             if let Some(residuals) = &mut corrections {
+                if let Some(tables) = &mut completion {
+                    tables.observe(&mut edit.transform, pos, &old[..n], &new[..n]);
+                }
                 edit.transform.apply(pos, &mut old[..n]).map_err(invalid)?;
                 if !residuals.extend(&old[..n], &new[..n], budget) {
                     corrections = None;

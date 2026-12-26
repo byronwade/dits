@@ -536,3 +536,61 @@ fn automatic_multi_cut_search_streams_beyond_the_whole_buffer_limit() {
     assert_eq!(entry.content_hash, Hasher::hash(&target));
     f.repo.materialize(&entry, &mut VerifyOnly).unwrap();
 }
+
+#[test]
+fn learns_unsampled_lookup_entries_instead_of_exploding_the_correction_budget() {
+    let f = Fixture::new();
+    let mut base = media(83, 1_048_576);
+    for pos in [0, (base.len() - 49152) / 2, base.len() - 49152] {
+        let start = pos - pos % 12;
+        for value in &mut base[start..start + 49152] {
+            *value &= 63;
+        }
+    }
+    f.commit_file("take.raw", &base);
+    let mut curve: Vec<_> = base.iter().map(|&v| v.wrapping_mul(131)).collect();
+    curve[84_567] ^= 13;
+    f.write("take.raw", &curve);
+    let result = f.repo.add("take.raw").unwrap();
+    assert!(result.new_bytes < 400, "{}", result.new_bytes);
+    f.repo.commit("learn a curve with one correction").unwrap();
+    let tree = f.repo.head_tree().unwrap();
+    let entry = tree.get("take.raw").unwrap();
+    check(&f.repo, entry, &curve);
+    let Some(Recipe::Edit(e)) = f.repo.recipe(entry).unwrap() else {
+        panic!()
+    };
+    assert!(matches!(e.transform, Transform::Tables(_)));
+    assert_eq!(e.patches.len(), 1);
+}
+
+#[test]
+fn ordinary_y4m_add_recognizes_luma_while_retaining_non_pixel_bytes() {
+    let f = Fixture::new();
+    let mut base = b"YUV4MPEG2 W256 H128 C422 F24:1 Ip\n".to_vec();
+    let mut target = base.clone();
+    for i in 1..=8 {
+        let frame = media(i, 65536);
+        for bytes in [&mut base, &mut target] {
+            bytes.extend(b"FRAME\n");
+            bytes.extend(&frame);
+        }
+        let end = target.len() - 32768;
+        for v in &mut target[end - 32768..end] {
+            *v = v.saturating_add(17);
+        }
+    }
+    f.commit_file("take.y4m", &base);
+    f.write("take.y4m", &target);
+    let result = f.repo.add("take.y4m").unwrap();
+    assert!(result.new_bytes < 150);
+    f.repo.commit("grade Y").unwrap();
+    let tree = f.repo.head_tree().unwrap();
+    let entry = tree.get("take.y4m").unwrap();
+    check(&f.repo, entry, &target);
+    let Some(Recipe::Edit(e)) = f.repo.recipe(entry).unwrap() else {
+        panic!()
+    };
+    assert!(matches!(e.transform, Transform::Samples(_)));
+    assert!(e.patches.is_empty());
+}

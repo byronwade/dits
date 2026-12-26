@@ -104,7 +104,9 @@ impl Transfer {
             }
             // Fall back to the normal range reader when a sample could
             // straddle adjacent windows in this loop.
-            if matches!(&edit.transform,Transform::Samples(s) if !s.field.aligned(WINDOW as u64)) {
+            if matches!(&edit.transform,Transform::Samples(s) if !s.field.aligned(WINDOW as u64))
+                || matches!(&edit.transform,Transform::Strided(s) if !s.aligned())
+            {
                 continue;
             }
             return Ok(Some((reverse, edit)));

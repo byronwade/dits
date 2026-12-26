@@ -126,6 +126,11 @@ impl Repository {
                     "combining these unaligned samples would split sample boundaries"
                 );
                 atomic = atomic.max(samples.field.format.width() as usize);
+            } else if let Transform::Strided(s) = operation {
+                ensure!(s.aligned(), "combining these pixel rows would split sample boundaries");
+                if s.light().frame().bits() > 8 {
+                    atomic = atomic.max(2);
+                }
             } else if operation.needs_pairs() {
                 atomic = atomic.max(2);
             }

@@ -71,7 +71,7 @@ def inspect(work, branch, path):
         elif root[8] == 2:
             name_len = int.from_bytes(root[41:43], "little")
             tag = root[43+name_len+24]
-            label += "/" + {0: "patch", 1: "brightness", 2: "tables", 3: "gain", 4: "region", 5: "word-offset", 6: "sites", 7: "samples", 8: "lighting"}.get(tag, f"tag-{tag}")
+            label += "/" + {0: "patch", 1: "brightness", 2: "tables", 3: "gain", 4: "region", 5: "word-offset", 6: "sites", 7: "samples", 8: "lighting", 9: "strided-lighting"}.get(tag, f"tag-{tag}")
         else:
             label += f"/kind-{root[8]}"
     return label, bytes(e["content_hash"]).hex(), e["size"]
@@ -215,6 +215,9 @@ def simulate(args):
             elif args.profile == "residuals":
                 from residuals import residual_catalog
                 groups = residual_catalog
+            elif args.profile == "framed":
+                from framed_cases import framed_catalog
+                groups = framed_catalog
             elif args.profile == "recorded":
                 from recorded import recorded_catalog
                 groups = partial(recorded_catalog, folder=args.inputs.resolve(), stanford=args.stanford_research)
@@ -289,7 +292,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path, help="new directory for JSON results only")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--binary-source", help="Git commit of the tested binary when different from the harness")
-    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices", "residuals", "lighting", "recorded"], default="smoke")
+    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices", "residuals", "lighting", "recorded", "framed"], default="smoke")
     parser.add_argument("--categories", nargs="+", default=["video", "photo", "audio", "3d", "opaque"])
     parser.add_argument("--inputs", type=Path, help="verified public input directory for recorded")
     parser.add_argument("--stanford-research", action="store_true", help="include Stanford Bunny in noncommercial research")

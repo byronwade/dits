@@ -107,6 +107,10 @@ impl Frame {
     fn pixel(self) -> u64 {
         self.word() * self.channels
     }
+    /// Number of stored bytes in one packed RGB(A), gray or luma row.
+    pub fn row_bytes(self) -> u64 {
+        self.pixel() * u64::from(self.width)
+    }
     fn active(self) -> u64 {
         self.pixel() * u64::from(self.width) * u64::from(self.height)
     }

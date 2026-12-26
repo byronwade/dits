@@ -114,6 +114,10 @@ impl Regions {
                                 self.cover(at, u64::from(sites.width()))?;
                             }
                         },
+                        Transform::Strided(ref light) => {
+                            let (begin, end) = light.span();
+                            self.cover(begin, end - begin)?;
+                        },
                         Transform::Lighting(ref light) => {
                             let (begin, end) = light.span();
                             self.cover(begin, end - begin)?;

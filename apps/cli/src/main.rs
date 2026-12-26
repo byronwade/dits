@@ -47,7 +47,8 @@ enum Commands {
     Derive(commands::delivery::DeriveArgs),
     /// Recreate a recorded export locally and verify its full byte identity
     Reproduce(commands::delivery::ReproduceArgs),
-    /// Apply keyframed raw lighting to a full frame or a selected area
+    /// Grade raw pixels, Y4M, BMP, PGM or PPM with constant or keyframed
+    /// lighting
     Grade(commands::grade::GradeArgs),
     /// Scale PCM audio or 3D coordinates, or edit a repeated binary field
     Samples(commands::samples::SampleArgs),
