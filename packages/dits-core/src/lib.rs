@@ -15,6 +15,7 @@
 pub mod anchors;
 pub mod assemble;
 pub mod chunk;
+pub mod column;
 pub mod combine;
 pub mod compose;
 pub mod delivery;
@@ -32,6 +33,7 @@ pub mod sample_layout;
 pub mod samples;
 pub mod sites;
 pub mod strided;
+pub mod weighted;
 pub mod y4m;
 
 pub use chunk::{

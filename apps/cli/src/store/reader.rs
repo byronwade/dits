@@ -92,6 +92,7 @@ enum Source {
     Copy(u64),
     Fill(u8),
     Video(Arc<Video>),
+    Column(Arc<dits_core::column::Index>),
 }
 
 type VideoTail = (u64, Arc<Vec<u8>>);
@@ -192,6 +193,14 @@ impl ContentMap {
                     Piece::Copy { at, .. } => Source::Copy(at),
                     Piece::Literal(bytes) => Source::Literal(bytes.into()),
                     Piece::Fill { value, .. } => Source::Fill(value),
+                    Piece::Column(field) => {
+                        let spec = field.layout();
+                        let mut table = vec![0; spec.table_bytes()];
+                        if source.read_at(objects, spec.table, &mut table)? != table.len() {
+                            return Err(invalid("short record size table"));
+                        }
+                        Source::Column(Arc::new(field.index(&table).map_err(invalid)?))
+                    },
                     Piece::ProRes(run) => {
                         let mut table = vec![0; run.table_bytes()];
                         if !table.is_empty()
@@ -416,6 +425,10 @@ impl ContentMap {
                 Source::Fill(value) => target.fill(*value),
                 Source::Copy(at) => read(at + local, target)?,
                 Source::Video(video) => video.read(local, target, &mut read)?,
+                Source::Column(c) => {
+                    read(c.source_start() + local, target)?;
+                    c.apply(local, target);
+                },
                 Source::Chunk(_, _) => return Err(short()),
             }
             offset += n as u64;
@@ -478,7 +491,7 @@ impl ContentMap {
             return Ok(None);
         };
         let (data, unit): (Arc<[u8]>, u64) = match &part.source {
-            Source::Copy(_) | Source::Fill(_) | Source::Video(_) => {
+            Source::Copy(_) | Source::Fill(_) | Source::Video(_) | Source::Column(_) => {
                 return Err(ObjectError::Io(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "assembly without source",

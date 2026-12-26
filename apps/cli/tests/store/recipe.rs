@@ -594,3 +594,34 @@ fn ordinary_y4m_add_recognizes_luma_while_retaining_non_pixel_bytes() {
     assert!(matches!(e.transform, Transform::Samples(_)));
     assert!(e.patches.is_empty());
 }
+
+#[test]
+fn repeated_rotated_source_with_a_replaced_header_survives_arbitrary_seeks() {
+    let f = Fixture::new();
+    let original = media(823, 16411);
+    let base = f.commit_file("take.raw", &original);
+    let seed = &original[17..16391];
+    let mut edit = source(&f.repo, base);
+    edit.start = 17;
+    edit.length = seed.len() as u64;
+    edit.repeat = 401;
+    let prefix = media(7, 2903);
+    edit.patches
+        .push(Patch { at: 0, remove: 13107, data: prefix.clone() });
+    let (_, entry) = f
+        .repo
+        .commit_edit(base, "header", edit, "replace header")
+        .unwrap();
+    let mut expected = prefix;
+    expected.extend(&seed[13107..]);
+    expected.extend(seed.repeat(400));
+    check(&f.repo, &entry, &expected);
+    let map = f.repo.content_map(&entry).unwrap();
+    let mut bytes = [0; 63];
+    for pos in [0, 2902, 2903, 6168, 6169, 6170, 4 << 20, expected.len() - 1] {
+        let n = map
+            .read_at(f.repo.objects(), pos as u64, &mut bytes)
+            .unwrap();
+        assert_eq!(bytes[..n], expected[pos..pos + n]);
+    }
+}

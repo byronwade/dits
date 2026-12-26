@@ -4,6 +4,7 @@
 
 use crate::{
     assemble::{Assembly, Piece, MAX_PIECES},
+    column::{Column, Key as ColumnKey, Layout, MAX_WIDTH},
     combine::Reapply,
     lighting::{Frame, Key, Lighting, MAX_KEYS},
     prores::{Policy, Run, MAX_DRIFT},
@@ -503,6 +504,28 @@ impl Recipe {
                             out.extend([2, *value]);
                             put_integer(&mut out, *length);
                         }
+                        Piece::Column(column) => {
+                            out.push(4);
+                            let s = column.layout();
+                            for n in [
+                                s.at,
+                                s.length,
+                                s.table,
+                                u64::from(s.records),
+                                u64::from(s.stride),
+                                u64::from(s.phase),
+                                u64::from(s.within),
+                                u64::from(s.width),
+                                column.keys().len() as u64,
+                            ] {
+                                put_integer(&mut out, n);
+                            }
+                            out.extend(column.patterns());
+                            for k in column.keys() {
+                                put_integer(&mut out, u64::from(k.item));
+                                out.push(k.value);
+                            }
+                        }
                         Piece::ProRes(seq) => {
                             out.extend([3, seq.policy as u8]);
                             out.extend(seq.delta.to_le_bytes());
@@ -718,7 +741,7 @@ impl Recipe {
                     return Err("invalid piece count");
                 }
                 let mut pieces = Vec::with_capacity(count);
-                let mut dc_seen = false;
+                let mut table_seen = false;
                 let mut budget = MAX_LITERAL as u64;
                 for _ in 0..count {
                     pieces.push(match input.byte()? {
@@ -737,8 +760,39 @@ impl Recipe {
                             value: input.byte()?,
                             length: input.integer()?,
                         },
-                        3 if !dc_seen => {
-                            dc_seen = true;
+                        4 if !table_seen => {
+                            table_seen = true;
+                            let small =
+                                |n: u64| u32::try_from(n).map_err(|_| "column value too large");
+                            let layout = Layout {
+                                at: input.integer()?,
+                                length: input.integer()?,
+                                table: input.integer()?,
+                                records: small(input.integer()?)?,
+                                stride: small(input.integer()?)?,
+                                phase: small(input.integer()?)?,
+                                within: small(input.integer()?)?,
+                                width: u16::try_from(input.integer()?)
+                                    .map_err(|_| "column width too large")?,
+                            };
+                            layout.validate(source_size)?;
+                            let count = input.integer()?;
+                            if count > MAX_KEYS as u64 || usize::from(layout.width) > MAX_WIDTH {
+                                return Err("column resource limit");
+                            }
+                            let size = usize::from(layout.width) * if count == 0 { 1 } else { 256 };
+                            let patterns = input.take(size)?.to_vec();
+                            let mut keys = Vec::with_capacity(count as usize);
+                            for _ in 0..count {
+                                keys.push(ColumnKey {
+                                    item: small(input.integer()?)?,
+                                    value: input.byte()?,
+                                })
+                            }
+                            Piece::Column(Column::new(layout, patterns, keys)?)
+                        }
+                        3 if !table_seen => {
+                            table_seen = true;
                             let policy = Policy::try_from(input.byte()?)?;
                             let delta = i16::from_le_bytes(input.array()?);
                             let at = input.integer()?;

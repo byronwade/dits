@@ -1,7 +1,14 @@
 //! Reading and publishing immutable recipe roots. Only the recipe is new.
 //! Its input is always another recorded entry, never a working file.
 
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
+};
 
 use dits_core::{
     assemble::{Assembly, Piece},
@@ -85,6 +92,7 @@ impl Repository {
         }
         let mut steps = Vec::new();
         let mut dc = false;
+        let mut columns = 0;
         let mut budget = Budget::default();
         let mut cost = 0;
         let mut map = loop {
@@ -106,6 +114,12 @@ impl Repository {
                     source
                 },
                 Recipe::Assembly(plan) => {
+                    if plan.column_layout().is_some() {
+                        columns += 1;
+                        if columns > 2 {
+                            return Err(invalid("too many record field layers"));
+                        }
+                    }
                     if plan.pieces.iter().any(|p| matches!(p, Piece::ProRes(_))) {
                         if dc {
                             return Err(invalid(
@@ -167,6 +181,10 @@ impl Repository {
             cost = input.chunks[0].size as usize;
             recipe = next;
         };
+        // One bounded source cache across the entire resolved map.
+        // A pasted header or a column edit can break output periodicity
+        // without changing the repeated input range.
+        let mut cycle_budget = 64u64 << 20;
         for step in steps.into_iter().rev() {
             map = match step {
                 Step::Assembly(pieces) => ContentMap::assembled(map, pieces, self.objects())?,
@@ -176,6 +194,7 @@ impl Repository {
                         size,
                         Layer {
                             edit:      r.predictor,
+                            cycle:     None,
                             base:      map,
                             prior:     None,
                             residuals: Some(Residuals::new(size, r.parts)),
@@ -184,7 +203,14 @@ impl Repository {
                 },
                 Step::Edit { edit, size, local } => {
                     let prior = local.filter(|h| !h.edits.is_empty());
-                    ContentMap::edited(size, Layer { edit, base: map, prior, residuals: None })
+                    let cycle = (edit.repeat > 1 && edit.length <= cycle_budget).then(|| {
+                        cycle_budget -= edit.length;
+                        Cycle::default()
+                    });
+                    ContentMap::edited(
+                        size,
+                        Layer { edit, base: map, prior, residuals: None, cycle },
+                    )
                 },
             };
         }
@@ -234,6 +260,20 @@ impl Repository {
         source: &ManifestEntry,
         recipe: Recipe,
     ) -> Result<Recipe, RepoError> {
+        // One field assignment replaces every byte set by the previous
+        // one with the same layout. Keep the history edge via the parent
+        // commit. The caller replays this against the uncollapsed hash.
+        if let Recipe::Assembly(mut op) = recipe {
+            if let Some(layout) = op.column_layout() {
+                if let Some(Recipe::Assembly(old)) = self.recipe(source)? {
+                    if old.column_layout() == Some(layout) && old.source_size == op.source_size {
+                        op.manifest = old.manifest;
+                        op.path = old.path;
+                    }
+                }
+            }
+            return Ok(Recipe::Assembly(op));
+        }
         let Recipe::Edit(edit) = &recipe else {
             return Ok(recipe);
         };
@@ -414,6 +454,16 @@ fn correct(patches: &[Patch], offset: u64, out: &mut [u8]) {
     }
 }
 
+/// Avoid speculative I/O on the first random access. After a second
+/// request the reader can retain the source range. A failed prefetch
+/// falls back to normal range reads, so unrelated missing objects do
+/// not prevent a valid partial read. A full replay still checks all data.
+#[derive(Default, Debug)]
+struct Cycle {
+    seen: AtomicBool,
+    data: OnceLock<Option<Vec<u8>>>,
+}
+
 /// A resolved layer can serve the virtual file in arbitrary order.
 #[derive(Debug)]
 pub(super) struct Layer {
@@ -421,6 +471,7 @@ pub(super) struct Layer {
     pub(super) base: ContentMap,
     prior:           Option<History>,
     residuals:       Option<Residuals>,
+    cycle:           Option<Cycle>,
 }
 
 impl Layer {
@@ -592,6 +643,20 @@ impl Layer {
         out: &mut [u8],
     ) -> Result<(), ObjectError> {
         let len = self.edit.length;
+        let cached = self
+            .cycle
+            .as_ref()
+            .filter(|cycle| cycle.seen.swap(true, Ordering::Relaxed))
+            .and_then(|cycle| {
+                cycle
+                    .data
+                    .get_or_init(|| {
+                        let mut buf = vec![0; len as usize];
+                        let n = self.base.read_at(objects, self.edit.start, &mut buf).ok()?;
+                        (n == buf.len()).then_some(buf)
+                    })
+                    .as_deref()
+            });
         // At most one complete cycle needs to be read even if a tiny loop
         // repeats thousands of times within this request.
         let first = out.len().min(len.min(usize::MAX as u64) as usize);
@@ -599,7 +664,9 @@ impl Layer {
         while !initial.is_empty() {
             let local = offset % len;
             let n = (len - local).min(initial.len() as u64) as usize;
-            if self
+            if let Some(buf) = cached {
+                initial[..n].copy_from_slice(&buf[local as usize..][..n]);
+            } else if self
                 .base
                 .read_at(objects, self.edit.start + local, &mut initial[..n])?
                 != n

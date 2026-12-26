@@ -2,6 +2,7 @@
 //! Positions are absolute byte offsets in one immutable source, never in
 //! previously generated output. No forward references or recursive copies.
 use crate::{
+    column::Column,
     prores::Run,
     recipe::{MAX_LITERAL, MAX_LOGICAL, MAX_PATH},
     Hash,
@@ -18,6 +19,7 @@ pub enum Piece {
     Literal(Vec<u8>),
     Fill { value: u8, length: u64 },
     ProRes(Run),
+    Column(Column),
 }
 
 impl Piece {
@@ -26,6 +28,7 @@ impl Piece {
             Self::Copy { length, .. } | Self::Fill { length, .. } => *length,
             Self::Literal(bytes) => bytes.len() as u64,
             Self::ProRes(run) => run.output_len(),
+            Self::Column(field) => field.layout().length,
         }
     }
 }
@@ -39,6 +42,75 @@ pub struct Assembly {
 }
 
 impl Assembly {
+    /// A column operation keeps every byte outside the record area in
+    /// place, including the size table itself.
+    pub fn column(
+        manifest: Hash,
+        path: String,
+        source_size: u64,
+        column: Column,
+    ) -> Result<Self, &'static str> {
+        let layout = column.layout();
+        layout.validate(source_size)?;
+        let mut pieces = Vec::with_capacity(3);
+        if layout.at > 0 {
+            pieces.push(Piece::Copy {
+                at: 0,
+                length: layout.at,
+            })
+        }
+        pieces.push(Piece::Column(column));
+        let end = layout.at + layout.length;
+        if end < source_size {
+            pieces.push(Piece::Copy {
+                at: end,
+                length: source_size - end,
+            })
+        }
+        let value = Self {
+            manifest,
+            path,
+            source_size,
+            pieces,
+        };
+        value.output_size()?;
+        Ok(value)
+    }
+
+    /// Only validated identity layouts can be collapsed. The new
+    /// assignments overwrite all prior fields. Table bytes are disjoint.
+    pub fn column_layout(&self) -> Option<crate::column::Layout> {
+        let layout = self.pieces.iter().find_map(|p| match p {
+            Piece::Column(c) => Some(c.layout()),
+            _ => None,
+        })?;
+        layout.validate(self.source_size).ok()?;
+        let mut it = self.pieces.iter();
+        if layout.at != 0
+            && it.next()
+                != Some(&Piece::Copy {
+                    at: 0,
+                    length: layout.at,
+                })
+        {
+            return None;
+        }
+        if !matches!(it.next(), Some(Piece::Column(_))) {
+            return None;
+        }
+        let end = layout.at + layout.length;
+        if end != self.source_size
+            && it.next()
+                != Some(&Piece::Copy {
+                    at: end,
+                    length: self.source_size - end,
+                })
+        {
+            return None;
+        }
+        it.next().is_none().then_some(layout)
+    }
+
     pub fn output_size(&self) -> Result<u64, &'static str> {
         if self.path.is_empty()
             || self.path.len() > MAX_PATH
@@ -86,6 +158,12 @@ impl Assembly {
                     budget = budget.checked_sub(bytes.len()).ok_or("too many literals")?
                 }
                 Piece::Fill { .. } => {}
+                Piece::Column(_) => {
+                    if video || self.column_layout().is_none() {
+                        return Err("invalid column assembly");
+                    }
+                    video = true;
+                }
                 Piece::ProRes(run) => {
                     if video {
                         return Err("duplicate DC stage");

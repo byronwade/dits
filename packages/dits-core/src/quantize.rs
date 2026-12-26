@@ -305,7 +305,8 @@ fn table(data: &[u8], width: usize) -> Result<&[u8]> {
 /// Require an unfragmented, self-contained, single video track whose sample
 /// and chunk tables describe exactly the entire mdat payload in file order.
 #[derive(Debug)]
-pub struct ProRes {
+pub struct VideoTrack {
+    pub hevc_depth: Option<u8>,
     width: u16,
     height: u16,
     pub sizes: Vec<u32>,
@@ -315,8 +316,18 @@ pub struct ProRes {
     pub chunks: usize,
 }
 
-impl ProRes {
+pub type ProRes = VideoTrack;
+
+impl VideoTrack {
     pub fn parse(moov: &[u8], data_start: u64, data_len: u64) -> Result<Self> {
+        Self::parse_format(moov, data_start, data_len, false)
+    }
+
+    pub fn prepared_hevc(moov: &[u8], data_start: u64, data_len: u64) -> Result<Self> {
+        Self::parse_format(moov, data_start, data_len, true)
+    }
+
+    fn parse_format(moov: &[u8], data_start: u64, data_len: u64, hevc: bool) -> Result<Self> {
         if moov.len() > MAX_MOOV
             || data_start
                 .checked_add(data_len)
@@ -339,19 +350,42 @@ impl ProRes {
         }
         let stbl = single(minf, b"stbl")?;
         let description = single(stbl, b"stsd")?;
-        if fixed::<8>(description, 0)? != b"\0\0\0\0\0\0\0\x01" {
-            return Err("expected one sample description");
+        // FFmpeg can emit a redundant hvc1 description when a bitstream
+        // filter also supplies extradata. Require byte-for-byte duplicates.
+        let descriptions = be32(description, 4)?;
+        if be32(description, 0)? != 0 || !(descriptions == 1 || (hevc && descriptions == 2)) {
+            return Err("expected one effective sample description");
         }
-        let entry = &description[8..];
+        let mut entry = &description[8..];
+        if descriptions == 2 {
+            let (a, b) = entry.split_at(entry.len() / 2);
+            if a != b {
+                return Err("inconsistent HEVC sample descriptions");
+            }
+            entry = a;
+        }
         let codec = atom(entry, entry.len() as u64)?;
         if codec.header != 8
             || codec.length != entry.len() as u64
             || entry.len() < 86
-            || !matches!(&codec.kind, b"apco" | b"apcs" | b"apcn" | b"apch")
             || be16(entry, 14)? != 1
         {
-            return Err("expected one ProRes 422 sample description");
+            return Err("expected a single self-contained video sample description");
         }
+        let hevc_depth = if hevc {
+            if &codec.kind != b"hvc1" {
+                return Err("expected prepared hvc1 MP4");
+            }
+            Some(crate::weighted::configuration(single(
+                &entry[86..],
+                b"hvcC",
+            )?)?)
+        } else {
+            if !matches!(&codec.kind, b"apco" | b"apcs" | b"apcn" | b"apch") {
+                return Err("expected one ProRes 422 sample description");
+            }
+            None
+        };
         let width = be16(entry, 32)?;
         let height = be16(entry, 34)?;
         if width == 0 || height == 0 {
@@ -398,7 +432,7 @@ impl ProRes {
             }
             if let Some(e) = entries.get(next) {
                 let first = be32(e, 0)? as usize;
-                if first < i + 1 || be32(e, 8)? != 1 {
+                if first < i + 1 || !(1..=descriptions).contains(&be32(e, 8)?) {
                     return Err("invalid sample-to-chunk mapping");
                 }
                 if first == i + 1 {
@@ -410,8 +444,8 @@ impl ProRes {
                 return Err("invalid samples per chunk");
             }
             for &size in &sizes[sample..sample + per_chunk] {
-                if size < 101 {
-                    return Err("short ProRes frame");
+                if size < (if hevc { 14 } else { 101 }) {
+                    return Err("short video sample");
                 }
                 pos += u64::from(size);
             }
@@ -421,6 +455,7 @@ impl ProRes {
             return Err("sample tables do not exactly cover mdat");
         }
         Ok(Self {
+            hevc_depth,
             width,
             height,
             sizes,

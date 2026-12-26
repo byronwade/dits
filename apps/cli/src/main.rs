@@ -52,6 +52,9 @@ enum Commands {
     Grade(commands::grade::GradeArgs),
     /// Shift luma in a progressive ProRes 422 MOV with a chosen byte budget
     DcShift(commands::dc_shift::DcShiftArgs),
+
+    /// Set a luma offset on an experimentally prepared HEVC MP4
+    Relight(commands::relight::RelightArgs),
     /// Scale PCM audio or 3D coordinates, or edit a repeated binary field
     Samples(commands::samples::SampleArgs),
     /// Scale JPEG or ProRes luma matrices for a header-only contrast effect
@@ -1196,6 +1199,7 @@ async fn main() {
         Commands::Reproduce(_) => "reproduce",
         Commands::Grade(_) => "grade",
         Commands::DcShift(_) => "dc-shift",
+        Commands::Relight(_) => "relight",
         Commands::Samples(_) => "samples",
         Commands::MatrixScale(_) => "matrix-scale",
         Commands::Look(_) => "look",
@@ -1310,6 +1314,7 @@ async fn main() {
         Commands::Reproduce(args) => commands::delivery::reproduce(args).await,
         Commands::Grade(args) => commands::grade::record(args),
         Commands::DcShift(args) => commands::dc_shift::record(args),
+        Commands::Relight(args) => commands::relight::record(args),
         Commands::Samples(args) => commands::samples::record(args),
         Commands::MatrixScale(args) => commands::matrix_scale::record(args),
         Commands::Look(args) => commands::look::record(args),

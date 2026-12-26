@@ -29,6 +29,7 @@ pub mod inspect_file;
 pub mod look;
 pub mod matrix_scale;
 pub mod media_edit;
+pub mod relight;
 pub mod roundtrip;
 pub mod samples;
 pub mod shortlog;

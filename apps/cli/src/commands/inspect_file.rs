@@ -36,6 +36,7 @@ pub fn inspect_file(
         let kind = match recipe {
             Recipe::Blocks(_) => "block map",
             Recipe::Edit(_) => "edit",
+            Recipe::Assembly(a) if a.column_layout().is_some() => "Record field",
             Recipe::Assembly(a)
                 if a.pieces
                     .iter()

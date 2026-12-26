@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, ValueEnum};
 use dits_core::{
-    quantize::{atom, jpeg, ProRes, Scale, Scan, MAX_JPEG_HEADER, MAX_MOOV},
+    quantize::{atom, jpeg, Scale, Scan, VideoTrack, MAX_JPEG_HEADER, MAX_MOOV},
     recipe::Edit,
 };
 
@@ -70,7 +70,7 @@ fn jpeg_table(mut reader: EntryReader<'_>, scale: &mut Scale) -> Result<()> {
 }
 
 pub(super) struct Track {
-    pub metadata: ProRes,
+    pub metadata: VideoTrack,
     pub at:       u64,
     pub length:   u64,
     pub wide:     bool,
@@ -78,6 +78,10 @@ pub(super) struct Track {
 }
 
 pub(super) fn prores_track(reader: &mut EntryReader<'_>) -> Result<Track> {
+    video_track(reader, false)
+}
+
+pub(super) fn video_track(reader: &mut EntryReader<'_>, hevc: bool) -> Result<Track> {
     let mut at = 0;
     let mut mdat = None;
     let mut moov = None;
@@ -113,7 +117,12 @@ pub(super) fn prores_track(reader: &mut EntryReader<'_>) -> Result<Track> {
     ensure!(at == reader.size() && ftyp, "expected a complete QuickTime container");
     let (at, length, wide) = mdat.context("missing mdat")?;
     let (begin, bytes) = moov.context("missing moov")?;
-    let metadata = ProRes::parse(&bytes, at, length).map_err(anyhow::Error::msg)?;
+    let metadata = if hevc {
+        VideoTrack::prepared_hevc(&bytes, at, length)
+    } else {
+        VideoTrack::parse(&bytes, at, length)
+    }
+    .map_err(anyhow::Error::msg)?;
     let table = metadata.size_table.map_or(0, |pos| begin + pos as u64);
     Ok(Track { metadata, at, length, wide, table })
 }
