@@ -37,7 +37,7 @@ pub struct ViewArgs {
 }
 
 struct FileView {
-    repo:     Repository,
+    repo:     Arc<Repository>,
     map:      ContentMap,
     expected: Hash,
     kind:     &'static str,
@@ -206,7 +206,25 @@ pub async fn view(args: ViewArgs) -> Result<()> {
         .manifest_of(&commit)?
         .remove(&path)
         .context("file not found in selected revision")?;
-    let map = repo.content_map(&entry)?;
+    let (socket, router, url) = bind(Arc::new(repo), &entry, args.port).await?;
+    println!("{url}");
+    io::stdout().flush()?;
+    eprintln!(
+        "Read-only view of {commit}, {} bytes. Keep this URL private. Stop with Ctrl+C.",
+        entry.size
+    );
+    axum::serve(socket, router).await?;
+    Ok(())
+}
+
+/// Serve just this pinned record at a fresh unguessable loopback URL.
+pub(super) async fn bind(
+    repo: Arc<Repository>,
+    entry: &crate::core::ManifestEntry,
+    port: u16,
+) -> Result<(tokio::net::TcpListener, Router, String)> {
+    let path = &entry.path;
+    let map = repo.content_map(entry)?;
     if map.size() == 0 && entry.content_hash != Hasher::hash(&[]) {
         anyhow::bail!("invalid empty file");
     }
@@ -214,7 +232,7 @@ pub async fn view(args: ViewArgs) -> Result<()> {
         repo,
         map,
         expected: entry.content_hash,
-        kind: content_type(&path),
+        kind: content_type(path),
         permits: Arc::new(Semaphore::new(8)),
     });
     // A new unguessable path per invocation. Only a safe extension is echoed
@@ -228,15 +246,9 @@ pub async fn view(args: ViewArgs) -> Result<()> {
         .unwrap_or("bin");
     let route = format!("/{}/media.{extension}", uuid::Uuid::new_v4().simple());
     let router = Router::new().route(&route, get(get_file)).with_state(view);
-    let socket = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await?;
-    println!("http://{}{}", socket.local_addr()?, route);
-    io::stdout().flush()?;
-    eprintln!(
-        "Read-only view of {commit}, {} bytes. Keep this URL private. Stop with Ctrl+C.",
-        entry.size
-    );
-    axum::serve(socket, router).await?;
-    Ok(())
+    let socket = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let url = format!("http://{}{}", socket.local_addr()?, route);
+    Ok((socket, router, url))
 }
 
 #[cfg(test)]

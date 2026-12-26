@@ -8,6 +8,7 @@ mod branches;
 mod conflicts;
 mod files;
 mod history;
+mod looks;
 mod safety;
 mod support;
 mod working_trees;

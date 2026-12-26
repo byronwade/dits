@@ -43,6 +43,11 @@ enum Commands {
         path: String,
     },
 
+    /// Commit an RGB color table alongside an unchanged master
+    Look(commands::look::LookArgs),
+    /// Apply a recorded color table to raw pixels or decode a trusted source
+    /// locally
+    Render(commands::look::RenderArgs),
     /// Capture a known-length stream from stdin on a new branch
     Capture(commands::capture::CaptureArgs),
 
@@ -1149,6 +1154,8 @@ async fn main() {
     let command_name = match &cli.command {
         Commands::Init { .. } => "init",
         Commands::Add { .. } => "add",
+        Commands::Look(_) => "look",
+        Commands::Render(_) => "render",
         Commands::Capture(_) => "capture",
         Commands::Edit(_) => "edit",
         Commands::Cat(_) => "cat",
@@ -1254,6 +1261,8 @@ async fn main() {
     let result: anyhow::Result<()> = match cli.command {
         Commands::Init { path } => commands::init(&path),
         Commands::Add { files } => commands::add(&files),
+        Commands::Look(args) => commands::look::record(args),
+        Commands::Render(args) => commands::look::render(args).await,
         Commands::Capture(args) => commands::capture::capture(args),
         Commands::Edit(args) => commands::media_edit::edit(args),
         Commands::Cat(args) => commands::media_edit::cat(args),

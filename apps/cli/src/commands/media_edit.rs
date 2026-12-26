@@ -95,7 +95,7 @@ pub struct EditArgs {
     insert:     Option<PathBuf>,
 }
 
-fn bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     ensure!(path.is_file(), "{} is not a regular file", path.display());
     let mut bytes = Vec::new();
     fs::File::open(path)?
@@ -326,14 +326,30 @@ pub fn cat(args: CatArgs) -> Result<()> {
         out.flush()?;
         Ok(())
     };
-    if let Some(output) = args.output {
+    output(repo, &args.output, copy)
+}
+
+/// Publish only complete, successful exports. No overwrites or partial files.
+pub(super) fn output(
+    repo: &crate::store::Repository,
+    path: &Option<PathBuf>,
+    copy: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    if let Some(output) = path {
         let parent = output
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
             .canonicalize()?;
-        ensure!(!parent.starts_with(repo.dits_dir()), "cannot export inside repository metadata");
-        ensure!(output.symlink_metadata().is_err(), "refusing to replace {}", output.display());
+        ensure!(
+            !parent.starts_with(repo.dits_dir()) && !parent.starts_with(repo.state_dir()),
+            "cannot export inside repository metadata"
+        );
+        ensure!(
+            !output.try_exists()? && output.symlink_metadata().is_err(),
+            "refusing to replace {}",
+            output.display()
+        );
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         copy(temp.as_file_mut())?;
         temp.as_file().sync_all()?;
