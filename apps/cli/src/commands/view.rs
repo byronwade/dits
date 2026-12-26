@@ -15,6 +15,7 @@ use axum::{
     Router,
 };
 use clap::Args;
+use dits_core::y4m::Y4m;
 use futures_util::stream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -37,6 +38,19 @@ pub struct ViewArgs {
     /// Length of the exposed window (default through EOF)
     #[arg(long)]
     length: Option<u64>,
+    /// Wrap progressive raw frames as seekable YUV4MPEG2 (e.g. yuv422p or
+    /// gray8)
+    #[arg(long, requires_all=["width","height","fps"], value_name="LAYOUT")]
+    y4m:    Option<String>,
+    /// Frame width in pixels
+    #[arg(long, requires = "y4m")]
+    width:  Option<u32>,
+    /// Frame height in pixels
+    #[arg(long, requires = "y4m")]
+    height: Option<u32>,
+    /// Frame rate as NUM:DEN, e.g. 25:1 or 24000:1001
+    #[arg(long, requires = "y4m")]
+    fps:    Option<String>,
     /// Local TCP port. The default asks the OS for a free port
     #[arg(short, long, default_value_t = 0)]
     port:   u16,
@@ -49,6 +63,8 @@ struct FileView {
     base:     u64,
     size:     u64,
     kind:     &'static str,
+    envelope: Option<Y4m>,
+    full:     bool,
     permits:  Arc<Semaphore>,
 }
 
@@ -112,19 +128,36 @@ impl Cursor {
     fn next(mut self) -> io::Result<(Vec<u8>, Self)> {
         let n = (self.end - self.position).min(1 << 20) as usize;
         let mut bytes = vec![0; n];
-        if self
-            .view
-            .map
-            .read_at(self.view.repo.objects(), self.view.base + self.position, &mut bytes)
-            .map_err(io::Error::other)?
-            != n
-        {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
+        let read = |at, dst: &mut [u8]| {
+            if !dst.is_empty()
+                && self
+                    .view
+                    .map
+                    .read_at(self.view.repo.objects(), self.view.base + at, dst)
+                    .map_err(io::Error::other)?
+                    != dst.len()
+            {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
+            }
+            Ok(())
+        };
+        if let Some(layout) = &self.view.envelope {
+            let span = layout.input(self.position, n).map_err(io::Error::other)?;
+            let mut raw = vec![0; (span.end - span.start) as usize];
+            read(span.start, &mut raw)?;
+            if let Some(digest) = &mut self.digest {
+                digest.update(&raw);
+            }
+            layout
+                .fill(self.position, &raw, &mut bytes)
+                .map_err(io::Error::other)?;
+        } else {
+            read(self.position, &mut bytes)?;
+            if let Some(digest) = &mut self.digest {
+                digest.update(&bytes);
+            }
         }
         self.position += n as u64;
-        if let Some(digest) = &mut self.digest {
-            digest.update(&bytes);
-        }
         if self.position == self.end
             && self
                 .digest
@@ -145,8 +178,16 @@ async fn get_file(
     headers: HeaderMap,
 ) -> Result<Response<Body>, StatusCode> {
     let size = view.size;
-    let full = size == view.map.size();
-    let tag = if full {
+    let full = view.full;
+    let tag = if let Some(layout) = &view.envelope {
+        format!(
+            "\"{}-{}-{}-y4m-{}\"",
+            view.expected,
+            view.base,
+            size,
+            Hasher::hash(layout.header())
+        )
+    } else if full {
         format!("\"{}\"", view.expected)
     } else {
         format!("\"{}-{}-{}\"", view.expected, view.base, size)
@@ -219,13 +260,37 @@ pub async fn view(args: ViewArgs) -> Result<()> {
         .manifest_of(&commit)?
         .remove(&path)
         .context("file not found in selected revision")?;
+    let window = args
+        .length
+        .unwrap_or_else(|| entry.size.saturating_sub(args.offset));
+    let envelope = match &args.y4m {
+        Some(name) => {
+            let (n, d) = args
+                .fps
+                .as_deref()
+                .and_then(|s| s.split_once(':'))
+                .context("Y4M requires --fps NUM:DEN")?;
+            Some(
+                Y4m::new(
+                    name,
+                    args.width.context("missing --width")?,
+                    args.height.context("missing --height")?,
+                    (n.parse()?, d.parse()?),
+                    window,
+                )
+                .map_err(anyhow::Error::msg)?,
+            )
+        },
+        None => None,
+    };
+    let delivered = envelope.as_ref().map_or(window, Y4m::size);
     let (socket, router, url) =
-        bind(Arc::new(repo), &entry, args.port, args.offset, args.length).await?;
+        bind_view(Arc::new(repo), &entry, args.port, args.offset, args.length, envelope).await?;
     println!("{url}");
     io::stdout().flush()?;
     eprintln!(
         "Read-only view of {commit}, {} bytes. Keep this URL private. Stop with Ctrl+C.",
-        args.length.unwrap_or(entry.size - args.offset)
+        delivered
     );
     axum::serve(socket, router).await?;
     Ok(())
@@ -239,6 +304,17 @@ pub(super) async fn bind(
     base: u64,
     length: Option<u64>,
 ) -> Result<(tokio::net::TcpListener, Router, String)> {
+    bind_view(repo, entry, port, base, length, None).await
+}
+
+async fn bind_view(
+    repo: Arc<Repository>,
+    entry: &crate::core::ManifestEntry,
+    port: u16,
+    base: u64,
+    length: Option<u64>,
+    envelope: Option<Y4m>,
+) -> Result<(tokio::net::TcpListener, Router, String)> {
     let path = &entry.path;
     let map = repo.content_map(entry)?;
     let remaining = map
@@ -250,13 +326,21 @@ pub(super) async fn bind(
     if map.size() == 0 && entry.content_hash != Hasher::hash(&[]) {
         anyhow::bail!("invalid empty file");
     }
+    let y4m = envelope.is_some();
+    let full = size == map.size();
     let view = Arc::new(FileView {
         repo,
         map,
         expected: entry.content_hash,
         base,
-        size,
-        kind: content_type(path),
+        size: envelope.as_ref().map_or(size, Y4m::size),
+        full,
+        envelope,
+        kind: if y4m {
+            "video/x-yuv4mpeg"
+        } else {
+            content_type(path)
+        },
         permits: Arc::new(Semaphore::new(8)),
     });
     // A new unguessable path per invocation. Only a safe extension is echoed
@@ -268,6 +352,7 @@ pub(super) async fn bind(
             !ext.is_empty() && ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
         })
         .unwrap_or("bin");
+    let extension = if y4m { "y4m" } else { extension };
     let route = format!("/{}/media.{extension}", uuid::Uuid::new_v4().simple());
     let router = Router::new().route(&route, get(get_file)).with_state(view);
     let socket = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;

@@ -23,6 +23,7 @@ pub mod quantize;
 pub mod range_index;
 pub mod recipe;
 pub mod sites;
+pub mod y4m;
 
 pub use chunk::{
     chunk_data, chunk_data_with_refs, stream_chunk_reader, Chunk, ChunkRef, ChunkStreamError,
