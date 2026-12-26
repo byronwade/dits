@@ -102,6 +102,7 @@ fn two_thousand_seeded_cuts_reuse_source_ranges_exactly() {
                     replay.extend_from_slice(&data[at as usize..][..length as usize])
                 }
                 Piece::Literal(literal) => replay.extend(literal),
+                Piece::ProRes(_) => panic!("ordinary copy search inferred a codec"),
                 Piece::Fill { value, length } => {
                     replay.resize(replay.len() + length as usize, value)
                 }

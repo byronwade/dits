@@ -23,6 +23,7 @@ pub mod lighting;
 pub mod look;
 pub mod pixels;
 pub mod predict;
+pub mod prores;
 pub mod quantize;
 pub mod range_index;
 pub mod recipe;

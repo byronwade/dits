@@ -84,6 +84,7 @@ impl Repository {
             Edit { edit: Edit, size: u64, local: Option<History> },
         }
         let mut steps = Vec::new();
+        let mut dc = false;
         let mut budget = Budget::default();
         let mut cost = 0;
         let mut map = loop {
@@ -105,6 +106,14 @@ impl Repository {
                     source
                 },
                 Recipe::Assembly(plan) => {
+                    if plan.pieces.iter().any(|p| matches!(p, Piece::ProRes(_))) {
+                        if dc {
+                            return Err(invalid(
+                                "DC effects cannot be nested, start from the original",
+                            ));
+                        }
+                        dc = true;
+                    }
                     let source = self.pinned_source(&plan.manifest, &plan.path)?;
                     if source.size != plan.source_size {
                         return Err(invalid("assembly source size mismatch"));
@@ -160,7 +169,7 @@ impl Repository {
         };
         for step in steps.into_iter().rev() {
             map = match step {
-                Step::Assembly(pieces) => ContentMap::assembled(map, pieces),
+                Step::Assembly(pieces) => ContentMap::assembled(map, pieces, self.objects())?,
                 Step::Residual(r) => {
                     let size = r.predictor.length;
                     ContentMap::edited(

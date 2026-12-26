@@ -2,6 +2,7 @@
 //! Positions are absolute byte offsets in one immutable source, never in
 //! previously generated output. No forward references or recursive copies.
 use crate::{
+    prores::Run,
     recipe::{MAX_LITERAL, MAX_LOGICAL, MAX_PATH},
     Hash,
 };
@@ -16,6 +17,7 @@ pub enum Piece {
     Copy { at: u64, length: u64 },
     Literal(Vec<u8>),
     Fill { value: u8, length: u64 },
+    ProRes(Run),
 }
 
 impl Piece {
@@ -23,6 +25,7 @@ impl Piece {
         match self {
             Self::Copy { length, .. } | Self::Fill { length, .. } => *length,
             Self::Literal(bytes) => bytes.len() as u64,
+            Self::ProRes(run) => run.output_len(),
         }
     }
 }
@@ -49,6 +52,7 @@ impl Assembly {
         let mut previous: Option<&Piece> = None;
         let mut total = 0u64;
         let mut copied = false;
+        let mut video = false;
         let mut budget = MAX_LITERAL;
         for piece in &self.pieces {
             let length = piece.size();
@@ -82,6 +86,13 @@ impl Assembly {
                     budget = budget.checked_sub(bytes.len()).ok_or("too many literals")?
                 }
                 Piece::Fill { .. } => {}
+                Piece::ProRes(run) => {
+                    if video {
+                        return Err("duplicate DC stage");
+                    }
+                    run.validate(self.source_size)?;
+                    video = true;
+                }
             }
             previous = Some(piece);
         }

@@ -69,7 +69,15 @@ fn jpeg_table(mut reader: EntryReader<'_>, scale: &mut Scale) -> Result<()> {
     Ok(())
 }
 
-fn prores_tables(mut reader: EntryReader<'_>, scale: &mut Scale) -> Result<()> {
+pub(super) struct Track {
+    pub metadata: ProRes,
+    pub at:       u64,
+    pub length:   u64,
+    pub wide:     bool,
+    pub table:    u64,
+}
+
+pub(super) fn prores_track(reader: &mut EntryReader<'_>) -> Result<Track> {
     let mut at = 0;
     let mut mdat = None;
     let mut moov = None;
@@ -91,19 +99,30 @@ fn prores_tables(mut reader: EntryReader<'_>, scale: &mut Scale) -> Result<()> {
                 let mut data = vec![0; length as usize];
                 reader.seek(SeekFrom::Start(start))?;
                 reader.read_exact(&mut data)?;
-                moov = Some(data);
+                moov = Some((start, data));
             },
             b"ftyp" if !ftyp && length >= 8 => ftyp = true,
-            b"mdat" if mdat.is_none() && length != 0 => mdat = Some((start, length)),
+            b"mdat" if mdat.is_none() && length != 0 => {
+                mdat = Some((start, length, item.header == 16))
+            },
             b"free" | b"wide" | b"skip" => {},
             _ => bail!("unsupported or repeated MOV atom"),
         }
         at += item.length;
     }
     ensure!(at == reader.size() && ftyp, "expected a complete QuickTime container");
-    let (mut offset, length) = mdat.context("missing mdat")?;
-    let track = ProRes::parse(&moov.context("missing moov")?, offset, length)
-        .map_err(anyhow::Error::msg)?;
+    let (at, length, wide) = mdat.context("missing mdat")?;
+    let (begin, bytes) = moov.context("missing moov")?;
+    let metadata = ProRes::parse(&bytes, at, length).map_err(anyhow::Error::msg)?;
+    let table = metadata.size_table.map_or(0, |pos| begin + pos as u64);
+    Ok(Track { metadata, at, length, wide, table })
+}
+
+fn prores_tables(mut reader: EntryReader<'_>, scale: &mut Scale) -> Result<()> {
+    let movie = prores_track(&mut reader)?;
+    let mut offset = movie.at;
+    let track = movie.metadata;
+    let mut buf = [0; 156];
     for (i, &size) in track.sizes.iter().enumerate() {
         let n = buf.len().min(size as usize);
         reader.seek(SeekFrom::Start(offset))?;

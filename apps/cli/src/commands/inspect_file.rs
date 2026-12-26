@@ -36,6 +36,13 @@ pub fn inspect_file(
         let kind = match recipe {
             Recipe::Blocks(_) => "block map",
             Recipe::Edit(_) => "edit",
+            Recipe::Assembly(a)
+                if a.pieces
+                    .iter()
+                    .any(|p| matches!(p, dits_core::assemble::Piece::ProRes(_))) =>
+            {
+                "ProRes DC"
+            },
             Recipe::Assembly(_) => "assembly",
             Recipe::Residual(_) => "entropy-coded residuals",
             Recipe::Reapply(_) => "reapplied edit",

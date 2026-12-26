@@ -309,6 +309,10 @@ pub struct ProRes {
     width: u16,
     height: u16,
     pub sizes: Vec<u32>,
+    /// Offset within the moov payload of the first variable stsz entry.
+    /// A single uniform sample size has no array.
+    pub size_table: Option<usize>,
+    pub chunks: usize,
 }
 
 impl ProRes {
@@ -420,6 +424,8 @@ impl ProRes {
             width,
             height,
             sizes,
+            size_table: (common == 0).then(|| stsz.as_ptr() as usize - moov.as_ptr() as usize + 12),
+            chunks: chunks.len() / step,
         })
     }
 

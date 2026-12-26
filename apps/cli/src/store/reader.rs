@@ -8,7 +8,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io::{self, Read, Seek, SeekFrom},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use dits_core::{assemble::Piece, recipe::Block};
@@ -91,6 +91,61 @@ enum Source {
     Chunk(Hash, u64),
     Copy(u64),
     Fill(u8),
+    Video(Arc<Video>),
+}
+
+// A seek needs at most the frames intersecting its range. A caller
+// reading incrementally can reuse the final partial frame. Guard the
+// cache only while copying its handle, never while traversing sources.
+#[derive(Debug)]
+struct Video {
+    index: dits_core::prores::Index,
+    tail:  Mutex<Option<(u64, Arc<[u8]>)>>,
+}
+impl Video {
+    fn read(
+        &self,
+        mut pos: u64,
+        mut out: &mut [u8],
+        mut load: impl FnMut(u64, &mut [u8]) -> Result<(), ObjectError>,
+    ) -> Result<(), ObjectError> {
+        let invalid =
+            |message| ObjectError::Io(io::Error::new(io::ErrorKind::InvalidData, message));
+        while !out.is_empty() {
+            let sample = self
+                .index
+                .sample(pos)
+                .ok_or_else(|| invalid("missing DC frame"))?;
+            let begin = (pos - sample.output_at) as usize;
+            let size = (sample.output_size - begin).min(out.len());
+            let saved = if begin > 0 {
+                self.tail.lock().ok().and_then(|guard| {
+                    guard
+                        .as_ref()
+                        .filter(|(at, _)| *at == sample.output_at)
+                        .map(|(_, frame)| frame.clone())
+                })
+            } else {
+                None
+            };
+            if let Some(frame) = saved {
+                out[..size].copy_from_slice(&frame[begin..begin + size]);
+            } else {
+                let mut input = vec![0; sample.input_size];
+                load(sample.input_at, &mut input)?;
+                let output = self.index.render(sample, &input).map_err(invalid)?;
+                out[..size].copy_from_slice(&output[begin..begin + size]);
+                if begin + size < sample.output_size {
+                    if let Ok(mut guard) = self.tail.lock() {
+                        *guard = Some((sample.output_at, output.into()))
+                    }
+                }
+            }
+            pos += size as u64;
+            out = &mut out[size..];
+        }
+        Ok(())
+    }
 }
 
 impl ContentMap {
@@ -112,8 +167,12 @@ impl ContentMap {
         map
     }
 
-    pub(super) fn assembled(source: ContentMap, pieces: Vec<Piece>) -> Self {
-        let mut map = Self { assembly: Some(Arc::new(source)), ..Self::default() };
+    pub(super) fn assembled(
+        source: ContentMap,
+        pieces: Vec<Piece>,
+        objects: &ObjectStore,
+    ) -> Result<Self, RepoError> {
+        let mut map = Self::default();
         for piece in pieces {
             let size = piece.size();
             map.push(
@@ -122,10 +181,23 @@ impl ContentMap {
                     Piece::Copy { at, .. } => Source::Copy(at),
                     Piece::Literal(bytes) => Source::Literal(bytes.into()),
                     Piece::Fill { value, .. } => Source::Fill(value),
+                    Piece::ProRes(run) => {
+                        let mut table = vec![0; run.table_bytes()];
+                        if !table.is_empty()
+                            && source.read_at(objects, run.table_at(), &mut table)? != table.len()
+                        {
+                            return Err(invalid("short ProRes sample table"));
+                        }
+                        Source::Video(Arc::new(Video {
+                            index: run.index(&table).map_err(invalid)?,
+                            tail:  Mutex::default(),
+                        }))
+                    },
                 },
             )
         }
-        map
+        map.assembly = Some(Arc::new(source));
+        Ok(map)
     }
 
     pub(super) fn edited(size: u64, layer: Layer) -> Self {
@@ -300,6 +372,28 @@ impl ContentMap {
             ObjectError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "short assembly input"))
         };
         let mut cache: Option<LoadedPart> = None;
+        let mut read = |mut pos: u64, mut dest: &mut [u8]| -> Result<(), ObjectError> {
+            if base.layer.is_some() || base.assembly.is_some() {
+                if base.read_at(objects, pos, dest)? != dest.len() {
+                    return Err(short());
+                }
+            } else {
+                while !dest.is_empty() {
+                    if !cache.as_ref().is_some_and(|c| c.contains(pos)) {
+                        cache = base.bytes_at(objects, pos)?;
+                    }
+                    let Some(chunk) = cache.as_ref() else {
+                        return Err(short());
+                    };
+                    let bytes = &chunk.data[(pos - chunk.start) as usize..];
+                    let count = bytes.len().min(dest.len());
+                    dest[..count].copy_from_slice(&bytes[..count]);
+                    dest = &mut dest[count..];
+                    pos += count as u64;
+                }
+            }
+            Ok(())
+        };
         while !out.is_empty() {
             let part = self.part_at(offset).ok_or_else(short)?;
             let local = offset - part.start;
@@ -308,29 +402,8 @@ impl ContentMap {
             match &part.source {
                 Source::Literal(data) => target.copy_from_slice(&data[local as usize..][..n]),
                 Source::Fill(value) => target.fill(*value),
-                Source::Copy(at) => {
-                    let mut pos = at + local;
-                    if base.layer.is_some() || base.assembly.is_some() {
-                        if base.read_at(objects, pos, target)? != n {
-                            return Err(short());
-                        }
-                    } else {
-                        let mut dst = target;
-                        while !dst.is_empty() {
-                            if !cache.as_ref().is_some_and(|c| c.contains(pos)) {
-                                cache = base.bytes_at(objects, pos)?;
-                            }
-                            let Some(chunk) = cache.as_ref() else {
-                                return Err(short());
-                            };
-                            let bytes = &chunk.data[(pos - chunk.start) as usize..];
-                            let count = bytes.len().min(dst.len());
-                            dst[..count].copy_from_slice(&bytes[..count]);
-                            dst = &mut dst[count..];
-                            pos += count as u64;
-                        }
-                    }
-                },
+                Source::Copy(at) => read(at + local, target)?,
+                Source::Video(video) => video.read(local, target, &mut read)?,
                 Source::Chunk(_, _) => return Err(short()),
             }
             offset += n as u64;
@@ -393,7 +466,7 @@ impl ContentMap {
             return Ok(None);
         };
         let (data, unit): (Arc<[u8]>, u64) = match &part.source {
-            Source::Copy(_) | Source::Fill(_) => {
+            Source::Copy(_) | Source::Fill(_) | Source::Video(_) => {
                 return Err(ObjectError::Io(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "assembly without source",

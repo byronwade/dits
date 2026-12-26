@@ -1,11 +1,12 @@
 //! Exact byte recipes, version 1. A recipe describes how to reproduce bytes.
 //! The containing manifest supplies their required length and BLAKE3 digest.
-//! No codec, floating point, filesystem or external process is part of replay.
+//! No external codec, floating point, filesystem or external process is part of replay.
 
 use crate::{
     assemble::{Assembly, Piece, MAX_PIECES},
     combine::Reapply,
     lighting::{Frame, Key, Lighting, MAX_KEYS},
+    prores::{Policy, Run, MAX_DRIFT},
     residual::{Part, Residual, MAX_MODEL},
     samples::{Field, Format, Samples},
     sites::{Sites, MAX_PATTERN},
@@ -502,6 +503,16 @@ impl Recipe {
                             out.extend([2, *value]);
                             put_integer(&mut out, *length);
                         }
+                        Piece::ProRes(seq) => {
+                            out.extend([3, seq.policy as u8]);
+                            out.extend(seq.delta.to_le_bytes());
+                            for n in [seq.at, seq.length, seq.sizes_at, u64::from(seq.frames)] {
+                                put_integer(&mut out, n);
+                            }
+                            for &d in &seq.changes {
+                                put_integer(&mut out, ((d << 1) ^ (d >> 31)) as u64);
+                            }
+                        }
                     }
                 }
             }
@@ -707,6 +718,7 @@ impl Recipe {
                     return Err("invalid piece count");
                 }
                 let mut pieces = Vec::with_capacity(count);
+                let mut dc_seen = false;
                 let mut budget = MAX_LITERAL as u64;
                 for _ in 0..count {
                     pieces.push(match input.byte()? {
@@ -725,7 +737,42 @@ impl Recipe {
                             value: input.byte()?,
                             length: input.integer()?,
                         },
-                        _ => return Err("unknown assembly instruction"),
+                        3 if !dc_seen => {
+                            dc_seen = true;
+                            let policy = Policy::try_from(input.byte()?)?;
+                            let delta = i16::from_le_bytes(input.array()?);
+                            let at = input.integer()?;
+                            let length = input.integer()?;
+                            let sizes_at = input.integer()?;
+                            let frames = input.integer()?;
+                            if frames > MAX_BLOCKS as u64 {
+                                return Err("too many ProRes samples");
+                            }
+                            let mut changes = Vec::new();
+                            if policy == Policy::Nearest {
+                                if frames > input.0.len() as u64 {
+                                    return Err("truncated ProRes sizes");
+                                }
+                                changes.reserve(frames as usize);
+                                for _ in 0..frames {
+                                    let code = input.integer()?;
+                                    if code > 2 * MAX_DRIFT as u64 {
+                                        return Err("excessive frame drift");
+                                    }
+                                    changes.push((code as i32 >> 1) ^ -(code as i32 & 1));
+                                }
+                            }
+                            Piece::ProRes(Run::new(
+                                at,
+                                length,
+                                sizes_at,
+                                frames as u32,
+                                delta,
+                                policy,
+                                changes,
+                            )?)
+                        }
+                        _ => return Err("unknown or duplicate assembly instruction"),
                     });
                 }
                 Self::Assembly(Assembly {

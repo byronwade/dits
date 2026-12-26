@@ -16,6 +16,7 @@ pub mod blame;
 pub mod cache_stats;
 pub mod capture;
 pub mod combine;
+pub mod dc_shift;
 pub mod delivery;
 pub mod describe;
 pub mod facr;
