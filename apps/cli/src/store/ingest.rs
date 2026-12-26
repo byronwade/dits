@@ -717,44 +717,9 @@ impl Repository {
             return Ok(None);
         };
 
-        let table_offsets = |start: u64, count: u32| (start - parsed.structure.moov.start, count);
-        let mut metadata = Mp4Metadata {
-            ftyp_hash:             None,
-            moov_hash:             None,
-            moov_size:             parsed.moov_data.len() as u64,
-            mdat_size:             parsed.mdat_data_size,
-            needs_offset_patching: parsed.has_normalized_offsets(),
-            stco_offsets:          parsed
-                .structure
-                .stco_locations
-                .iter()
-                .map(|table| table_offsets(table.data_offset, table.entry_count))
-                .collect(),
-            co64_offsets:          parsed
-                .structure
-                .co64_locations
-                .iter()
-                .map(|table| table_offsets(table.data_offset, table.entry_count))
-                .collect(),
-            atom_order:            parsed
-                .structure
-                .atoms
-                .iter()
-                .map(|atom| atom.atom_type.as_fourcc())
-                .collect(),
-            other_atoms:           Vec::new(),
-        };
         let media = parsed.mdat_data_offset..parsed.mdat_data_offset + parsed.mdat_data_size;
         let file_size = parsed.structure.file_size;
-        let parts = Mp4Parts {
-            ftyp:   parsed.ftyp_data,
-            moov:   parsed.moov_data,
-            others: parsed
-                .other_atoms
-                .into_iter()
-                .map(|(kind, bytes)| (kind.as_fourcc(), bytes))
-                .collect(),
-        };
+        let (parts, mut metadata) = mp4_parts(parsed);
         if !reassembles_exactly(&parts, &metadata, full_path, media.start, file_size)? {
             return Ok(None);
         }
@@ -874,6 +839,104 @@ fn concerns_one_file(error: &RepoError) -> bool {
             | RepoError::SourceMutated { .. }
             | RepoError::StreamingIngest { .. }
     )
+}
+
+fn mp4_parts(parsed: crate::mp4::DeconstructedMp4) -> (Mp4Parts, Mp4Metadata) {
+    let table_offsets = |start: u64, count: u32| (start - parsed.structure.moov.start, count);
+    let metadata = Mp4Metadata {
+        ftyp_hash:             None,
+        moov_hash:             None,
+        moov_size:             parsed.moov_data.len() as u64,
+        mdat_size:             parsed.mdat_data_size,
+        needs_offset_patching: parsed.has_normalized_offsets(),
+        stco_offsets:          parsed
+            .structure
+            .stco_locations
+            .iter()
+            .map(|table| table_offsets(table.data_offset, table.entry_count))
+            .collect(),
+        co64_offsets:          parsed
+            .structure
+            .co64_locations
+            .iter()
+            .map(|table| table_offsets(table.data_offset, table.entry_count))
+            .collect(),
+        atom_order:            parsed
+            .structure
+            .atoms
+            .iter()
+            .map(|atom| atom.atom_type.as_fourcc())
+            .collect(),
+        other_atoms:           Vec::new(),
+    };
+    let parts = Mp4Parts {
+        ftyp:   parsed.ftyp_data,
+        moov:   parsed.moov_data,
+        others: parsed
+            .other_atoms
+            .into_iter()
+            .map(|(kind, bytes)| (kind.as_fourcc(), bytes))
+            .collect(),
+    };
+    (parts, metadata)
+}
+
+/// Exercise the same layout algorithm as storage while keeping media out of
+/// memory. Compare every reconstructed header and atom against its original
+/// position, and hash the exact media range streamed between those atoms.
+pub fn roundtrip_mp4(path: &Path, sink: &mut dyn io::Write) -> Result<(Hash, u64), RepoError> {
+    use super::recipe::invalid;
+    let info = fs::symlink_metadata(path)?;
+    if !info.is_file() {
+        return Err(invalid("expected an ordinary MP4 file"));
+    }
+    let stamp = Fingerprint::of(&info);
+    let parsed = Deconstructor::deconstruct(path).map_err(|e| invalid(e.to_string()))?;
+    let at = parsed.mdat_data_offset;
+    let form = match parsed.mdat_header.as_slice() {
+        [0, 0, 0, 0, _, _, _, _] => MdatHeader::ToEndOfFile,
+        header if header.len() == 16 => MdatHeader::Extended,
+        _ => MdatHeader::Canonical,
+    };
+    let (parts, metadata) = mp4_parts(parsed);
+    let segments = parts
+        .segments(&metadata, form)
+        .map_err(|e| invalid(e.to_string()))?;
+    let mut source = File::open(path)?;
+    let mut hasher = Hasher::new();
+    let mut pos = 0;
+    let mut buffer = vec![0; 1 << 20];
+    for segment in segments {
+        let size = segment.len();
+        if matches!(&segment, Segment::Media { .. }) && at != pos {
+            return Err(invalid("media offset changed during reconstruction"));
+        }
+        let mut done = 0;
+        while done < size {
+            let n = (size - done).min(buffer.len() as u64) as usize;
+            source.read_exact(&mut buffer[..n])?;
+            let bytes = match &segment {
+                Segment::Literal(bytes) => &bytes[done as usize..done as usize + n],
+                Segment::Media { .. } => &buffer[..n],
+            };
+            if bytes != &buffer[..n] {
+                return Err(invalid("reconstructed bytes differ from MP4 input"));
+            }
+            sink.write_all(bytes)?;
+            hasher.update(bytes);
+            done += n as u64;
+        }
+        pos += size;
+    }
+    if pos != info.len()
+        || source.read(&mut [0u8; 1])? != 0
+        || Fingerprint::of(&source.metadata()?) != stamp
+        || Fingerprint::of(&fs::symlink_metadata(path)?) != stamp
+    {
+        return Err(invalid("source changed during MP4 comparison"));
+    }
+    sink.flush()?;
+    Ok((hasher.finalize(), pos))
 }
 
 /// Prove that restoring the parts yields the original file.

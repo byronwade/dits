@@ -13,6 +13,7 @@ mod capture;
 mod clean;
 mod delta;
 mod extents;
+mod footprint;
 mod git_engine;
 mod ingest;
 mod inplace;
@@ -54,6 +55,7 @@ pub use git_engine::{
     BlameLine, BlameResult, DiffHunk, DiffLine, DiffLineType, DiffResult, DiffStats,
     GitEngineError, GitResult, GitStoreStats, GitTextEngine, MergeResult,
 };
+pub use ingest::roundtrip_mp4;
 pub use linked::WorkingTree;
 pub use peer::Peer;
 pub use receive::{ReceiveMode, SyncReport};

@@ -2,34 +2,23 @@
 //!
 //! Shows comprehensive repo-level deduplication metrics.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use console::style;
 
-use crate::store::Repository;
+use crate::commands::workspace::Workspace;
 
 /// Display comprehensive repository deduplication statistics.
-pub fn repo_stats(verbose: bool) -> Result<()> {
-    let cwd = std::env::current_dir()?;
-    let repo = Repository::open(&cwd).context("Not a dits repository")?;
-
-    // Get HEAD commit
-    let head = match repo.head()? {
-        Some(h) => h,
-        None => {
-            println!("{}", style("No commits yet - nothing to analyze.").yellow());
-            return Ok(());
-        },
-    };
-
+pub fn repo_stats(verbose: bool, source: &str, compare: Option<&str>) -> Result<()> {
+    let w = Workspace::open_read_only()?;
+    let repo = &w.repo;
+    if source == "HEAD" && repo.head()?.is_none() {
+        println!("No commits yet.");
+        return Ok(());
+    }
+    let head = repo.find_revision(source)?;
     let commit = repo.load_commit(&head)?;
-
-    // Get basic stats
-    let basic_stats = repo.stats()?;
-
     // Get dedup stats
-    let dedup_stats = repo
-        .compute_repo_dedup_stats(&head)
-        .context("Failed to compute dedup stats")?;
+    let dedup_stats = repo.compute_repo_dedup_stats(&head)?;
 
     // Print header
     println!(
@@ -40,9 +29,7 @@ pub fn repo_stats(verbose: bool) -> Result<()> {
     println!();
 
     // Current branch
-    if let Ok(Some(branch)) = repo.current_branch() {
-        println!("  Branch: {}", style(branch).cyan());
-    }
+    println!("  Revision      {source}");
     println!("  Commit: {}", style(&head.to_hex()[..12]).cyan());
     println!("  Message: {}", style(&commit.message).dim());
     println!();
@@ -62,54 +49,29 @@ pub fn repo_stats(verbose: bool) -> Result<()> {
         style("(sum of all file sizes)").dim()
     );
     println!(
-        "  Physical size: {} {}",
+        "  Payload size: {} {}",
         style(format_bytes_with_raw(dedup_stats.physical_size))
             .white()
             .bold(),
-        style("(actual storage used)").dim()
+        style("(distinct uncompressed object bodies)").dim()
     );
     println!();
 
-    // Deduplication metrics
-    println!("{}", style("Deduplication:").bold());
-    println!("  Unique chunks: {}", dedup_stats.unique_chunk_count);
-    println!(
-        "  Space saved:   {} ({:.1}%)",
-        style(format_bytes_with_raw(dedup_stats.saved_bytes))
-            .green()
-            .bold(),
-        dedup_stats.savings_percentage
-    );
-    println!(
-        "  Dedup ratio:   {:.3} {}",
-        dedup_stats.dedup_ratio,
-        style("(physical / logical, lower is better)").dim()
-    );
-    println!();
-
-    // Interpretation
-    println!("{}", style("Analysis:").bold());
-    if dedup_stats.savings_percentage > 50.0 {
-        println!(
-            "  {} Excellent deduplication! Over half the data is shared.",
-            style("✓").green().bold()
-        );
-    } else if dedup_stats.savings_percentage > 20.0 {
-        println!("  {} Good deduplication. Significant chunk reuse detected.", style("✓").green());
-    } else if dedup_stats.savings_percentage > 5.0 {
-        println!("  {} Moderate deduplication. Some chunk reuse detected.", style("○").yellow());
-    } else {
-        println!(
-            "  {} Limited deduplication. Files have mostly unique content.",
-            style("○").yellow()
-        );
-        println!("    Consider versioning similar files to increase savings.");
+    println!("  Distinct payload objects  {}", dedup_stats.payload_objects);
+    println!("  Distinct chunks           {}", dedup_stats.unique_chunk_count);
+    println!("  Payload / logical         {:.6}", dedup_stats.dedup_ratio);
+    if let Some(base) = compare {
+        let n = repo.payload_difference(&repo.find_revision(base)?, &head, None)?;
+        println!("  Payload absent from {base}   {n} bytes");
     }
-
-    // Object store stats
+    println!(
+        "Includes dependencies, text and MP4 blobs. Excludes manifests, commits, other history \
+         and wire overhead."
+    );
     if verbose {
+        let basic_stats = repo.stats()?;
         println!();
-        println!("{}", style("Object Store:").bold());
+        println!("{}", style("Local object store across all revisions").bold());
         println!("  Total chunks:    {}", basic_stats.chunk_count);
         println!("  Total manifests: {}", basic_stats.manifest_count);
         println!("  Total commits:   {}", basic_stats.commit_count);
@@ -124,8 +86,14 @@ pub fn repo_stats(verbose: bool) -> Result<()> {
         let file_stats = repo.file_stats_for_commit(&head)?;
         for fs in file_stats {
             let file_type = if fs.is_mp4 { "MP4" } else { "file" };
-            let display_path = if fs.path.len() > 38 {
-                format!("...{}", &fs.path[fs.path.len() - 35..])
+            let display_path = if fs.path.chars().count() > 38 {
+                format!(
+                    "...{}",
+                    fs.path
+                        .chars()
+                        .skip(fs.path.chars().count() - 35)
+                        .collect::<String>()
+                )
             } else {
                 fs.path.clone()
             };

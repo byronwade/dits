@@ -7,8 +7,11 @@
 mod branches;
 mod conflicts;
 mod files;
+mod footprint;
 mod history;
 mod looks;
+mod mp4_stream;
+mod provenance;
 mod safety;
 mod support;
 mod working_trees;

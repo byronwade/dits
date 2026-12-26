@@ -1,26 +1,18 @@
 //! Inspect MP4 file structure.
 
-use std::{
-    fs::File,
-    io::{Cursor, Read, Seek, SeekFrom},
-    path::Path,
-};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use console::style;
 
-use crate::mp4::{
-    deconstructor::Deconstructor,
-    parser::Mp4Parser,
-    reconstructor::{verify_mp4_structure, Reconstructor},
-};
+use crate::{mp4::Mp4Parser, store::roundtrip_mp4};
 
 /// Inspect an MP4 file and display its atom structure.
-pub fn inspect(path: &str) -> Result<()> {
+pub fn inspect(path: &str, verify: bool) -> Result<()> {
     let path = Path::new(path);
 
-    if !path.exists() {
-        anyhow::bail!("File not found: {}", path.display());
+    if !path.symlink_metadata()?.is_file() {
+        anyhow::bail!("Expected a regular MP4 file, got {}", path.display());
     }
 
     println!("{} Inspecting {}", style("→").cyan().bold(), style(path.display()).yellow());
@@ -86,90 +78,16 @@ pub fn inspect(path: &str) -> Result<()> {
         println!();
     }
 
-    // Phase 2 status
-    println!("{}", style("Phase 2 Analysis:").bold());
-    println!(
-        "  Offset patching needed: {}",
-        if structure.needs_offset_patching() {
-            style("yes").yellow()
-        } else {
-            style("no").green()
-        }
-    );
-    println!("  moov size:   {}", format_bytes(structure.moov.length));
-    println!("  mdat size:   {}", format_bytes(structure.mdat.data_length));
-
-    let moov_ratio = (structure.moov.length as f64 / structure.file_size as f64) * 100.0;
-    println!(
-        "  moov/file:   {:.2}% {}",
-        moov_ratio,
-        if moov_ratio < 1.0 {
-            style("(metadata-only edits will be tiny)").green()
-        } else {
-            style("").dim()
-        }
-    );
-
-    // Test deconstruct/reconstruct roundtrip
-    println!();
-    println!("{}", style("Roundtrip Test:").bold());
-
-    match test_roundtrip(path) {
-        Ok((original_size, reconstructed_size, matches)) => {
-            println!("  Original size:      {} bytes", original_size);
-            println!("  Reconstructed size: {} bytes", reconstructed_size);
-            println!(
-                "  Files match:        {}",
-                if matches {
-                    style("✓ YES").green().bold()
-                } else {
-                    style("✗ NO").red().bold()
-                }
-            );
-        },
-        Err(e) => {
-            println!("  {}: {}", style("Error").red(), e);
-        },
+    println!("  moov size    {}", format_bytes(structure.moov.length));
+    println!("  mdat size    {}", format_bytes(structure.mdat.data_length));
+    if verify {
+        drop(structure);
+        let (hash, size) = roundtrip_mp4(path, &mut std::io::sink())?;
+        println!("Verified byte-exact reconstruction of {size} bytes, BLAKE3 {hash}");
+    } else {
+        println!("Inspected structure only. Use --verify for a complete byte comparison.");
     }
-
     Ok(())
-}
-
-/// Test deconstruct/reconstruct roundtrip.
-fn test_roundtrip(path: &Path) -> Result<(u64, u64, bool)> {
-    // Read original file
-    let mut original = Vec::new();
-    File::open(path)?.read_to_end(&mut original)?;
-    let original_size = original.len() as u64;
-
-    // Deconstruct
-    let deconstructed = Deconstructor::deconstruct(path).context("Failed to deconstruct MP4")?;
-
-    // Read mdat data from original file
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(deconstructed.mdat_data_offset))?;
-    let mut mdat_data = vec![0u8; deconstructed.mdat_data_size as usize];
-    file.read_exact(&mut mdat_data)?;
-
-    // Reconstruct
-    let mut reconstructed = Vec::new();
-    let mut mdat_cursor = Cursor::new(&mdat_data);
-    Reconstructor::reconstruct(
-        &mut reconstructed,
-        &deconstructed,
-        &mut mdat_cursor,
-        deconstructed.mdat_data_size,
-    )
-    .context("Failed to reconstruct MP4")?;
-
-    let reconstructed_size = reconstructed.len() as u64;
-
-    // Verify structure
-    let structure_valid = verify_mp4_structure(&reconstructed);
-
-    // For a proper match, we'd compare content, but layout may differ
-    // (fast-start vs non-fast-start). Check structure validity instead.
-    Ok((original_size, reconstructed_size, structure_valid))
 }
 
 /// Count track atoms in moov.
@@ -187,11 +105,11 @@ fn format_bytes(bytes: u64) -> String {
     const GB: u64 = MB * 1024;
 
     if bytes >= GB {
-        format!("{:.2} GB", bytes as f64 / GB as f64)
+        format!("{:.2} GiB", bytes as f64 / GB as f64)
     } else if bytes >= MB {
-        format!("{:.2} MB", bytes as f64 / MB as f64)
+        format!("{:.2} MiB", bytes as f64 / MB as f64)
     } else if bytes >= KB {
-        format!("{:.2} KB", bytes as f64 / KB as f64)
+        format!("{:.2} KiB", bytes as f64 / KB as f64)
     } else {
         format!("{} B", bytes)
     }

@@ -1140,148 +1140,6 @@ impl Repository {
         })
     }
 
-    // ========== Phase 4: Advanced Stats ==========
-
-    /// Get detailed file stats for all files in a commit.
-    pub fn file_stats_for_commit(&self, commit_hash: &Hash) -> Result<Vec<FileStats>, RepoError> {
-        let commit = self.objects.load_commit(commit_hash)?;
-        let manifest = self.objects.load_manifest(&commit.manifest)?;
-
-        let mut result = Vec::new();
-
-        for (path, entry) in manifest.iter() {
-            let chunk_hashes: Vec<Hash> = entry.chunks.iter().map(|c| c.hash).collect();
-
-            result.push(FileStats {
-                path: path.clone(),
-                manifest_hash: commit.manifest,
-                content_hash: entry.content_hash,
-                file_size: entry.size,
-                chunk_count: entry.chunks.len(),
-                chunk_hashes,
-                is_mp4: entry.mp4_metadata.is_some(),
-            });
-        }
-
-        Ok(result)
-    }
-
-    /// Compute comprehensive repo stats for a commit including deduplication
-    /// metrics.
-    pub fn compute_repo_dedup_stats(
-        &self,
-        commit_hash: &Hash,
-    ) -> Result<RepoDedupStats, RepoError> {
-        let commit = self.objects.load_commit(commit_hash)?;
-        let manifest = self.objects.load_manifest(&commit.manifest)?;
-
-        let mut logical_size: u64 = 0;
-        let mut unique_chunks: std::collections::HashSet<Hash> = std::collections::HashSet::new();
-        let mut file_count = 0;
-
-        for (_path, entry) in manifest.iter() {
-            logical_size += entry.size;
-            file_count += 1;
-            for chunk_ref in &entry.chunks {
-                unique_chunks.insert(chunk_ref.hash);
-            }
-        }
-
-        // Calculate physical size by summing unique chunk sizes
-        let mut physical_size: u64 = 0;
-        for chunk_hash in &unique_chunks {
-            match self.objects.chunk_size(chunk_hash) {
-                Ok(size) => physical_size += size,
-                Err(_) => {
-                    // Chunk might not exist yet (during add), skip
-                },
-            }
-        }
-
-        let saved_bytes = logical_size.saturating_sub(physical_size);
-        let dedup_ratio = if logical_size > 0 {
-            physical_size as f64 / logical_size as f64
-        } else {
-            1.0
-        };
-        // Use saturating_sub to avoid underflow panic if physical > logical
-        // (shouldn't happen but be safe)
-        let savings_percentage = if logical_size > 0 {
-            (saved_bytes as f64 / logical_size as f64) * 100.0
-        } else {
-            0.0
-        };
-
-        Ok(RepoDedupStats {
-            commit_hash: *commit_hash,
-            file_count,
-            logical_size,
-            unique_chunk_count: unique_chunks.len(),
-            physical_size,
-            saved_bytes,
-            dedup_ratio,
-            savings_percentage,
-        })
-    }
-
-    /// Compute dedup stats for a specific file in a commit.
-    pub fn compute_file_dedup_stats(
-        &self,
-        commit_hash: &Hash,
-        target_path: &str,
-    ) -> Result<FileDedupStats, RepoError> {
-        let commit = self.objects.load_commit(commit_hash)?;
-        let manifest = self.objects.load_manifest(&commit.manifest)?;
-
-        // Build a map of chunk -> usage count across all files
-        let mut all_chunk_counts: std::collections::HashMap<Hash, u64> =
-            std::collections::HashMap::new();
-        for (_path, entry) in manifest.iter() {
-            for chunk_ref in &entry.chunks {
-                *all_chunk_counts.entry(chunk_ref.hash).or_insert(0) += 1;
-            }
-        }
-
-        // Find the target file
-        let target_entry = manifest
-            .get(target_path)
-            .ok_or_else(|| RepoError::FileNotFound(target_path.to_string()))?;
-
-        let chunk_count = target_entry.chunks.len();
-        let mut shared_chunk_count = 0usize;
-        let mut unique_chunk_count = 0usize;
-        let mut estimated_unique_bytes: u64 = 0;
-        let mut chunk_hashes = Vec::new();
-
-        for chunk_ref in &target_entry.chunks {
-            chunk_hashes.push(chunk_ref.hash);
-            if let Some(count) = all_chunk_counts.get(&chunk_ref.hash) {
-                if *count > 1 {
-                    shared_chunk_count += 1;
-                } else {
-                    unique_chunk_count += 1;
-                    // Add to unique bytes estimate
-                    if let Ok(size) = self.objects.chunk_size(&chunk_ref.hash) {
-                        estimated_unique_bytes += size;
-                    }
-                }
-            }
-        }
-
-        Ok(FileDedupStats {
-            path: target_path.to_string(),
-            manifest_hash: commit.manifest,
-            content_hash: target_entry.content_hash,
-            logical_size: target_entry.size,
-            chunk_count,
-            shared_chunk_count,
-            unique_chunk_count,
-            estimated_unique_bytes,
-            chunk_hashes,
-            is_mp4: target_entry.mp4_metadata.is_some(),
-        })
-    }
-
     /// List all files in the current HEAD commit.
     pub fn list_files(&self) -> Result<Vec<String>, RepoError> {
         let head = self.refs.resolve_head()?;
@@ -1463,7 +1321,9 @@ pub struct RepoDedupStats {
     pub logical_size:       u64,
     /// Number of unique chunks.
     pub unique_chunk_count: usize,
-    /// Physical storage size (sum of unique chunk sizes).
+    /// Distinct chunks, structural blobs and embedded text objects.
+    pub payload_objects:    usize,
+    /// Raw payload bytes before compression. Excludes manifests and commits.
     pub physical_size:      u64,
     /// Bytes saved through deduplication.
     pub saved_bytes:        u64,
@@ -1490,7 +1350,11 @@ pub struct FileDedupStats {
     pub shared_chunk_count:     usize,
     /// Chunks unique to this file.
     pub unique_chunk_count:     usize,
-    /// Estimated unique physical size (size of unique chunks).
+    /// All distinct payloads needed to reconstruct this file.
+    pub payload_objects:        usize,
+    /// Uncompressed payload bytes, including recipe dependencies and text.
+    pub payload_bytes:          u64,
+    /// Raw payload bytes referenced only by this file in the snapshot.
     pub estimated_unique_bytes: u64,
     /// List of all chunk hashes for this file.
     pub chunk_hashes:           Vec<Hash>,

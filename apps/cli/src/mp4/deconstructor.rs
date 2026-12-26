@@ -69,13 +69,32 @@ impl Deconstructor {
 
     /// Deconstruct a file whose structure has already been parsed.
     ///
-    /// Everything except the media payload is read into memory. Callers that
-    /// handle untrusted or very large files check the atom sizes in `structure`
-    /// first.
+    /// Bound the non-media bytes before allocating atom-sized buffers.
     pub fn deconstruct_parsed<P: AsRef<Path>>(
         path: P,
         structure: Mp4Structure,
     ) -> Result<DeconstructedMp4, DeconstructError> {
+        let bytes = structure
+            .atoms
+            .iter()
+            .filter(|a| a.atom_type != AtomType::Mdat)
+            .try_fold(0u64, |sum, a| sum.checked_add(a.length));
+        if bytes.is_none_or(|n| n > 64 << 20)
+            || structure.ftyp.length > 64 << 20
+            || structure.moov.length > 64 << 20
+            || structure
+                .file_size
+                .saturating_sub(structure.mdat.data_length)
+                > 64 << 20
+            || structure
+                .atoms
+                .iter()
+                .filter(|a| a.atom_type == AtomType::Mdat)
+                .count()
+                != 1
+        {
+            return Err(ParseError::StructureLimit.into());
+        }
         let mut file = File::open(path)?;
 
         // Read ftyp
@@ -169,7 +188,7 @@ impl Deconstructor {
                 break;
             }
             let current = BigEndian::read_u32(&data[pos..pos + 4]) as i64;
-            let new_value = (current + delta) as u32;
+            let new_value = current.wrapping_add(delta) as u32;
             BigEndian::write_u32(&mut data[pos..pos + 4], new_value);
         }
         Ok(())
@@ -190,7 +209,7 @@ impl Deconstructor {
                 break;
             }
             let current = BigEndian::read_u64(&data[pos..pos + 8]) as i64;
-            let new_value = (current + delta) as u64;
+            let new_value = current.wrapping_add(delta) as u64;
             BigEndian::write_u64(&mut data[pos..pos + 8], new_value);
         }
         Ok(())

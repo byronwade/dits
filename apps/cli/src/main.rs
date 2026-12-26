@@ -168,11 +168,17 @@ enum Commands {
 
     /// Show who changed what in a file
     Blame {
-        /// File to blame
-        file:  String,
+        /// File to blame along the first parent
+        file:   String,
+        /// Source branch, tag or revision
+        #[arg(short, long, default_value = "HEAD")]
+        source: String,
+        /// Compare logical byte positions at this path, up to 4 MiB
+        #[arg(long, value_name = "OFFSET:LENGTH", conflicts_with = "lines")]
+        bytes:  Option<String>,
         /// Line range (e.g., "1,10" or "5,")
         #[arg(short = 'L')]
-        lines: Option<String>,
+        lines:  Option<String>,
     },
 
     /// Show reference history (undo safety net)
@@ -255,13 +261,17 @@ enum Commands {
         index:   Option<usize>,
     },
 
-    /// Inspect MP4 file structure (Phase 2)
+    /// Inspect MP4 file structure and optionally compare the complete
+    /// reconstruction
     Inspect {
         /// Path to MP4 file
-        file: String,
+        file:   String,
+        /// Stream the reconstruction and check every byte
+        #[arg(long)]
+        verify: bool,
     },
 
-    /// Test MP4 deconstruct/reconstruct roundtrip (Phase 2)
+    /// Stream and verify an MP4 reconstruction to a new file
     Roundtrip {
         /// Input MP4 file
         input:  String,
@@ -511,17 +521,29 @@ enum Commands {
         store:    Option<String>,
     },
 
-    /// Inspect a tracked file's deduplication statistics (Phase 4)
+    /// Inspect one file and its complete payload dependencies
     InspectFile {
-        /// Path to tracked file (relative to repo root)
-        path:   String,
+        /// Source branch, tag or commit
+        #[arg(short, long, default_value = "HEAD")]
+        source:  String,
+        /// Measure payload missing from this snapshot
+        #[arg(long)]
+        compare: Option<String>,
+        /// Path to tracked file
+        path:    String,
         /// Show all chunk hashes
         #[arg(long)]
-        chunks: bool,
+        chunks:  bool,
     },
 
-    /// Show repository deduplication statistics (Phase 4)
+    /// Show distinct raw payload bytes required for a snapshot
     RepoStats {
+        /// Source branch, tag or commit
+        #[arg(short, long, default_value = "HEAD")]
+        source:  String,
+        /// Measure payload missing from this snapshot
+        #[arg(long)]
+        compare: Option<String>,
         /// Show verbose per-file breakdown
         #[arg(short, long)]
         verbose: bool,
@@ -1295,7 +1317,9 @@ async fn main() {
         Commands::Show { object, stat, name_only, name_status, no_patch } => {
             commands::show(&object, stat, name_only, name_status, no_patch)
         },
-        Commands::Blame { file, lines } => commands::blame(&file, lines.as_deref()),
+        Commands::Blame { file, source, lines, bytes } => {
+            commands::blame(&file, &source, lines.as_deref(), bytes.as_deref())
+        },
         Commands::Reflog { ref_name, limit } => commands::reflog(ref_name.as_deref(), limit),
         Commands::Bisect { action, commit } => {
             commands::bisect(action.as_deref(), commit.as_deref())
@@ -1315,7 +1339,7 @@ async fn main() {
         Commands::Stash { action, message, index } => {
             commands::stash(action.as_deref(), message.as_deref(), index)
         },
-        Commands::Inspect { file } => commands::inspect(&file),
+        Commands::Inspect { file, verify } => commands::inspect(&file, verify),
         Commands::Roundtrip { input, output } => commands::roundtrip(&input, &output),
         Commands::Segment { file, output, duration } => {
             commands::segment(&file, output.as_deref(), duration)
@@ -1405,8 +1429,12 @@ async fn main() {
         Commands::PhotoRender { manifest, output, store } => {
             commands::photo_render(&manifest, &output, store.as_deref())
         },
-        Commands::InspectFile { path, chunks } => commands::inspect_file(&path, chunks),
-        Commands::RepoStats { verbose } => commands::repo_stats(verbose),
+        Commands::InspectFile { path, chunks, source, compare } => {
+            commands::inspect_file(&path, chunks, &source, compare.as_deref())
+        },
+        Commands::RepoStats { verbose, source, compare } => {
+            commands::repo_stats(verbose, &source, compare.as_deref())
+        },
         Commands::Fsck { verbose } => commands::fsck(verbose),
         Commands::MetaScan { verbose } => commands::meta_scan(verbose),
         Commands::MetaShow { path } => commands::meta_show(&path),
@@ -1514,9 +1542,7 @@ async fn main() {
                 fixed_strings,
                 paths,
             };
-            commands::grep::grep(&options).map(|result| {
-                commands::grep::print_results(&result, &options);
-            })
+            commands::grep::grep(&options)
         },
         Commands::Worktree { action, path, branch, force } => match action.as_str() {
             "list" => commands::worktree::list().map(|wts| {
