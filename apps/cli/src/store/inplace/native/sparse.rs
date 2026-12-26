@@ -97,7 +97,8 @@ impl Regions {
                     }
                     return Ok(());
                 },
-                Some(Recipe::Edit(edit)) => {
+                Some(program @ (Recipe::Edit(_) | Recipe::Reapply(_))) => {
+                    let edit = repo.edit_body(program)?;
                     let source = repo
                         .load_manifest(&edit.manifest)?
                         .remove(&edit.path)
@@ -314,7 +315,8 @@ impl Repository {
         }
         let mut related = false;
         for (old, tree, new) in [(&prior, from_tree, &next), (&next, to_tree, &prior)] {
-            if let Some(Recipe::Edit(edit)) = self.recipe(new)? {
+            if let Some(program @ (Recipe::Edit(_) | Recipe::Reapply(_))) = self.recipe(new)? {
+                let edit = self.edit_body(program)?;
                 if edit.manifest == tree && edit.path == path {
                     Proof::open(self, old, &edit)?.verify_and_cache(self, new)?;
                     related = true;

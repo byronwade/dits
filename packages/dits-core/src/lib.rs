@@ -15,6 +15,7 @@
 pub mod anchors;
 pub mod assemble;
 pub mod chunk;
+pub mod combine;
 pub mod compose;
 pub mod delivery;
 pub mod hash;

@@ -98,6 +98,15 @@ struct Baseline {
     manifest: Hash,
     tree:     Manifest,
     indexed:  bool,
+    // A branch merged into the current tip may start at its first parent.
+    // This pair is taken only from already present, verified local history.
+    parent:   Option<(Hash, Hash)>,
+}
+
+impl Baseline {
+    fn trusts(&self, tree: Hash) -> bool {
+        tree == self.manifest || self.parent.is_some_and(|(_, id)| id == tree)
+    }
 }
 
 struct Receiver<'a> {
@@ -121,24 +130,84 @@ impl Receiver<'_> {
         })
     }
 
-    fn indexed(&mut self, entry: &ManifestEntry) -> Result<bool> {
+    /// New indexed entries may depend on other entries in this transfer.
+    /// Authenticate their source snapshots first, independent of traversal
+    /// order. A reference to a new manifest is never evidence by itself.
+    fn verification_order(&self, trees: HashSet<Hash>) -> Result<Vec<Hash>> {
+        let Some(base) = self.base.as_ref().filter(|base| base.indexed) else {
+            return Ok(trees.into_iter().collect());
+        };
+        let mut waiting: HashMap<Hash, Vec<Hash>> = HashMap::new();
+        let mut count = HashMap::new();
+        let mut ready = Vec::new();
+        let mut edges = 0;
+        for &id in &trees {
+            let tree = self.dest.load_manifest(&id)?;
+            let mut inputs = HashSet::new();
+            for (_, entry) in tree.iter() {
+                if entry.size <= dits_core::range_index::WIDTH || self.unchanged(entry)? {
+                    continue;
+                }
+                let input = match self.dest.recipe(entry)? {
+                    Some(Recipe::Edit(e)) => e.manifest,
+                    Some(Recipe::Reapply(r)) => r.manifest,
+                    _ => bail!("--indexed requires position-preserving edits for files over 4 MiB"),
+                };
+                if !base.trusts(input) && inputs.insert(input) {
+                    ensure!(trees.contains(&input), "indexed source outside verified history");
+                    edges += 1;
+                    ensure!(edges <= MAX_OBJECTS, "too many indexed dependencies");
+                    waiting.entry(input).or_default().push(id);
+                }
+            }
+            if inputs.is_empty() {
+                ready.push(id);
+            } else {
+                count.insert(id, inputs.len());
+            }
+        }
+        let mut order = Vec::new();
+        while let Some(done) = ready.pop() {
+            order.push(done);
+            for child in waiting.remove(&done).unwrap_or_default() {
+                let remaining = count
+                    .get_mut(&child)
+                    .context("invalid verification order")?;
+                *remaining -= 1;
+                if *remaining == 0 {
+                    ready.push(child);
+                }
+            }
+        }
+        ensure!(order.len() == trees.len(), "cyclic indexed dependencies");
+        Ok(order)
+    }
+
+    fn indexed(&mut self, entry: &ManifestEntry, verified: &HashSet<Hash>) -> Result<bool> {
         let Some(base) = self.base.as_ref().filter(|base| base.indexed) else {
             return Ok(false);
         };
         if entry.size <= dits_core::range_index::WIDTH {
             return Ok(false);
         }
-        let Some(Recipe::Edit(edit)) = self.dest.recipe(entry)? else {
-            bail!("--indexed requires position-preserving edits for files over 4 MiB");
-        };
+        let recipe = self
+            .dest
+            .recipe(entry)?
+            .context("expected an indexed recipe")?;
+        let edit = self.dest.edit_body(recipe)?;
         ensure!(
-            edit.manifest == base.manifest && edit.path == entry.path,
-            "indexed transfer needs the exact destination version as its base"
+            (base.trusts(edit.manifest) || verified.contains(&edit.manifest))
+                && edit.path == entry.path,
+            "indexed transfer needs a verified source at the same path"
         );
-        let prior = base
-            .tree
-            .get(&entry.path)
-            .context("missing indexed source")?;
+        let previous;
+        let source = if edit.manifest == base.manifest {
+            &base.tree
+        } else {
+            previous = self.dest.load_manifest(&edit.manifest)?;
+            &previous
+        };
+        let prior = source.get(&entry.path).context("missing indexed source")?;
         self.dest.check_restorable(entry)?;
         let proof = super::range_index::Proof::open(self.dest, prior, &edit)?;
         proof.verify_and_cache(self.dest, entry)?;
@@ -230,7 +299,9 @@ impl Receiver<'_> {
                 continue;
             }
             ensure!(commits.len() <= MAX_REVISIONS, "too many revisions");
-            if self.base.as_ref().is_some_and(|old| old.commit == hash) {
+            if self.base.as_ref().is_some_and(|old| {
+                old.commit == hash || old.parent.is_some_and(|(id, _)| id == hash)
+            }) {
                 continue;
             }
             let key = Payload::Cas(ObjectType::Commit, hash);
@@ -287,6 +358,15 @@ impl Receiver<'_> {
                             .await?;
                         }
                     },
+                    Recipe::Reapply(r) => {
+                        self.read(
+                            Payload::Cas(ObjectType::Chunk, r.operation),
+                            Some(u64::from(r.encoded_size)),
+                            false,
+                        )
+                        .await?;
+                        trees.push(r.manifest);
+                    },
                     Recipe::Edit(e) => trees.push(e.manifest),
                     Recipe::Assembly(e) => trees.push(e.manifest),
                 }
@@ -320,7 +400,7 @@ impl Receiver<'_> {
     async fn trees(&mut self, mut stack: Vec<Hash>) -> Result<HashSet<Hash>> {
         let mut trees = HashSet::new();
         while let Some(hash) = stack.pop() {
-            if self.base.as_ref().is_some_and(|old| old.manifest == hash) || !trees.insert(hash) {
+            if self.base.as_ref().is_some_and(|old| old.trusts(hash)) || !trees.insert(hash) {
                 continue;
             }
             ensure!(trees.len() <= MAX_REVISIONS, "too many manifests");
@@ -351,7 +431,9 @@ impl Receiver<'_> {
         if let Some(id) = prime {
             ensure!(trees.remove(&id), "missing snapshot for indexing");
         }
-        for id in prime.into_iter().chain(trees) {
+        let mut verified = HashSet::new();
+        let order = self.verification_order(trees)?;
+        for id in prime.into_iter().chain(order) {
             let tree = self.dest.load_manifest(&id)?;
             for (path, entry) in tree.iter() {
                 if self.unchanged(entry)? {
@@ -361,7 +443,7 @@ impl Receiver<'_> {
                 if checked.insert(fingerprint) {
                     ensure!(checked.len() <= MAX_OBJECTS, "too many versions to verify");
                     if self
-                        .indexed(entry)
+                        .indexed(entry, &verified)
                         .with_context(|| format!("indexed verification of '{path}'"))?
                     {
                         continue;
@@ -385,6 +467,7 @@ impl Receiver<'_> {
                         .context("logical verification length overflow")?;
                 }
             }
+            verified.insert(id);
         }
         Ok(())
     }
@@ -445,9 +528,15 @@ impl Repository {
         let base = if let ReceiveMode::Incremental { indexed, .. } = mode {
             let commit = previous
                 .context("incremental sync requires an existing verified destination branch")?;
-            let manifest = self.load_commit(&commit)?.manifest;
+            let old = self.load_commit(&commit)?;
+            let manifest = old.manifest;
             let tree = self.load_manifest(&manifest)?;
-            Some(Baseline { commit, manifest, tree, indexed })
+            let parent = if let Some(id) = old.parent.filter(|_| indexed) {
+                Some((id, self.load_commit(&id)?.manifest))
+            } else {
+                None
+            };
+            Some(Baseline { commit, manifest, tree, indexed, parent })
         } else {
             None
         };

@@ -55,6 +55,7 @@ impl Repository {
                 // version rather than unconditionally storing a new master.
                 let (id, path) = match self.recipe(base)? {
                     Some(Recipe::Edit(e)) => (e.manifest, e.path),
+                    Some(Recipe::Reapply(e)) => (e.manifest, e.path),
                     Some(Recipe::Assembly(e)) => (e.manifest, e.path),
                     _ => return Ok(None),
                 };

@@ -11,6 +11,7 @@
 mod atomic;
 mod capture;
 mod clean;
+mod combine;
 mod delta;
 mod extents;
 mod footprint;
@@ -50,6 +51,7 @@ pub use atomic::is_temporary_name;
 pub(crate) use atomic::replace_file;
 pub use capture::Capture;
 pub use clean::{CleanOptions, CleanResult};
+pub use combine::{Combine, Combined};
 // Phase 3.6: Git text engine for hybrid storage
 #[allow(unused_imports)]
 pub use git_engine::{

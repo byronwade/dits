@@ -12,6 +12,10 @@ use super::{validate_ref_name, GitTextEngine, ObjectStore, ObjectType, Repositor
 use crate::core::Hash;
 
 pub(crate) const PROTOCOL: u32 = 1;
+// Capability generation, independent of the binary recipe envelope.
+// Generation two adds bounded history fusion and kind-4 reapplication.
+// An older receiver rejects this at the tip before ingesting objects.
+const RECIPE_GENERATION: u32 = 2;
 const MAX_HEADER: u64 = 4096;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,12 +36,12 @@ impl Tip {
             repo.refs().get_branch(name)?
         }
         .with_context(|| format!("no commit on source branch '{name}'"))?;
-        Ok(Self { protocol: PROTOCOL, recipe: 1, head: hash.to_hex() })
+        Ok(Self { protocol: PROTOCOL, recipe: RECIPE_GENERATION, head: hash.to_hex() })
     }
 
     fn parse(&self) -> Result<Hash> {
         ensure!(
-            self.protocol == PROTOCOL && self.recipe == 1,
+            self.protocol == PROTOCOL && (1..=RECIPE_GENERATION).contains(&self.recipe),
             "incompatible sync or recipe version"
         );
         let hash = Hash::from_hex(&self.head)?;
@@ -242,4 +246,18 @@ async fn bounded(request: reqwest::RequestBuilder, max: u64) -> Result<Vec<u8>> 
     }
     ensure!(body.len() as u64 == expected, "truncated response");
     Ok(body)
+}
+
+#[cfg(test)]
+mod tip_compatibility {
+    use super::*;
+    #[test]
+    fn read_old_and_current_but_reject_unknown_program_generations() {
+        for (generation, allowed) in
+            [(0, false), (1, true), (RECIPE_GENERATION, true), (RECIPE_GENERATION + 1, false)]
+        {
+            let t = Tip { protocol: PROTOCOL, recipe: generation, head: Hash::ZERO.to_hex() };
+            assert_eq!(t.parse().is_ok(), allowed);
+        }
+    }
 }

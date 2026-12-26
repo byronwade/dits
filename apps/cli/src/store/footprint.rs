@@ -95,6 +95,14 @@ impl Repository {
                     }
                     return Ok(());
                 },
+                Some(Recipe::Reapply(r)) => {
+                    insert(
+                        out,
+                        Payload::Cas(ObjectType::Chunk, r.operation),
+                        u64::from(r.encoded_size),
+                    )?;
+                    (r.manifest, r.path)
+                },
                 Some(Recipe::Edit(e)) => (e.manifest, e.path),
                 Some(Recipe::Assembly(a)) => (a.manifest, a.path),
                 None => return Ok(()),

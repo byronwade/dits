@@ -59,6 +59,19 @@ impl Repository {
         Ok(Some(recipe))
     }
 
+    /// Reapplication is a single level of indirection to a verified direct
+    /// edit. Never follow references recursively or accept another kind.
+    pub(super) fn edit_body(&self, program: Recipe) -> Result<Edit, RepoError> {
+        match program {
+            Recipe::Edit(edit) => Ok(edit),
+            Recipe::Reapply(r) => {
+                let body = self.objects().load_chunk(&r.operation)?;
+                r.bind(&body.data).map_err(invalid)
+            },
+            _ => Err(invalid("expected a direct or reapplied edit")),
+        }
+    }
+
     /// Resolve dependencies iteratively. A run of aligned local operations
     /// reads its source exactly once per window. Grouping is an in-memory
     /// optimization only: the immutable recipe still names its direct input.
@@ -88,9 +101,17 @@ impl Repository {
                     steps.push(Step::Assembly(plan.pieces));
                     source
                 },
-                Recipe::Edit(edit) => {
+                program @ (Recipe::Edit(_) | Recipe::Reapply(_)) => {
+                    let reapplied = if let Recipe::Reapply(r) = &program {
+                        cost += r.encoded_size as usize;
+                        true
+                    } else {
+                        false
+                    };
+                    let edit = self.edit_body(program)?;
                     let source = self.pinned_source(&edit.manifest, &edit.path)?;
-                    if edit.start + edit.length > source.size {
+                    if edit.start + edit.length > source.size || (reapplied && source.size != size)
+                    {
                         return Err(invalid("recipe reads past source"));
                     }
                     let plan = Plan::new(source.size, &edit).ok();
@@ -653,7 +674,9 @@ impl Repository {
         let (manifest, path) = match &recipe {
             Recipe::Edit(e) => (e.manifest, e.path.clone()),
             Recipe::Assembly(e) => (e.manifest, e.path.clone()),
-            Recipe::Blocks(_) => return Err(invalid("an edit needs a pinned source")),
+            Recipe::Blocks(_) | Recipe::Reapply(_) => {
+                return Err(invalid("a direct edit needs a pinned source"))
+            },
         };
         if base.manifest != manifest {
             return Err(invalid("the source is not in the chosen revision"));

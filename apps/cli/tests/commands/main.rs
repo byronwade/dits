@@ -5,6 +5,7 @@
 //! program.
 
 mod branches;
+mod combine;
 mod conflicts;
 mod files;
 mod footprint;

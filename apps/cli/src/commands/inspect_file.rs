@@ -37,6 +37,7 @@ pub fn inspect_file(
             Recipe::Blocks(_) => "block map",
             Recipe::Edit(_) => "edit",
             Recipe::Assembly(_) => "assembly",
+            Recipe::Reapply(_) => "reapplied edit",
         };
         println!("Recipe                  {} bytes ({kind})", entry.chunks[0].size);
     } else if stats.is_mp4 {

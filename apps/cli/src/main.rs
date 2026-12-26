@@ -60,6 +60,9 @@ enum Commands {
     /// Record an exact raw transform, trim, loop or byte splice on a new branch
     Edit(commands::media_edit::EditArgs),
 
+    /// Compare two sibling edits and merge them only if both orders agree
+    Combine(commands::combine::CombineArgs),
+
     /// Stream a recorded file or byte range without checking it out
     Cat(commands::media_edit::CatArgs),
 
@@ -1188,6 +1191,7 @@ async fn main() {
         Commands::Look(_) => "look",
         Commands::Render(_) => "render",
         Commands::Capture(_) => "capture",
+        Commands::Combine(_) => "combine",
         Commands::Edit(_) => "edit",
         Commands::Cat(_) => "cat",
         Commands::View(_) => "view",
@@ -1298,6 +1302,7 @@ async fn main() {
         Commands::Look(args) => commands::look::record(args),
         Commands::Render(args) => commands::look::render(args).await,
         Commands::Capture(args) => commands::capture::capture(args),
+        Commands::Combine(args) => commands::combine::combine(args),
         Commands::Edit(args) => commands::media_edit::edit(args),
         Commands::Cat(args) => commands::media_edit::cat(args),
         Commands::View(args) => commands::view::view(args).await,

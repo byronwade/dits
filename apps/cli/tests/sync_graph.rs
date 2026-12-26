@@ -403,3 +403,110 @@ async fn indexed_sync_rejects_a_wrong_target_id_and_dense_edits() {
     assert_eq!(dense.reused_entries, 1);
     assert!(dense.ref_updated);
 }
+
+#[tokio::test]
+async fn indexed_http_reuses_both_edits_and_verifies_each_intermediate_before_publication() {
+    use dits::store::Combine;
+    use dits_core::{
+        recipe::{Patch, Recipe},
+        Hasher,
+    };
+    let (temp, src, dst) = pair();
+    let mut target = changes((8 << 20) + 123);
+    let parent = record(&src, &target);
+    let dir = Arc::new(RepoServer::new(temp.path().to_owned())).router();
+    let http = Peer::http(&format!("{}/repos/source/", serve(dir).await)).unwrap();
+    let name = "master.raw";
+    let basis = src.load_commit(&parent).unwrap().manifest;
+    let original = src.load_manifest(&basis).unwrap().remove(name).unwrap();
+    src.build_verification_index(&original).unwrap();
+    dst.receive(&http, "main", "review", ReceiveMode::BuildIndex, None)
+        .await
+        .unwrap();
+    dst.create_branch_at("all", &parent).unwrap();
+    let mut l = Edit::source(basis, name.into(), original.size);
+    l.transform = Transform::Region { delta: 17, begin: 0, length: 33991, period: 1, active: 1 };
+    for x in &mut target[..33991] {
+        *x = x.saturating_add(17);
+    }
+    let mut r = Edit::source(basis, name.into(), original.size);
+    r.patches
+        .push(Patch { at: 6 << 20, remove: 1 << 20, data: vec![0x53; 1 << 20] });
+    target[6 << 20..7 << 20].fill(0x53);
+    let first = src
+        .commit_indexed_edit(parent, "one", l, "one")
+        .unwrap()
+        .0
+        .hash;
+    let (second, input) = src.commit_indexed_edit(parent, "two", r, "two").unwrap();
+    let old = snapshot(&src);
+    let req = |branch| Combine {
+        left: first,
+        right: second.hash,
+        branch,
+        path: name,
+        indexed: true,
+        unit: None,
+        commute: false,
+        message: "two edits",
+    };
+    assert!(src.combine(req(None)).unwrap().accepted);
+    assert!(old == snapshot(&src));
+    let summary = src.combine(req(Some("joined"))).unwrap();
+    assert!(summary.accepted);
+    assert!(summary.recipe_bytes < 100);
+    assert_eq!(summary.blake3, Some(Hasher::hash(&target).to_hex()));
+    let join = src.find_revision("joined").unwrap();
+    let composed = src.manifest_of(&join).unwrap().remove(name).unwrap();
+    let Some(Recipe::Reapply(op)) = src.recipe(&composed).unwrap() else {
+        panic!()
+    };
+    assert_eq!(op.operation, input.chunks[0].hash);
+    let fast = ReceiveMode::Incremental { indexed: true, plan: false };
+    let start = dst
+        .receive(&http, "one", "review", fast, None)
+        .await
+        .unwrap();
+    assert_eq!(start.indexed_files, 1);
+    dst.create_branch_at("right", &parent).unwrap();
+    dst.receive(&http, "two", "right", fast, None)
+        .await
+        .unwrap();
+    let before = snapshot(&dst);
+    let preview = dst
+        .receive(
+            &http,
+            "joined",
+            "review",
+            ReceiveMode::Incremental { indexed: true, plan: true },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(before == snapshot(&dst));
+    assert_eq!(preview.copied, 3);
+    assert_eq!(preview.chunk_bytes, summary.recipe_bytes);
+    let found = dst
+        .receive(&http, "joined", "review", fast, Some(preview.bytes))
+        .await
+        .unwrap();
+    assert_eq!(found.chunk_bytes, summary.recipe_bytes);
+    assert_eq!(found.indexed_files, 2);
+    assert_eq!(found.verified_file_bytes, 0);
+    assert_eq!(found.bytes, preview.bytes);
+    assert_eq!(dst.find_revision("review").unwrap(), join);
+    assert!(dst.reconstruct_entry_bytes(&composed).unwrap() == target);
+    // When the common base is the sole trusted tip, both incoming parents
+    // must precede the child's verification even if objects are local.
+    let verified = dst
+        .receive(&http, "joined", "all", fast, Some(0))
+        .await
+        .unwrap();
+    assert_eq!(verified.indexed_files, 3);
+    assert_eq!(verified.indexed_file_bytes, 3 * target.len() as u64);
+    assert_eq!(verified.bytes, 0);
+    assert!(dst.reachable().unwrap().chunks.contains(&op.operation));
+    fs::write(object(&dst, "chunks", op.operation), b"damaged").unwrap();
+    assert!(dst.reconstruct_entry_bytes(&composed).is_err());
+    assert!(!dst.reachable().unwrap().problems.is_empty());
+}

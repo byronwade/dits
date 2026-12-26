@@ -4,6 +4,7 @@
 
 use crate::{
     assemble::{Assembly, Piece, MAX_PIECES},
+    combine::Reapply,
     sites::{Sites, MAX_PATTERN},
     Hash,
 };
@@ -378,6 +379,7 @@ pub enum Recipe {
     Blocks(Vec<Block>),
     Edit(Edit),
     Assembly(Assembly),
+    Reapply(Reapply),
 }
 
 impl Recipe {
@@ -385,6 +387,7 @@ impl Recipe {
         match self {
             Self::Edit(edit) => edit.output_size(),
             Self::Assembly(plan) => plan.output_size(),
+            Self::Reapply(reference) => reference.output_size(),
             Self::Blocks(blocks) => {
                 if blocks.is_empty() || blocks.len() > MAX_BLOCKS {
                     return Err("invalid block count");
@@ -424,6 +427,15 @@ impl Recipe {
                     out.extend(b.size.to_le_bytes());
                     out.extend(b.count.to_le_bytes());
                 }
+            }
+            Self::Reapply(e) => {
+                out.push(4);
+                out.extend(e.manifest.as_bytes());
+                out.extend((e.path.len() as u16).to_le_bytes());
+                out.extend(e.path.as_bytes());
+                out.extend(e.size.to_le_bytes());
+                out.extend(e.operation.as_bytes());
+                out.extend(e.encoded_size.to_le_bytes());
             }
             Self::Assembly(e) => {
                 out.push(3);
@@ -554,6 +566,23 @@ impl Recipe {
                     });
                 }
                 Self::Blocks(blocks)
+            }
+            4 => {
+                let manifest = Hash::from_bytes(input.array()?);
+                let n = u16::from_le_bytes(input.array()?) as usize;
+                if n > MAX_PATH {
+                    return Err("oversized source path");
+                }
+                let path = std::str::from_utf8(input.take(n)?)
+                    .map_err(|_| "invalid source path")?
+                    .to_owned();
+                Self::Reapply(Reapply {
+                    manifest,
+                    path,
+                    size: input.u64()?,
+                    operation: Hash::from_bytes(input.array()?),
+                    encoded_size: input.u32()?,
+                })
             }
             3 => {
                 let manifest = Hash::from_bytes(input.array()?);

@@ -15,6 +15,7 @@ pub mod bisect;
 pub mod blame;
 pub mod cache_stats;
 pub mod capture;
+pub mod combine;
 pub mod delivery;
 pub mod describe;
 pub mod facr;
