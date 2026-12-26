@@ -76,6 +76,20 @@ impl Repository {
         })
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn sparse_edit(
+        &self,
+        _: Hash,
+        _: &str,
+    ) -> Result<(dits_core::recipe::Edit, u64), RepoError> {
+        Err(invalid("indexed sparse scans require Linux SEEK_DATA and SEEK_HOLE"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn restore_with_basis(&self, _: &str, _: Hash, _: Hash) -> Result<u64, RepoError> {
+        Err(invalid("indexed in-place updates require Linux SEEK_DATA and SEEK_HOLE"))
+    }
+
     #[cfg(not(unix))]
     pub(super) fn patch_file(
         &self,
@@ -94,6 +108,9 @@ impl Repository {
 
 #[cfg(unix)]
 mod native {
+    #[cfg(target_os = "linux")]
+    mod sparse;
+
     use std::{
         fs::{File, Metadata, OpenOptions, TryLockError},
         io::{Read, Seek, SeekFrom, Write},
@@ -118,6 +135,56 @@ mod native {
         offset: u64,
         old:    Vec<u8>,
         new:    Vec<u8>,
+    }
+
+    /// Append maximal unequal runs, joining changes across read boundaries.
+    /// A budget failure discards the entire plan before any working writes.
+    fn differences(
+        runs: &mut Vec<Run>,
+        changed: &mut u64,
+        budget: u64,
+        offset: u64,
+        old: &[u8],
+        new: &[u8],
+    ) -> bool {
+        if old.len() != new.len() {
+            return false;
+        }
+        if old != new {
+            let mut i = 0;
+            while i < old.len() {
+                if old[i] == new[i] {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < old.len() && old[i] != new[i] {
+                    i += 1;
+                }
+                *changed += (i - start) as u64;
+                if *changed > budget {
+                    return false;
+                }
+                let at = offset + start as u64;
+                if let Some(run) = runs
+                    .last_mut()
+                    .filter(|r| r.offset + r.old.len() as u64 == at)
+                {
+                    run.old.extend(&old[start..i]);
+                    run.new.extend(&new[start..i]);
+                } else {
+                    if runs.len() >= MAX_RUNS {
+                        return false;
+                    }
+                    runs.push(Run {
+                        offset: at,
+                        old:    old[start..i].to_vec(),
+                        new:    new[start..i].to_vec(),
+                    });
+                }
+            }
+        }
+        true
     }
 
     #[derive(Debug)]
@@ -337,7 +404,7 @@ mod native {
             Ok(())
         }
 
-        fn write(&self, file: &mut File, full: &Path, undo: bool) -> Result<(), RepoError> {
+        fn write_runs(&self, file: &mut File, full: &Path, undo: bool) -> Result<(), RepoError> {
             self.identify(file, full)?;
             for run in &self.runs {
                 file.seek(SeekFrom::Start(run.offset))?;
@@ -352,6 +419,11 @@ mod native {
                 file.write_all(if undo { &run.old } else { &run.new })?;
             }
             file.sync_all()?;
+            Ok(())
+        }
+
+        fn write(&self, file: &mut File, full: &Path, undo: bool) -> Result<(), RepoError> {
+            self.write_runs(file, full, undo)?;
             let stamp = self.identify(file, full)?;
             let mut input = crate::store::extents::Extents::new(file)?;
             let mut buf = vec![0; self.size.min(WINDOW as u64) as usize];
@@ -448,40 +520,15 @@ mod native {
                 input.read_exact(&mut old[..n])?;
                 target.read_exact(&mut new[..n])?;
                 before.update(&old[..n]);
-                if old[..n] != new[..n] {
-                    let mut i = 0;
-                    while i < n {
-                        if old[i] == new[i] {
-                            i += 1;
-                            continue;
-                        }
-                        let start = i;
-                        while i < n && old[i] != new[i] {
-                            i += 1;
-                        }
-                        changed += (i - start) as u64;
-                        if changed > budget {
-                            return Ok(None);
-                        }
-                        let at = offset + start as u64;
-                        if let Some(run) = update
-                            .runs
-                            .last_mut()
-                            .filter(|r| r.offset + r.old.len() as u64 == at)
-                        {
-                            run.old.extend(&old[start..i]);
-                            run.new.extend(&new[start..i]);
-                        } else {
-                            if update.runs.len() >= MAX_RUNS {
-                                return Ok(None);
-                            }
-                            update.runs.push(Run {
-                                offset: at,
-                                old:    old[start..i].to_vec(),
-                                new:    new[start..i].to_vec(),
-                            });
-                        }
-                    }
+                if !differences(
+                    &mut update.runs,
+                    &mut changed,
+                    budget,
+                    offset,
+                    &old[..n],
+                    &new[..n],
+                ) {
+                    return Ok(None);
                 }
                 offset += n as u64;
             }

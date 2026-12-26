@@ -11,6 +11,8 @@ mod operations;
 mod reader;
 mod recipe;
 mod restore;
+#[cfg(target_os = "linux")]
+mod sparse_scan;
 mod state;
 mod support;
 mod worktree;

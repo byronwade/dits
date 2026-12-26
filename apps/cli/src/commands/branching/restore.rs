@@ -20,6 +20,9 @@ pub struct RestoreArgs {
     /// writes
     #[arg(long,conflicts_with_all=["ours","theirs","staged"])]
     in_place: bool,
+    /// Require this preimage, an indexed edit and a sparse file (Linux)
+    #[arg(long,requires_all=["source","in_place"])]
+    basis:    Option<String>,
     /// Restore the index (unstage)
     #[arg(long)]
     staged:   bool,
@@ -63,7 +66,15 @@ pub fn restore(args: &RestoreArgs) -> Result<()> {
     if args.in_place {
         anyhow::ensure!(args.paths.len() == 1, "--in-place accepts exactly one file");
         let path = workspace.path(&args.paths[0])?;
-        let bytes = repo.restore_in_place(&path, source)?;
+        let bytes = if let Some(basis) = &args.basis {
+            repo.restore_with_basis(
+                &path,
+                repo.find_revision(basis)?,
+                source.ok_or_else(|| anyhow::anyhow!("--basis requires --source"))?,
+            )?
+        } else {
+            repo.restore_in_place(&path, source)?
+        };
         println!(
             "Restored '{}' in place, {bytes} bytes written to media",
             workspace.display(&path)

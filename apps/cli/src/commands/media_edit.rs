@@ -53,6 +53,10 @@ pub struct EditArgs {
     /// Authenticate a local change with a prebuilt verification index
     #[arg(long)]
     indexed:    bool,
+    /// Detect a small external change to a Linux sparse file against a verified
+    /// source
+    #[arg(long,requires="indexed",conflicts_with_all=["copy","start","length","repeat","brightness","gain_q16","curves","at"])]
+    scan:       bool,
     /// Assemble source byte ranges in order. Repeat --copy for each range
     #[arg(long, value_name="OFFSET:LENGTH", conflicts_with_all=["start","length","repeat","brightness","gain_q16","curves","at","indexed"])]
     copy:       Vec<String>,
@@ -223,6 +227,11 @@ pub fn edit(args: EditArgs) -> Result<()> {
             .transpose()?
             .unwrap_or_default();
         edit.patches.push(Patch { at, remove: args.remove, data });
+    }
+    if args.scan {
+        let (observed, bytes) = repo.sparse_edit(parent, &path)?;
+        println!("Compared {bytes} bytes across allocated and potentially nonzero regions.");
+        edit = observed;
     }
     let message = args.message.unwrap_or_else(|| format!("Edit {path}"));
     let (commit, entry) = if !args.copy.is_empty() {
