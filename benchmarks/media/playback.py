@@ -42,9 +42,9 @@ def view(work, binary, source, strips):
         proc.wait(timeout=10)
 
 
-def trial(folder, binary, strips, client, count, label):
+def trial(folder, binary, strips, client, count, label, stream_copy):
     result = {"machine":hardware(binary),"strips":strips,"client":short(client,"-version"),
-              "seed":729204,"cases":[]}
+              "seed":729204,"stream_copy":stream_copy,"cases":[]}
     name = folder / f"playback-{label}.json"
     if strips:
         info = json.loads((folder/"strip-movie.json").read_text())
@@ -71,8 +71,13 @@ def trial(folder, binary, strips, client, count, label):
                     row = {"branch":source,"frame":frame,"seconds_position":t}
                     result["cases"].append(row)
                     try:
+                        # A backward Y4M seek can include a preroll packet.
+                        # Decode it to let FFmpeg apply accurate timestamp
+                        # selection. Keep copy mode as a negative control.
+                        codec = (["-c:v","copy"] if stream_copy else
+                                 ["-fps_mode","passthrough","-threads","1","-c:v","rawvideo"])
                         out, seconds = run([client,"-v","error","-nostdin","-ss",t,"-i",url,
-                                            "-frames:v","1","-c:v","copy","-f","rawvideo","pipe:1"],timeout=45)
+                                            "-frames:v","1",*codec,"-f","rawvideo","pipe:1"],timeout=45)
                     finally:
                         x,y = meter.values()
                         row.update(request_bytes=x-a,response_bytes=y-b)
@@ -80,7 +85,7 @@ def trial(folder, binary, strips, client, count, label):
                     if source == "grade":
                         ref = ref.translate(LUT) if strips else ref[:FRAME//2].translate(table) + ref[FRAME//2:]
                     row.update(match=out==ref,seconds=seconds)
-                    assert out==ref and len(out)==frame_size
+                    assert out==ref and len(out)==frame_size, f"incorrect frame {frame}, got {len(out)} bytes"
                     print(source,frame,seconds,"s",y-b,"response bytes",flush=True)
         result["median_seconds"]=statistics.median(row["seconds"] for row in result["cases"])
         result["median_response_bytes"]=statistics.median(row["response_bytes"] for row in result["cases"])
@@ -102,6 +107,7 @@ if __name__=="__main__":
     parser.add_argument("--strip",action="store_true")
     parser.add_argument("--ffmpeg",default="ffmpeg")
     parser.add_argument("--count",type=int,default=25)
-    parser.add_argument("--label",default="y4m")
+    parser.add_argument("--label",default="accurate")
+    parser.add_argument("--stream-copy",action="store_true")
     args=parser.parse_args()
-    trial(args.directory.resolve(),args.binary.resolve(),args.strip,args.ffmpeg,args.count,args.label)
+    trial(args.directory.resolve(),args.binary.resolve(),args.strip,args.ffmpeg,args.count,args.label,args.stream_copy)
