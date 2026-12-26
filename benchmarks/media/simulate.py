@@ -192,7 +192,8 @@ def simulate(args):
     results = folder / "cases.jsonl"
     summary = folder / "summary.json"
     options = {"profile": args.profile, "seed": args.seed, "rounds": args.rounds, "categories": args.categories,
-               "formats": args.formats, "gpu": args.gpu, "cases_per_group": args.limit}
+               "formats": args.formats, "gpu": args.gpu, "cases_per_group": args.limit,
+               "cases": args.cases, "mode": args.mode}
     if args.profile in ("dc", "dc-tables", "weighted"):
         options["public_camera_inputs"] = args.inputs is not None
     if args.profile == "recorded":
@@ -215,7 +216,10 @@ def simulate(args):
                 print("FAILED", row["format"], row.get("case"), row["phase"], row["error"], flush=True)
 
         with endpoint(binary, scratch) as (url, meter):
-            if args.profile == "matrices":
+            if args.profile == "intervals":
+                from intervals import interval_catalog
+                groups = interval_catalog
+            elif args.profile == "matrices":
                 from matrices import matrix_catalog
                 groups = matrix_catalog
             elif args.profile == "residuals":
@@ -266,6 +270,8 @@ def simulate(args):
                             emit({**base_row, "status": "failed", "phase": "setup", "error": diagnostics(error, scratch)})
                             continue
                         for case in group.cases[:args.limit]:
+                            if args.cases and case.name not in args.cases:
+                                continue
                             row = {**base_row, "case": case.name, "target_bytes": len(case.target),
                                    "target_blake3": digest(case.target),
                                    "different_positions": count_changes(group.base, case.target)}
@@ -281,6 +287,8 @@ def simulate(args):
                                 emit({**row, "status": "failed", "phase": "baseline", "error": diagnostics(error, scratch)})
                                 continue
                             for authored in ([False, True] if case.edit_args else [False]):
+                                if (authored and args.mode == "add") or (not authored and args.mode == "authored"):
+                                    continue
                                 current = {**row, "mode": "authored" if authored else "add", "phase": "prepare"}
                                 try:
                                     trial(current, (binary, scratch, meter), group, case, authored, template, before)
@@ -290,7 +298,7 @@ def simulate(args):
                     report.update(counts=dict(counts), elapsed_seconds=round(time.monotonic()-started, 3))
                     save(summary, report)
                     print(seed, fmt, round(time.monotonic()-start, 2), "s", dict(counts), flush=True)
-                    del group, case
+                    del group
     report.update(counts=dict(counts), elapsed_seconds=round(time.monotonic()-started, 3),
                   complete=True, cases_blake3=digest(results.read_bytes()))
     save(summary, report)
@@ -304,11 +312,13 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path, help="new directory for JSON results only")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--binary-source", help="Git commit of the tested binary when different from the harness")
-    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices", "residuals", "lighting", "recorded", "framed", "dc", "dc-tables", "weighted"], default="smoke")
+    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices", "residuals", "lighting", "recorded", "framed", "dc", "dc-tables", "weighted", "intervals"], default="smoke")
     parser.add_argument("--categories", nargs="+", default=["video", "photo", "audio", "3d", "opaque"])
     parser.add_argument("--inputs", type=Path, help="verified public input directory for recorded, dc or weighted")
     parser.add_argument("--stanford-research", action="store_true", help="include Stanford Bunny in noncommercial research")
     parser.add_argument("--formats", nargs="+")
+    parser.add_argument("--cases", nargs="+", help="only these exact case names")
+    parser.add_argument("--mode", choices=["all", "add", "authored"], default="all")
     parser.add_argument("--gpu", action="append", type=int, default=[], help="add NVENC trials for a local GPU index")
     parser.add_argument("--seed", type=int, default=7302)
     parser.add_argument("--rounds", type=int, default=1)

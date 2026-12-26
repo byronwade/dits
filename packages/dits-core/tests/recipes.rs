@@ -448,3 +448,109 @@ fn pcm_header_does_not_bias_gain_estimates() {
         assert_eq!(choose(&source, &target, 576044), Some(Transform::Gain(q)));
     }
 }
+
+#[test]
+fn infer_clipped_planes_inside_a_shot_even_with_identical_samples() {
+    // The sampled start, middle and trailer are identical. More than 64
+    // clipped samples conceal the beginning of each adjusted plane.
+    for (period, active) in [
+        (1536, 1024),
+        (2048, 1024),
+        (3072, 1024),
+        (1536, 1152),
+        (1743, 1099),
+        (4001, 3200),
+    ] {
+        for bits in [8, 10, 12, 16] {
+            let peak = (1_i32 << bits) - 1;
+            for delta in [-71, 109] {
+                let mut original = Vec::new();
+                let mut target = Vec::new();
+                for i in 0..period * 17 {
+                    let frame = i / period;
+                    let phase = i % period;
+                    let selected = (2..6).contains(&frame) && phase < active;
+                    let x = if selected && (phase < 90 + frame * 5 || phase + 73 >= active) {
+                        if delta > 0 {
+                            peak
+                        } else {
+                            0
+                        }
+                    } else {
+                        (i * 83 + 31) & peak
+                    };
+                    let y = if selected {
+                        (x + delta).clamp(0, peak)
+                    } else {
+                        x
+                    };
+                    if bits == 8 {
+                        original.push(x as u8);
+                        target.push(y as u8);
+                    } else {
+                        original.extend_from_slice(&(x as u16).to_le_bytes());
+                        target.extend_from_slice(&(y as u16).to_le_bytes());
+                    }
+                }
+                for chunk in [48, 2048, 5398, original.len()] {
+                    let size = original.len() as u64;
+                    let mut fit = if bits == 8 {
+                        OffsetFit::new(size)
+                    } else {
+                        OffsetFit::words(&original[..4096], &target[..4096], size).unwrap()
+                    };
+                    for (left, right) in original.chunks(chunk).zip(target.chunks(chunk)) {
+                        assert!(
+                            fit.extend(left, right),
+                            "{period}, {bits}, {delta}, {chunk}"
+                        );
+                    }
+                    let transform = fit.finish().unwrap();
+                    assert!(matches!(
+                        transform,
+                        Transform::Region { .. } | Transform::Words { .. }
+                    ));
+                    let mut output = original.clone();
+                    transform.apply(0, &mut output).unwrap();
+                    assert!(output == target, "{transform:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn any_accepted_small_offset_fit_is_exact_across_arbitrary_stops() {
+    // Independently assign every site to changed, inactive or invisibly
+    // clipped. Include multiple separated shots and internal ambiguous runs.
+    for code in 0..3usize.pow(9) {
+        let mut digits = code;
+        let mut before = [5u8; 9];
+        let mut after = before;
+        for (a, b) in before.iter_mut().zip(&mut after) {
+            match digits % 3 {
+                1 => *b = 9,
+                2 => {
+                    *a = 255;
+                    *b = 255;
+                }
+                _ => {}
+            }
+            digits /= 3;
+        }
+        for width in [1, 4, 9] {
+            let mut fit = OffsetFit::new(9);
+            if before
+                .chunks(width)
+                .zip(after.chunks(width))
+                .all(|(a, b)| fit.extend(a, b))
+            {
+                if let Some(model) = fit.finish() {
+                    let mut trial = before;
+                    model.apply(0, &mut trial).unwrap();
+                    assert_eq!(trial, after, "{before:?} {model:?}");
+                }
+            }
+        }
+    }
+}

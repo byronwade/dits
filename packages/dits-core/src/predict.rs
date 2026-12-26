@@ -1,7 +1,7 @@
 //! A shortlist of exact replay candidates. Sampling only chooses a predictor.
 //! Every differing byte must subsequently be recorded and replay verified.
 
-use crate::recipe::{Patch, Transform, MAX_LITERAL, MAX_PATCHES};
+use crate::recipe::{Patch, Transform, MAX_LITERAL, MAX_LOGICAL, MAX_PATCHES};
 
 /// Samples start at offsets divisible by 12 (aligns 1/2/3/4 byte lanes).
 /// Score a candidate by an estimate of its representation plus residual runs.
@@ -259,6 +259,32 @@ impl Corrections {
     }
 }
 
+/// The active width lies in [low, high]. An unchanged, non-clipped
+/// value at phase i proves width <= i, but in a later frame it might
+/// belong to the tail *outside* the shot. Defer that bound until we
+/// see another change. No list of frame sizes or subsampling factors.
+struct Plane {
+    period: u64,
+    low: u64,
+    high: u64,
+    pending: u64,
+}
+
+impl Plane {
+    fn accepts(&mut self, pos: u64, changed: bool, last_change: u64) -> bool {
+        let phase = pos % self.period;
+        if changed {
+            self.low = self.low.max(phase + 1);
+            self.high = self.high.min(self.pending);
+        } else if pos - phase > last_change {
+            self.pending = self.pending.min(phase);
+        } else {
+            self.high = self.high.min(phase);
+        }
+        self.low <= self.high
+    }
+}
+
 /// Fit a clamped brightness adjustment without guessing a format. A change
 /// to 255 gives a lower bound on the offset, a change to 0 an upper bound.
 /// An interior observation fixes it. Unchanged saturated values can be in
@@ -272,7 +298,13 @@ pub struct OffsetFit {
     low: i32,
     high: i32,
     maximum: i32,
-    periodic: Option<Vec<(u64, u64)>>,
+    periodic: Option<Vec<Plane>>,
+    // Unchanged clipped samples can mask either side of a frame boundary.
+    // Remember the earliest compatible start for each possible sign, and
+    // the last definite inactive position before plane two.
+    positive_start: u64,
+    negative_start: u64,
+    inactive_end: u64,
 }
 
 impl OffsetFit {
@@ -287,6 +319,9 @@ impl OffsetFit {
             high: 255,
             maximum: 255,
             periodic: None,
+            positive_start: 0,
+            negative_start: 0,
+            inactive_end: 0,
         }
     }
 
@@ -307,11 +342,7 @@ impl OffsetFit {
     /// Also try right-aligned little-endian words. The observed peak picks
     /// a plausible precision. Full replay remains the acceptance test.
     pub fn words(base: &[u8], target: &[u8], size: u64) -> Option<Self> {
-        if base.len() != target.len()
-            || !size.is_multiple_of(2)
-            || !base.len().is_multiple_of(2)
-            || base == target
-        {
+        if base.len() != target.len() || !size.is_multiple_of(2) || !base.len().is_multiple_of(2) {
             return None;
         }
         let left = base.as_chunks::<2>().0;
@@ -353,62 +384,112 @@ impl OffsetFit {
                 .all(|(&a, &b)| a == b || test.observe(i32::from(a), i32::from(b)))
     }
 
-    /// Infer common planar luma layouts by bounding the first active
-    /// interval and the start of the second one. Limit the search near
-    /// the observed edge. Rejecting a candidate just loses an optimization.
-    fn periods(&self, second: u64, gap: u64) -> Vec<(u64, u64)> {
+    /// Each plane repeats an integral number of times in a raw movie.
+    /// Enumerating the divisor pairs of the length explores all such
+    /// periods in at most sqrt(MAX_LOGICAL) iterations, once per fit.
+    /// This also works when the shot starts after frame zero or hundreds
+    /// of clipped pixels conceal the actual start of either plane.
+    fn periods(&self, second: u64, gap: u64) -> Vec<Plane> {
         let mut choices = Vec::new();
-        if self.begin != Some(0) {
+        let Some(begin) = self.begin else {
+            return choices;
+        };
+        if self.size > MAX_LOGICAL {
             return choices;
         }
-        for period in (gap + 1).max(second.saturating_sub(64))..=second {
-            if !self.size.is_multiple_of(period) {
+        let earliest = if self.low > 0 {
+            self.positive_start
+        } else {
+            self.negative_start
+        };
+        for d in 1..=self.size.isqrt() {
+            if !self.size.is_multiple_of(d) {
                 continue;
             }
-            for (num, den) in [(2, 3), (1, 2), (1, 3), (3, 4)] {
-                let ratio = period * num;
-                let active = ratio / den;
-                if ratio.is_multiple_of(den)
-                    && (self.end..=gap).contains(&active)
-                    && second - period < active
-                {
-                    choices.push((period, active));
+            let q = self.size / d;
+            for period in [d, q] {
+                let start = begin - begin % period;
+                let next = start + period;
+                if start < earliest || next < self.inactive_end || next > second {
+                    continue;
+                }
+                let low = (self.end - start).max(second - next + 1);
+                let high = gap - start;
+                if low <= high {
+                    choices.push(Plane {
+                        period,
+                        low,
+                        high,
+                        pending: high,
+                    });
+                }
+                if d == q {
+                    break;
                 }
             }
         }
+        // A very long run of saturated samples can leave many periods
+        // ambiguous. Limit per-sample work in that case.
+        choices.sort_unstable_by_key(|p| {
+            (p.high - p.low, p.period.abs_diff(second - begin), p.period)
+        });
+        choices.truncate(32);
         choices
+    }
+
+    fn unchanged(
+        &mut self,
+        mut values: impl ExactSizeIterator<Item = i32> + DoubleEndedIterator + Clone,
+    ) {
+        let pos = self.cursor;
+        self.cursor += values.len() as u64;
+        let last = |mut v: std::iter::Enumerate<_>, clipped| {
+            v.rfind(|&(_, x)| x != clipped)
+                .map(|(i, _)| pos + i as u64 + 1)
+        };
+        if self.begin.is_none() {
+            if let Some(at) = last(values.clone().enumerate(), self.maximum) {
+                self.positive_start = at;
+            }
+            if let Some(at) = last(values.enumerate(), 0) {
+                self.negative_start = at;
+            }
+        } else {
+            let clipped = if self.low > 0 { self.maximum } else { 0 };
+            if let Some(end) = last(values.clone().enumerate(), clipped) {
+                if self.gap.is_none() {
+                    self.gap = values.position(|x| x != clipped).map(|i| pos + i as u64);
+                }
+                self.inactive_end = end;
+            }
+        }
     }
 
     /// Consume contiguous bytes. Once false is returned discard this fit.
     pub fn extend(&mut self, base: &[u8], target: &[u8]) -> bool {
-        if base.len() != target.len() {
+        if base.len() != target.len() || self.cursor > self.size {
             return false;
         }
-        if self.maximum != 255 {
-            if !base.len().is_multiple_of(2) {
-                return false;
-            }
-            let words = |pair: &[u8; 2]| i32::from(u16::from_le_bytes(*pair));
-            let pairs = base
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(words)
-                .zip(target.as_chunks::<2>().0.iter().map(words));
-            return self.samples(pairs);
-        }
-        let at = self.cursor;
-        if base.len() as u64 > self.size - at {
+        let words = self.maximum != 255;
+        if words && !base.len().is_multiple_of(2) {
             return false;
         }
-        if self.periodic.is_none() && base == target {
-            self.cursor += base.len() as u64;
-            if self.begin.is_some() && self.gap.is_none() {
-                let clipped = if self.low > 0 { 255 } else { 0 };
-                if let Some(n) = base.iter().position(|&x| x != clipped) {
-                    self.gap = Some(at + n as u64);
-                }
+        let count = (base.len() >> usize::from(words)) as u64;
+        if count > self.size - self.cursor {
+            return false;
+        }
+        let identical = self.periodic.is_none() && base == target;
+        if words {
+            let decode = |pair: &[u8; 2]| i32::from(u16::from_le_bytes(*pair));
+            let left = base.as_chunks::<2>().0.iter().map(decode);
+            if identical {
+                self.unchanged(left);
+                return true;
             }
+            return self.samples(left.zip(target.as_chunks::<2>().0.iter().map(decode)));
+        }
+        if identical {
+            self.unchanged(base.iter().copied().map(i32::from));
             return true;
         }
         self.samples(
@@ -425,18 +506,33 @@ impl OffsetFit {
         }
         self.cursor += pairs.len() as u64;
         for (i, (x, y)) in pairs.enumerate() {
-            if x > self.maximum || y > self.maximum {
-                return false;
-            }
             let pos = at + i as u64;
+            if x > self.maximum || y > self.maximum {
+                if self.maximum == 255 || self.begin.is_some() {
+                    return false;
+                }
+                // The sampled windows may all be black. Until the first
+                // actual change there are no observations to invalidate.
+                self.maximum = ((x.max(y) + 1) as u32).next_power_of_two() as i32 - 1;
+                self.positive_start = pos;
+                self.low = -self.maximum;
+                self.high = self.maximum;
+            }
             if x == y {
-                if self.begin.is_none()
-                    || (x == self.maximum && self.low > 0)
-                    || (x == 0 && self.high < 0)
-                {
+                if self.begin.is_none() {
+                    if x != self.maximum {
+                        self.positive_start = pos + 1;
+                    }
+                    if x != 0 {
+                        self.negative_start = pos + 1;
+                    }
+                    continue;
+                }
+                if (x == self.maximum && self.low > 0) || (x == 0 && self.high < 0) {
                     continue;
                 }
                 self.gap.get_or_insert(pos);
+                self.inactive_end = pos + 1;
             } else {
                 if !self.observe(x, y) {
                     return false;
@@ -450,7 +546,7 @@ impl OffsetFit {
                 self.end = pos + 1;
             }
             if let Some(choices) = &mut self.periodic {
-                choices.retain(|&(period, active)| (pos % period < active) == (x != y));
+                choices.retain_mut(|p| p.accepts(pos, x != y, self.end - 1));
                 if choices.is_empty() {
                     return false;
                 }
@@ -465,14 +561,20 @@ impl OffsetFit {
         }
         let begin = self.begin?;
         let delta = if self.low > 0 { self.low } else { self.high };
+        let (begin, length, period, active) = match self.periodic {
+            Some(choices) => {
+                let &Plane {
+                    period,
+                    low: active,
+                    ..
+                } = choices.first()?;
+                let start = begin - begin % period;
+                let end = self.end.div_ceil(period) * period;
+                (start, end - start, period, active)
+            }
+            None => (begin, self.end - begin, 1, 1),
+        };
         if self.maximum != 255 {
-            let (begin, length, period, active) = match self.periodic {
-                Some(choices) => {
-                    let &(p, a) = choices.first()?;
-                    (0, self.size, p, a)
-                }
-                None => (begin, self.end - begin, 1, 1),
-            };
             return Some(Transform::Words {
                 bits: self.maximum.count_ones() as u8,
                 delta,
@@ -483,27 +585,19 @@ impl OffsetFit {
             });
         }
         let delta = delta as i16;
-        if let Some(choices) = self.periodic {
-            let &(period, active) = choices.first()?;
-            return Some(Transform::Add {
+        if length == self.size {
+            Some(Transform::Add {
                 delta,
                 period,
                 active,
-            });
-        }
-        if begin == 0 && self.end == self.size {
-            Some(Transform::Add {
-                delta,
-                period: 1,
-                active: 1,
             })
         } else {
             Some(Transform::Region {
                 delta,
                 begin,
-                length: self.end - begin,
-                period: 1,
-                active: 1,
+                length,
+                period,
+                active,
             })
         }
     }
