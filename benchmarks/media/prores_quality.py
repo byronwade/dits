@@ -41,7 +41,7 @@ def split(raw, weights):
 
 
 def values(panel):
-    return [digest(p) for p in panel]
+    return [digest(memoryview(p).cast('B')) for p in panel]
 
 
 def compare(old, new):
@@ -74,7 +74,7 @@ def decode(decoder, path):
             assert proc.wait(timeout=30) == 0
         finally:
             if proc.poll() is None:
-                proc.terminate()
+                proc.kill()
 
 
 def cover(decoder, groups, info, root):
