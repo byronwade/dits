@@ -205,6 +205,9 @@ impl Repository {
             }
         }
 
+        if let Some(search) = found.note(place("bisect state"), super::bisect::roots(state_dir)) {
+            commits.extend(search);
+        }
         let operation = Operation::load(state_dir);
         if let Some(operation) = found
             .note(place("unfinished operation"), operation)

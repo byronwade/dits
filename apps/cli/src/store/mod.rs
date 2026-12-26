@@ -9,6 +9,7 @@
 //! Files are routed to the appropriate engine based on `StorageStrategy`.
 
 mod atomic;
+mod bisect;
 mod capture;
 mod clean;
 mod combine;
@@ -52,6 +53,7 @@ mod worktree;
 
 pub use atomic::is_temporary_name;
 pub(crate) use atomic::replace_file;
+pub use bisect::BisectStatus;
 pub use capture::{Capture, Sequence};
 pub use clean::{CleanOptions, CleanResult};
 pub use combine::{Combine, Combined};

@@ -29,3 +29,6 @@ Current records:
 - [`0007-receiver-driven-sync.md`](0007-receiver-driven-sync.md)
 - [`0008-local-verification-trees.md`](0008-local-verification-trees.md)
 - [`0009-conditional-residuals.md`](0009-conditional-residuals.md)
+- [`0010-prores-dc.md`](0010-prores-dc.md)
+- [`0011-record-fields.md`](0011-record-fields.md)
+- [`0012-local-bisect.md`](0012-local-bisect.md)

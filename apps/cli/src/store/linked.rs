@@ -298,6 +298,7 @@ impl Repository {
     fn clean_state(&self, tree: &WorkingTree) -> Result<Manifest> {
         ensure!(!tree.main && tree.lock_reason.is_none(), "locked or primary worktree");
         let state = &tree.state;
+        ensure!(absent(&state.join("BISECT"))?, "finish the bisect first");
         ensure!(absent(&state.join("operation.json"))?, "finish the outstanding operation first");
         let journal = state.join("updates");
         ensure!(

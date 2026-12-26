@@ -209,10 +209,13 @@ enum Commands {
 
     /// Binary search to find bug-introducing commit
     Bisect {
-        /// Action: start, good, bad, reset, status
-        action: Option<String>,
+        /// Action: start, good, bad, current, status, resume or reset
+        action:      Option<String>,
         /// Commit to mark (for good/bad)
-        commit: Option<String>,
+        commit:      Option<String>,
+        /// Start a search without changing HEAD, staged or working files
+        #[arg(long)]
+        no_checkout: bool,
     },
 
     /// Reapply commits on top of another base
@@ -1353,8 +1356,8 @@ async fn main() {
             commands::blame(&file, &source, lines.as_deref(), bytes.as_deref())
         },
         Commands::Reflog { ref_name, limit } => commands::reflog(ref_name.as_deref(), limit),
-        Commands::Bisect { action, commit } => {
-            commands::bisect(action.as_deref(), commit.as_deref())
+        Commands::Bisect { action, commit, no_checkout } => {
+            commands::bisect(action.as_deref(), commit.as_deref(), no_checkout)
         },
         Commands::Rebase { upstream, onto, resume } => {
             commands::rebase(upstream.as_deref(), onto.as_deref(), &resume)
