@@ -117,7 +117,7 @@ const commandCategories = [
   },
   {
     title: "Remote Operations",
-    description: "Configure remotes; transfer is disabled; local fetch-objects works",
+    description: "Configure remotes and receive verified objects from trusted sources",
     icon: Cloud,
     href: "/docs/cli/remotes",
     commands: ["push", "pull", "fetch", "fetch-objects", "sync"],
@@ -273,11 +273,11 @@ const allCommands = [
   { name: "maintenance", description: "Maintenance helper; pack/repack/prefetch fail closed", category: "Advanced Git", status: "limited" },
   { name: "completions", description: "Generate shell completions", category: "Advanced Git", status: "stable" },
   // Remotes
-  { name: "push", description: "Disabled; fails nonzero without transferring data or changing the repository", category: "Remotes", status: "disabled" },
-  { name: "pull", description: "Disabled; fails nonzero without fetching, merging, or changing the repository", category: "Remotes", status: "disabled" },
+  { name: "push", description: "Fast-forward one branch in a local destination. Network push is disabled.", category: "Remotes", status: "local only" },
+  { name: "pull", description: "Receive one branch from a trusted path or HTTP(S) source by fast-forward.", category: "Remotes", status: "experimental" },
   { name: "fetch", description: "Disabled; fails nonzero without downloading objects or updating refs", category: "Remotes", status: "disabled" },
-  { name: "fetch-objects", description: "Copy missing objects from another local repository (additive; no ref updates)", category: "Remotes", status: "local only" },
-  { name: "sync", description: "Disabled; fails nonzero without bidirectional synchronization", category: "Remotes", status: "disabled" },
+  { name: "fetch-objects", description: "Copy missing objects reachable from a trusted source’s HEAD without moving refs.", category: "Remotes", status: "experimental" },
+  { name: "sync", description: "Receive one branch by fast-forward. Use --into with a fresh name to leave working files alone.", category: "Remotes", status: "experimental" },
   // Locks
   { name: "lock", description: "Lock files for exclusive editing", category: "Locks", status: "stable" },
   { name: "unlock", description: "Release file locks", category: "Locks", status: "stable" },
@@ -417,14 +417,13 @@ export default function CLIReferencePage() {
       />
 
       <Callout type="important" className="not-prose my-6">
-        <strong>The alpha is local-first and remote transfer fails closed.</strong>{" "}
-        The local Dits CLI includes init, add, commit, branch, diff, log, and other
-        Git-shaped paths; VFS and media-specific paths are experimental. Local-path
-        <code> clone</code> works, and <code>remote</code> stores configuration. The
-        <code> push</code>, <code>pull</code>, <code>fetch</code>, and <code>sync</code>{" "}
-        commands return nonzero for local and network remotes without making changes.
-        Every P2P operation and repository encryption are also disabled; see each
-        row&apos;s status below.
+        <strong>Source builds can update working files during a transfer.</strong>{" "}
+        <code>pull</code> and <code>sync</code> can fast-forward one branch from a
+        trusted path or HTTP(S) source. Use <code>--dry-run</code> first. Local
+        pushes can update the destination checkout. Network push, network clone,
+        <code> fetch</code>, P2P and repository encryption remain disabled.
+        See the <Link href="/docs/cli/remotes">remote command guide</Link> for
+        safe inspection steps.
       </Callout>
 
       <h2>Global Options</h2>

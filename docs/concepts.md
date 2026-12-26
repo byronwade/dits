@@ -317,7 +317,15 @@ names, or content.
 
 ## 11. Remote synchronization
 
-**Maturity: Design. Network push/pull/fetch/P2P are not shipped contracts.**
+**Experimental source builds.** [The receiver](adr/0007-receiver-driven-sync.md)
+takes one branch from a trusted local or HTTP(S) source, requests missing
+dependencies and advances a local ref only by fast-forward. Use a fresh
+destination for inspection. A [recipe](adr/0005-verified-byte-recipes.md)
+needs its immutable input. Transferring a recipe alone cannot bootstrap an
+empty receiver. The names and hashes of original bytes, looks and derived
+exports identify different artifacts.
+
+**Design.** General remote writes, authenticated collaboration and P2P remain future work.
 
 The protocol should be defined by verifiable operations, not by a transport
 brand:
@@ -389,7 +397,8 @@ The optimization sequence is documented in
 | FUSE mount | Experimental and feature-gated |
 | Packfiles and multi-pack index | Design |
 | Bounded-memory streaming ingest | Current for large classified binaries |
-| Remote CAS protocol | Design |
+| Verified recipes and trusted one-way receive | Experimental |
+| Authenticated remote writes | Design |
 | QUIC/P2P transfer | Scaffolding/design |
 | Hosted REST/API/SDK platform | Historical/design, not current |
 | C2PA/OTIO/OpenAssetIO/OpenUSD integration | Design |

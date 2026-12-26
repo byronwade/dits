@@ -4,7 +4,7 @@
 
 **Product version:** 0.1.5
 
-**Last repository review:** 2026-08-04
+**Source checkpoint:** 2026-12-26. The experimental commands below require a matching source build. Published packages may differ.
 
 This file is the authority for public capability claims. Command-level truth is
 checked against `dits --help` by `scripts/check-cli-docs.sh`. A design, test,
@@ -113,6 +113,23 @@ Current.
 
 ## Experimental or feature-gated
 
+- [Verified byte recipes](adr/0005-verified-byte-recipes.md) keep an immutable
+  source and describe an exact result. Readers validate sizes, limits and the
+  full file digest. A small edit is possible only when the output has useful
+  structure relative to the source. Re-encoding may require a full new payload.
+- The [command reference](user-guide/cli-reference.md) covers seekable
+  versions, media controls, separate looks and export receipts, and
+  [journaled restore](adr/0006-in-place-recovery.md). A rendered file can still
+  require writes to every changed byte. Keep independent backups.
+- [One-way receive](adr/0007-receiver-driven-sync.md) supports trusted local
+  and HTTP(S) sources. `sync` and `pull` receive one branch by fast-forward.
+  `push` accepts local paths only. The default checks the graph. An incremental
+  transfer relies on a previously verified local tip.
+- Source peers advertise recipe generation 10. Older readers can reject
+  newer operations. Preserve the original and use a current reader to export
+  ordinary files before downgrading. See the [recorded measurements and
+  limitations](../benchmarks/media/evidence/Research-record.md).
+
 - FACR video/photo identity and rendition experiments.
 - `stream-demo`, including in-process QUIC delta-transfer demonstrations.
 - FUSE mount/unmount behind the optional `fuser` Cargo feature; local only.
@@ -124,7 +141,7 @@ and safe fallback.
 
 ## Design/scaffolding — not functional product
 
-- Local-path and Internet `push`, `pull`, `fetch`, and `sync`; these commands
+- Network `push` and the separate `fetch` command remain disabled. They
   return a nonzero error without changing objects, refs, or the working tree.
 - Network clone. Local filesystem clone is the only current repository-copy
   workflow.
@@ -138,9 +155,8 @@ and safe fallback.
 - Packfiles, multi-pack indexing, public bundle format, and independent readers.
 - Full semantic edit/rendition/provenance graph.
 
-The embedded per-repository HTTP object server and tested QUIC demo are real
-utilities, but they do not implement complete repository exchange or safe remote
-ref transactions.
+The embedded HTTP server can supply objects to a receiving repository.
+It cannot publish remote refs. The QUIC demo remains separate.
 
 Security warning: `dits serve` has no authentication or authorization and
 exposes repository refs and stored object bytes. It binds to loopback

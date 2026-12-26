@@ -5,7 +5,7 @@
 //! dependencies, so the *exact same engine* compiles to the native CLI and to
 //! a `wasm32` target for the browser Playground.
 //!
-//! - [`hash`] — BLAKE3 content addresses ([`Hash`], [`Hasher`]).
+//! - [`hash`] — BLAKE3 content addresses ([`struct@Hash`], [`Hasher`]).
 //! - [`chunk`] — FastCDC chunking ([`Chunk`], [`ChunkRef`], [`ChunkerConfig`],
 //!   [`chunk_data`], [`chunk_data_with_refs`], [`stream_chunk_reader`]).
 //!

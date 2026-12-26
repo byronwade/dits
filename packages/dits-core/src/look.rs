@@ -17,7 +17,7 @@ impl Look {
     pub const MAX_SIZE: usize = 8192;
 
     /// Contrast in thousandths about the exact midpoint 127.5. Add
-    /// brightness afterwards. Round half up once and clamp to [0,255].
+    /// brightness afterwards. Round half up once and clamp to `[0,255]`.
     pub fn adjust(brightness: i16, contrast: u16) -> Result<Self> {
         if !(-255..=255).contains(&brightness) || contrast > 8000 {
             return Err("expected brightness in -255..255 and contrast in 0..8000");

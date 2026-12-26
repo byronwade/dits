@@ -1,4 +1,5 @@
-//! Exact spatial and temporal code-value adjustments for raw frames and uncompressed images or movies.
+//! Exact spatial and temporal code-value adjustments for raw frames and
+//! uncompressed images or movies.
 
 use std::io::{Read, Seek, SeekFrom};
 

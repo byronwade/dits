@@ -84,8 +84,12 @@ Responsibilities include:
   classified binaries and atomic index publication;
 - hybrid libgit2 text storage;
 - local locks;
-- local remote-configuration records, while transfer commands fail closed;
-- local object-serving and experimental transport utilities, not repository sync.
+- local remote settings and experimental receiver-driven object traversal
+  in `store/peer.rs` and `store/receive.rs`
+- bounded recipe parsing in `dits-core` and range replay in `store/reader.rs`.
+  The verifier resolves immutable bases, checks the complete content hash
+  and refuses incompatible peer generations. Local verification indexes
+  accelerate supported edits. See [ADRs 0005–0014](../adr/README.md).
 
 Required invariants:
 
@@ -169,7 +173,8 @@ only when a verified remote object source is wired through the same read path.
 
 **Maturity:** Scaffolding/Design.
 
-Responsibilities today are exploratory. The protocol must first define
+[Trusted one-way receive](../adr/0007-receiver-driven-sync.md) is experimental.
+Network push and P2P remain disabled. A general protocol still needs
 find-missing, object verification, resume, ref transactions, authorization, and
 divergence behavior. QUIC, WebSocket, HTTP, or P2P discovery are transports,
 not repository consistency models.
@@ -232,7 +237,8 @@ web documentation -> invented command behavior
 | Proxy/segmentation | Experimental | media modules/tests |
 | FUSE | Experimental/feature-gated | `fuser` feature |
 | Local HTTP serve | Current utility | serve command |
-| Network push/pull/fetch/sync | Design; commands fail closed | `STATUS.md` |
+| Local push and trusted branch receive | Experimental | `STATUS.md` |
+| Network push, fetch and remote clone | Disabled | `STATUS.md` |
 | P2P/QUIC repository transfer | Design/scaffolding | p2p/stream modules |
 | Hosted REST/DB/worker platform | Historical | `legacy/backend-crates` |
 | Public SDK ecosystem | Design | no stable public protocol |

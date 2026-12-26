@@ -43,7 +43,7 @@ export const CURRENT_CAPABILITIES = [
 
 export const CURRENT_LIMITATIONS = [
   "Alpha software: evaluate on disposable or independently backed-up projects",
-  "Network push, pull, fetch, sync, and network clone do not transfer repository data",
+  "Network push, fetch, and network clone do not transfer repository data",
   "P2P, QUIC transport, a hosted service, public SDKs, and NLE plug-ins are not shipped",
   "FACR, photo edit logs, proxies, VFS, and broad media compatibility remain experimental",
 ] as const;
@@ -109,7 +109,7 @@ export const CORE_FAQS = [
   {
     question: "Can my team push and pull today?",
     answer:
-      "No. Local repositories work today, but network push, pull, fetch, sync, network clone, and P2P transfer are not implemented. Collaboration comes after the object format and protocol pass their safety gates.",
+      "Source builds can push to a local path and receive one branch from a trusted local or HTTP(S) source. Both require a fast-forward. The experimental server has no authentication. Keep it on loopback or an isolated, trusted network.",
   },
   {
     question: "Is Dits safe for production?",

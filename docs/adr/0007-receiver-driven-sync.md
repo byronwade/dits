@@ -22,6 +22,12 @@ updates, remote writes, automatic merges, pruning or remote-tracking refs.
 
 ## HTTP framing and compatibility
 
+The [generation 10 reader](0014-record-reversal.md) accepts generations
+1 through 10. A sender advertises its own generation for every branch.
+An older receiving implementation can therefore refuse even a branch
+with only old operations. Upgrade both peers before transfer. No automatic
+migration takes place.
+
 Below `/repos/<repository>` these requests require HTTP status 200,
 Content-Length and one complete body. No redirects, cookies, credentials,
 CORS or remote-provided command lines. All paths and query components are
@@ -29,7 +35,8 @@ encoded as URL components. Repository names have one normal component.
 
 - `GET v1/branch?name=<branch>` selects an immutable tip. The reserved
   `HEAD` requests the attached or detached HEAD. The JSON response contains
-  exactly the integer fields `protocol` and `recipe`, both 1, and string
+  exactly the integer fields `protocol` (1) and `recipe` (the sender’s
+  capability generation), and string
   `head`, 64 lowercase hexadecimal digits. Reject unknown fields, wrong
   versions, bad names and responses above 4096 bytes. JSON member order is
   irrelevant. This control message is outside the content graph.
