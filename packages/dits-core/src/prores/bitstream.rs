@@ -202,7 +202,7 @@ impl<'a> Slice<'a> {
 }
 
 pub(super) struct Picture<'a> {
-    header: &'a [u8],
+    pub header: &'a [u8],
     pub slices: Vec<Slice<'a>>,
 }
 
@@ -295,6 +295,10 @@ impl<'a> Picture<'a> {
         }
         data[..4].copy_from_slice(&n.to_be_bytes());
         data[pic + 1..pic + 5].copy_from_slice(&(n - pic as u32).to_be_bytes());
-        Ok(Adjusted { data, stats })
+        Ok(Adjusted {
+            data,
+            stats,
+            known_differences: None,
+        })
     }
 }

@@ -1,7 +1,9 @@
 //! Independent ProRes 422 DC adjustments. See ADR 0010. Only the first
 //! luma DC code in each slice is replaced. Reconstruction uses no codec.
 mod bitstream;
+mod reuse;
 mod solve;
+pub use reuse::Processor;
 
 use crate::recipe::{MAX_BLOCKS, MAX_BLOCK_SIZE, MAX_LOGICAL};
 use bitstream::Picture;
@@ -194,10 +196,18 @@ impl Index {
         })
     }
     pub fn render(&self, sample: Sample, data: &[u8]) -> Result<Vec<u8>> {
+        self.render_cached(sample, data, &mut Processor::default())
+    }
+    pub fn render_cached(
+        &self,
+        sample: Sample,
+        data: &[u8],
+        processor: &mut Processor,
+    ) -> Result<Vec<u8>> {
         if self.sample(sample.output_at) != Some(sample) || data.len() != sample.input_size {
             return Err("incorrect DC frame coordinates");
         }
-        let frame = adjust(data, self.delta, self.policy)?;
+        let frame = processor.apply(data, self.delta, self.policy)?;
         if frame.data.len() != sample.output_size {
             return Err("DC output size differs from recipe");
         }
@@ -205,7 +215,7 @@ impl Index {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
     pub slices: u64,
     pub shifted: u64,
@@ -221,6 +231,8 @@ pub struct Stats {
 pub struct Adjusted {
     pub data: Vec<u8>,
     pub stats: Stats,
+    /// Set when the renderer counted all changed byte positions.
+    pub known_differences: Option<u64>,
 }
 
 pub fn adjust(data: &[u8], delta: i16, policy: Policy) -> Result<Adjusted> {

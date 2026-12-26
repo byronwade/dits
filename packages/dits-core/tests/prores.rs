@@ -218,3 +218,53 @@ fn canonical_piece_three_vector_rejects_malformed_tags_lengths_and_duplicate_sta
     assembly.pieces.push(Piece::ProRes(run));
     assert!(assembly.output_size().is_err());
 }
+
+#[test]
+fn warm_parser_checks_every_nonprefix_bit_and_rejects_width_or_range_changes() {
+    use dits_core::prores::Processor;
+    let template = sample(&[-384, -405, -393], 4);
+    let mut state = Processor::default();
+    for i in 0..21 {
+        let input = sample(&[-384 - i, -405 + i, -393 - i], 4);
+        let actual = state.apply(&input, 68, Policy::Prefix).unwrap();
+        let cold = adjust(&input, 68, Policy::Prefix).unwrap();
+        assert_eq!(actual.data, cold.data);
+        assert_eq!(actual.stats, cold.stats);
+        if i > 0 {
+            assert_eq!(
+                actual.known_differences,
+                Some(input.iter().zip(&cold.data).filter(|(a, b)| a != b).count() as u64)
+            );
+        }
+    }
+    assert_eq!(state.hits(), 20);
+    for i in 0..template.len() {
+        for bit in 0..8 {
+            let mut cache = Processor::default();
+            cache.apply(&template, 68, Policy::Prefix).unwrap();
+            let mut input = template.clone();
+            input[i] ^= 1 << bit;
+            let actual = cache.apply(&input, 68, Policy::Prefix);
+            let expected = adjust(&input, 68, Policy::Prefix);
+            assert_eq!(actual.is_ok(), expected.is_ok());
+            if let Ok(output) = actual {
+                let cold = expected.unwrap();
+                assert_eq!(output.data, cold.data);
+                assert_eq!(output.stats, cold.stats);
+            }
+        }
+    }
+    for (v, q, p) in [
+        (-300, 68, Policy::Prefix),
+        (-412, 68, Policy::Frame),
+        (-404, 68, Policy::Nearest),
+        (-241, 17, Policy::Prefix),
+        (-303, -77, Policy::Prefix),
+    ] {
+        let data = sample(&[v, -395, -422], 4);
+        let cached = state.apply(&data, q, p).unwrap();
+        let cold = adjust(&data, q, p).unwrap();
+        assert_eq!(cached.data, cold.data);
+        assert_eq!(cached.stats, cold.stats);
+    }
+}

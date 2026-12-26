@@ -94,13 +94,16 @@ enum Source {
     Video(Arc<Video>),
 }
 
+type VideoTail = (u64, Arc<Vec<u8>>);
+
 // A seek needs at most the frames intersecting its range. A caller
 // reading incrementally can reuse the final partial frame. Guard the
 // cache only while copying its handle, never while traversing sources.
 #[derive(Debug)]
 struct Video {
-    index: dits_core::prores::Index,
-    tail:  Mutex<Option<(u64, Arc<[u8]>)>>,
+    index:   dits_core::prores::Index,
+    tail:    Mutex<Option<VideoTail>>,
+    decoder: Mutex<dits_core::prores::Processor>,
 }
 impl Video {
     fn read(
@@ -133,11 +136,19 @@ impl Video {
             } else {
                 let mut input = vec![0; sample.input_size];
                 load(sample.input_at, &mut input)?;
-                let output = self.index.render(sample, &input).map_err(invalid)?;
+                let mut decoder = self
+                    .decoder
+                    .lock()
+                    .map_err(|_| invalid("DC reader failed"))?;
+                let output = self
+                    .index
+                    .render_cached(sample, &input, &mut decoder)
+                    .map_err(invalid)?;
+                drop(decoder);
                 out[..size].copy_from_slice(&output[begin..begin + size]);
                 if begin + size < sample.output_size {
                     if let Ok(mut guard) = self.tail.lock() {
-                        *guard = Some((sample.output_at, output.into()))
+                        *guard = Some((sample.output_at, Arc::new(output)))
                     }
                 }
             }
@@ -189,8 +200,9 @@ impl ContentMap {
                             return Err(invalid("short ProRes sample table"));
                         }
                         Source::Video(Arc::new(Video {
-                            index: run.index(&table).map_err(invalid)?,
-                            tail:  Mutex::default(),
+                            index:   run.index(&table).map_err(invalid)?,
+                            tail:    Mutex::default(),
+                            decoder: Mutex::default(),
                         }))
                     },
                 },

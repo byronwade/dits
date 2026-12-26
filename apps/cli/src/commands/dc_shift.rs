@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use clap::{Args, ValueEnum};
 use dits_core::{
     assemble::{Assembly, Piece},
-    prores::{adjust, Policy, Run},
+    prores::{Policy, Processor, Run},
     recipe::MAX_BLOCK_SIZE,
 };
 use serde::Serialize;
@@ -76,6 +76,7 @@ pub struct DcShiftArgs {
 struct Report {
     policy:            Fit,
     delta:             i16,
+    reused_frames:     u64,
     frames:            usize,
     slices:            u64,
     shifted:           u64,
@@ -136,6 +137,7 @@ fn plan(mut reader: EntryReader<'_>, args: &DcShiftArgs) -> Result<(Vec<Piece>, 
     let mut report = Report {
         policy:            args.policy,
         delta:             args.delta,
+        reused_frames:     0,
         frames:            track.metadata.sizes.len(),
         slices:            0,
         shifted:           0,
@@ -152,6 +154,7 @@ fn plan(mut reader: EntryReader<'_>, args: &DcShiftArgs) -> Result<(Vec<Piece>, 
     reader.seek(SeekFrom::Start(track.at))?;
     let mut input = Vec::new();
     let mut changes = Vec::new();
+    let mut processor = Processor::default();
     let mut sizes = Vec::new();
     let mut sum = 0u128;
     let mut blocks = 0u64;
@@ -160,7 +163,8 @@ fn plan(mut reader: EntryReader<'_>, args: &DcShiftArgs) -> Result<(Vec<Piece>, 
         input.resize(len as usize, 0);
         reader.read_exact(&mut input)?;
         track.metadata.luma(&input, i).map_err(anyhow::Error::msg)?;
-        let frame = adjust(&input, args.delta, args.policy.into())
+        let frame = processor
+            .apply(&input, args.delta, args.policy.into())
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("cannot adjust ProRes frame {i}"))?;
         let stats = frame.stats;
@@ -187,13 +191,16 @@ fn plan(mut reader: EntryReader<'_>, args: &DcShiftArgs) -> Result<(Vec<Piece>, 
         if input.len() != frame.data.len() {
             report.changed_positions = None
         } else if let Some(ref mut changed) = report.changed_positions {
-            *changed += input
-                .iter()
-                .zip(&frame.data)
-                .filter(|(a, b)| a != b)
-                .count() as u64;
+            *changed += frame.known_differences.unwrap_or_else(|| {
+                input
+                    .iter()
+                    .zip(&frame.data)
+                    .filter(|(a, b)| a != b)
+                    .count() as u64
+            });
         }
     }
+    report.reused_frames = processor.hits();
     report.rms_dc_error = (sum as f64 / blocks as f64).sqrt() / 32.;
     if changes.iter().all(|&d| d == 0) {
         sizes.clear()
