@@ -26,7 +26,7 @@ MAX = 1 << 20
 BLOCK = 8 << 20
 
 
-def make_header(seed, sizes, width, start):
+def make_header(seed, sizes, width, start, *, sparse=False):
     # Generate table addresses independently from the Rust writer.
     # A timescale of 48 kHz represents every half-frame exactly.
     n = len(sizes)
@@ -82,7 +82,11 @@ def make_header(seed, sizes, width, start):
     assert {b"stsz", b"stts", b"stss", b"stco", b"stsc"} <= seen
     assert len(prefix)+24 <= start
     slack = start-16-len(prefix)
-    header = prefix+atom(b"free", bytes(slack-8))+struct.pack(">I4sQ", 1, b"mdat", sum(sizes)+width+16)
+    media = struct.pack(">I4sQ", 1, b"mdat", sum(sizes)+width+16)
+    if sparse:
+        assert slack > 1 << 32
+        return bytes(prefix)+struct.pack(">I4sQ", 1, b"free", slack), slack-16, media
+    header = prefix+atom(b"free", bytes(slack-8))+media
     assert len(header) == start
     return header, slack
 
