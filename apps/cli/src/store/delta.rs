@@ -16,6 +16,7 @@ use dits_core::{
         Block, Edit, Patch, Recipe, Transform, MAX_BLOCKS, MAX_BLOCK_SIZE, MAX_DEPTH, MAX_LITERAL,
         MAX_LOGICAL,
     },
+    sites::{Sites, MAX_PATTERN},
 };
 
 use super::{
@@ -246,6 +247,24 @@ impl Repository {
         let Some(patches) = patches else {
             return Ok(None);
         };
+        // A repeated field (a material ID, header table, etc.) may have
+        // irregular spacing. Both encodings pay identical offset gaps.
+        // Each original run also costs at least two length bytes.
+        if let Some(first) = patches.first() {
+            let width = first.data.len();
+            if edit.transform == Transform::Identity
+                && width <= MAX_PATTERN
+                && patches.len() * (width + 2) > width + 9
+                && patches
+                    .iter()
+                    .all(|p| p.data == first.data && p.remove == width as u64)
+            {
+                let offsets = patches.iter().map(|p| p.at).collect();
+                let sites = Sites::replace(offsets, first.data.clone()).map_err(invalid)?;
+                edit.transform = Transform::Sites(sites);
+                return Ok(Some(target_hash.finalize()));
+            }
+        }
         edit.patches = patches;
         Ok(Some(target_hash.finalize()))
     }

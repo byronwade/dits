@@ -4,6 +4,7 @@
 
 use crate::{
     assemble::{Assembly, Piece, MAX_PIECES},
+    sites::{Sites, MAX_PATTERN},
     Hash,
 };
 
@@ -47,6 +48,7 @@ pub enum Transform {
         active: u64,
     },
     Tables(Vec<[u8; 256]>),
+    Sites(Sites),
     /// Signed 16-bit little-endian samples. Q16 gain, round half up, saturate.
     Gain(i32),
     /// Native, right-aligned unsigned 16-bit little-endian samples. All
@@ -142,6 +144,7 @@ impl Transform {
         self.validate()?;
         match self {
             Self::Identity => {}
+            Self::Sites(sites) => sites.apply(offset, bytes),
             Self::Add {
                 delta,
                 period,
@@ -317,6 +320,9 @@ impl Edit {
             .checked_mul(self.repeat)
             .filter(valid)
             .ok_or("invalid repeat length")?;
+        if matches!(&self.transform, Transform::Sites(sites) if sites.end() > predicted) {
+            return Err("site past end of input");
+        }
         if self.transform.needs_pairs() && (self.start | self.length) & 1 != 0 {
             return Err("unaligned sample source");
         }
@@ -493,6 +499,17 @@ impl Recipe {
                             out.extend(n.to_le_bytes());
                         }
                     }
+                    Transform::Sites(sites) => {
+                        out.extend([6, u8::from(sites.is_lookup())]);
+                        out.extend(sites.width().to_le_bytes());
+                        out.extend((sites.offsets().len() as u32).to_le_bytes());
+                        out.extend(sites.pattern());
+                        let mut previous = 0;
+                        for &at in sites.offsets() {
+                            put_integer(&mut out, at - previous);
+                            previous = at + u64::from(sites.width());
+                        }
+                    }
                     Transform::Gain(q) => {
                         out.push(3);
                         out.extend(q.to_le_bytes());
@@ -616,6 +633,43 @@ impl Recipe {
                         period: input.u64()?,
                         active: input.u64()?,
                     },
+                    6 => {
+                        let mode = input.byte()?;
+                        let width = input.u32()?;
+                        let count = input.u32()? as usize;
+                        if !(1..=MAX_BLOCK_SIZE).contains(&width)
+                            || !(1..=MAX_BLOCKS).contains(&count)
+                        {
+                            return Err("invalid site dimensions");
+                        }
+                        let bytes = match mode {
+                            0 if width as usize <= MAX_PATTERN => input.take(width as usize)?,
+                            1 => input.take(256)?,
+                            _ => return Err("unknown site mode or invalid pattern length"),
+                        };
+                        if input.0.len() < count {
+                            return Err("truncated site list");
+                        }
+                        let mut previous = 0u64;
+                        let mut offsets = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            let at = previous + input.integer()?;
+                            previous = at + u64::from(width);
+                            if previous > MAX_LOGICAL {
+                                return Err("oversized site offset");
+                            }
+                            offsets.push(at);
+                        }
+                        Transform::Sites(if mode == 1 {
+                            Sites::map(
+                                width,
+                                offsets,
+                                bytes.try_into().map_err(|_| "invalid LUT")?,
+                            )?
+                        } else {
+                            Sites::replace(offsets, bytes.to_vec())?
+                        })
+                    }
                     _ => return Err("unknown transformation"),
                 };
                 let count = input.u32()? as usize;

@@ -16,6 +16,7 @@ fn lanes(t: &Transform) -> Option<usize> {
 fn combine(first: &Transform, last: &Transform) -> Option<Transform> {
     use Transform::{Add, Identity, Region, Tables, Words};
     match (first, last) {
+        (Transform::Sites(a), Transform::Sites(b)) => a.then(b).map(Transform::Sites),
         (_, Identity) => Some(first.clone()),
         (Identity, _) => Some(last.clone()),
         (

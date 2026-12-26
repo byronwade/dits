@@ -18,8 +18,10 @@ pub mod compose;
 pub mod hash;
 pub mod look;
 pub mod predict;
+pub mod quantize;
 pub mod range_index;
 pub mod recipe;
+pub mod sites;
 
 pub use chunk::{
     chunk_data, chunk_data_with_refs, stream_chunk_reader, Chunk, ChunkRef, ChunkStreamError,

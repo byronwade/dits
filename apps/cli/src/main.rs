@@ -43,6 +43,8 @@ enum Commands {
         path: String,
     },
 
+    /// Scale JPEG or ProRes luma matrices for a header-only contrast effect
+    MatrixScale(commands::matrix_scale::MatrixScaleArgs),
     /// Commit an RGB color table alongside an unchanged master
     Look(commands::look::LookArgs),
     /// Apply a recorded color table to raw pixels or decode a trusted source
@@ -1154,6 +1156,7 @@ async fn main() {
     let command_name = match &cli.command {
         Commands::Init { .. } => "init",
         Commands::Add { .. } => "add",
+        Commands::MatrixScale(_) => "matrix-scale",
         Commands::Look(_) => "look",
         Commands::Render(_) => "render",
         Commands::Capture(_) => "capture",
@@ -1261,6 +1264,7 @@ async fn main() {
     let result: anyhow::Result<()> = match cli.command {
         Commands::Init { path } => commands::init(&path),
         Commands::Add { files } => commands::add(&files),
+        Commands::MatrixScale(args) => commands::matrix_scale::record(args),
         Commands::Look(args) => commands::look::record(args),
         Commands::Render(args) => commands::look::render(args).await,
         Commands::Capture(args) => commands::capture::capture(args),

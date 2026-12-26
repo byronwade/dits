@@ -68,7 +68,7 @@ def inspect(work, branch, path):
         elif root[8] == 2:
             name_len = int.from_bytes(root[41:43], "little")
             tag = root[43+name_len+24]
-            label += "/" + {0: "patch", 1: "brightness", 2: "tables", 3: "gain", 4: "region", 5: "word-offset"}.get(tag, f"tag-{tag}")
+            label += "/" + {0: "patch", 1: "brightness", 2: "tables", 3: "gain", 4: "region", 5: "word-offset", 6: "sites"}.get(tag, f"tag-{tag}")
         else:
             label += f"/kind-{root[8]}"
     return label, bytes(e["content_hash"]).hex(), e["size"]
@@ -116,9 +116,10 @@ def trial(row, ctx, group, variant, authored, template, before):
                 if variant.payload:
                     extra.write_bytes(variant.payload)
                 opts = [str(extra) if arg == "@" else str(arg) for arg in variant.edit_args]
-                _, row["record_seconds"] = run([binary, "edit", path, "-b", branch, *opts], sender)
+                _, row["record_seconds"] = run([binary, variant.command, path, "-b", branch, *opts], sender)
                 assert snapshot == stamp(sender, path)
                 row["source_unchanged"] = True
+                row["command"] = variant.command
             else:
                 branch = "main"
                 (sender/path).write_bytes(target)
@@ -203,8 +204,13 @@ def simulate(args):
                 print("FAILED", row["format"], row.get("case"), row["phase"], row["error"], flush=True)
 
         with endpoint(binary, scratch) as (url, meter):
+            if args.profile == "matrices":
+                from matrices import matrix_catalog
+                groups = matrix_catalog
+            else:
+                groups = catalog
             for seed in range(args.seed, args.seed+args.rounds):
-                for category, fmt, dims, build in catalog(args.profile, seed, args.gpu, args.categories):
+                for category, fmt, dims, build in groups(args.profile, seed, args.gpu, args.categories):
                     if args.formats and fmt not in args.formats:
                         continue
                     base_row = {"seed": seed, "category": category, "format": fmt, "shape": dims}
@@ -234,6 +240,8 @@ def simulate(args):
                             row = {**base_row, "case": case.name, "target_bytes": len(case.target),
                                    "target_blake3": digest(case.target),
                                    "different_positions": count_changes(group.base, case.target)}
+                            if case.metrics:
+                                row["quality"] = case.metrics
                             if group.base == case.target:
                                 emit({**row, "status": "unchanged"})
                                 continue
@@ -267,7 +275,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path, help="new directory for JSON results only")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--binary-source", help="Git commit of the tested binary when different from the harness")
-    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd"], default="smoke")
+    parser.add_argument("--profile", choices=["smoke", "matrix", "hd", "uhd", "matrices"], default="smoke")
     parser.add_argument("--categories", nargs="+", default=["video", "photo", "audio", "3d", "opaque"])
     parser.add_argument("--formats", nargs="+")
     parser.add_argument("--gpu", action="append", type=int, default=[], help="add NVENC trials for a local GPU index")

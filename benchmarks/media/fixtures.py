@@ -23,6 +23,8 @@ class Case:
     # and once with the program explicitly supplied to the CLI.
     edit_args: tuple = ()
     payload: bytes = b""
+    command: str = "edit"
+    metrics: dict = None
 
 
 @dataclass

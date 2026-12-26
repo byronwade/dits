@@ -251,7 +251,9 @@ impl Layer {
             {
                 *period
             },
-            Transform::Words { .. } | Transform::Region { .. } => return None,
+            Transform::Words { .. } | Transform::Region { .. } | Transform::Sites(_) => {
+                return None
+            },
         };
         period.is_multiple_of(align).then_some(period)
     }
@@ -275,7 +277,10 @@ impl Layer {
             {
                 *period
             },
-            Transform::Words { .. } | Transform::Region { .. } | Transform::Identity => 1,
+            Transform::Words { .. }
+            | Transform::Region { .. }
+            | Transform::Sites(_)
+            | Transform::Identity => 1,
             Transform::Add { period, .. } => *period,
             Transform::Gain(_) => 2,
             Transform::Tables(t) => t.len() as u64,
@@ -291,6 +296,9 @@ impl Layer {
             if offset < begin + length && begin < end {
                 return false;
             }
+        }
+        if matches!(&edit.transform, Transform::Sites(sites) if sites.overlaps(offset, end)) {
+            return false;
         }
         let first = edit.patches.partition_point(|p| p.at + p.remove <= offset);
         if edit.patches.get(first).is_some_and(|p| p.at < end) {

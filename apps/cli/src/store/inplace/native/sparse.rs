@@ -111,6 +111,11 @@ impl Regions {
                 self.recorded(repo, &source, depth + 1)?;
                 match edit.transform {
                     Transform::Identity => {},
+                    Transform::Sites(sites) => {
+                        for &at in sites.offsets() {
+                            self.cover(at, u64::from(sites.width()))?;
+                        }
+                    },
                     Transform::Region { begin, length, .. }
                     | Transform::Words { begin, length, .. } => self.cover(begin, length)?,
                     _ => return Err(invalid("unsupported sparse transform")),

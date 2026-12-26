@@ -180,6 +180,11 @@ impl Plan {
         };
         match &edit.transform {
             Transform::Identity => {}
+            Transform::Sites(sites) => {
+                for at in sites.offsets() {
+                    mark(*at, u64::from(sites.width()))?;
+                }
+            }
             Transform::Region { begin, length, .. } | Transform::Words { begin, length, .. }
                 if *length < size =>
             {
