@@ -45,7 +45,7 @@ def view(peer, binary, source):
                 proc.terminate()
 
 
-def seek(binary, peer, revision, tlist, fixture, quality, kind, result):
+def seek(binary, peer, revision, tlist, fixture, quality, kind, result, bounded=False):
     head, tail, groups, info = fixture
     who = "lift" if kind else "source"
     print("Encoded and decoded seeks", who, flush=True)
@@ -54,7 +54,8 @@ def seek(binary, peer, revision, tlist, fixture, quality, kind, result):
         return run([binary, "cat", NAME, "-s", revision, "--offset", str(offset), "--length", str(length)], peer)
 
     assert get(0, len(head))[0] == head and get(info["bytes"]-len(tail), len(tail))[0] == tail
-    result[who] = entry = {"cases": [], "revision": revision}
+    opts = ["-nofind_stream_info", "-request_size", "1048576", "-initial_request_size", "32768"] if bounded else []
+    result[who] = entry = {"cases": [], "revision": revision, "input_flags": opts}
     with view(peer, binary, revision) as (url, meter):
         def read(argv):
             try:
@@ -78,7 +79,7 @@ def seek(binary, peer, revision, tlist, fixture, quality, kind, result):
             micros = t*1_000_000//24
             stamp = f"{micros//1_000_000}.{micros%1_000_000:06d}"
             try:
-                data, seconds = read(["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-ss", stamp,
+                data, seconds = read(["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", *opts, "-ss", stamp,
                                       "-i", url, "-frames:v", "1", "-fps_mode", "passthrough",
                                       "-pix_fmt", "yuv422p10le", "-threads", "1", "-f", "rawvideo", "pipe:1"])
             finally:
@@ -121,7 +122,7 @@ def apply(binary, peer, initial, expected, info):
     return changes
 
 
-def verify(folder, binary, quality, materialize, resume, count):
+def verify(folder, binary, quality, materialize, resume, count, bounded):
     sender, peer = folder/"sender", folder/"receiver"
     captured = json.loads((folder/"capture.json").read_text())
     assert captured["status"] == "pass"
@@ -207,7 +208,7 @@ def verify(folder, binary, quality, materialize, resume, count):
         trial.extend(random.Random(7231).sample(range(frames), min(frames, count)))
         for kind, branch in enumerate(["source", "lift"]):
             seek(binary, peer, result[branch]["revision"], list(dict.fromkeys(trial)),
-                 fixture, reference, kind, result["seeks"])
+                 fixture, reference, kind, result["seeks"], bounded)
             save(report, result)
         if materialize and "in_place" not in result:
             result["in_place"] = apply(binary, peer, result["source"]["revision"], expected, info)
@@ -217,6 +218,30 @@ def verify(folder, binary, quality, materialize, resume, count):
         raise
     finally:
         save(report, result)
+
+
+def compare_reads(folder, binary, output):
+    # Use the identical peer revisions and list of seeks as the default
+    # run. Require byte-for-byte equality after decoding.
+    prior = json.loads((folder/"verify.json").read_text())
+    assert prior["status"] == "pass"
+    work = {"machine": hardware(binary), "seeks": {}}
+    assert work["machine"]["binary_sha256"] == prior["machine"]["binary_sha256"]
+    fixture = prepare(prior["bytes"])
+    try:
+        for i, branch in enumerate(["source", "lift"]):
+            cases = prior["seeks"][branch]["cases"]
+            seek(binary, folder/"receiver", prior[branch]["revision"], [row["frame"] for row in cases],
+                 fixture, prior["quality"], i, work["seeks"], True)
+            for old, new in zip(cases, work["seeks"][branch]["cases"], strict=True):
+                assert old["decoded_blake3"] == new["decoded_blake3"]
+                new["default_response_bytes"] = old["response_bytes"]
+        work["status"] = "pass"
+    except Exception as exc:
+        work.update(status="failed", error=repr(exc)[:900])
+        raise
+    finally:
+        save(output, work)
 
 
 if __name__ == "__main__":
@@ -229,5 +254,11 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=8)
     parser.add_argument("--materialize", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--bounded", action="store_true", help="bound FFmpeg HTTP read-ahead for seeks")
+    parser.add_argument("--compare-reads", type=Path, help="repeat a successful trial with bounded reads")
     args = parser.parse_args()
-    verify(args.directory.resolve(), args.binary.resolve(), args.quality, args.materialize, args.resume, args.count)
+    if args.compare_reads:
+        compare_reads(args.directory.resolve(), args.binary.resolve(), args.compare_reads)
+    else:
+        verify(args.directory.resolve(), args.binary.resolve(), args.quality, args.materialize, args.resume,
+               args.count, args.bounded)
